@@ -1,0 +1,43 @@
+# Block 2 — Order, invoice and payment flow
+
+**Status: Protocol records and some provider-side helper logic exist. The complete ABSL invoice relay and production Lightning integration are not connected.**
+
+## What Block 2 is for
+
+Block 2 describes how a customer goes from asking for a trade to paying the provider’s Lightning invoice. Its key ordering rule is that an invoice should not be shown to a customer as an ABSL-insured offer until the order has been accepted and reserved in the pool ledger. This prevents a wallet from paying an invoice for an order that never received capacity.
+
+## Intended flow
+
+1. A wallet chooses a provider and pool, then sends ABSL a signed intent for an exact number of sats. It includes a short validity window and a commitment to an on-chain refund destination.
+2. The request waits in the ledger queue. At this point it is pending and not insured.
+3. Block 3 checks the request against the pool’s verified collateral and already-committed orders. The ledger accepts the whole request or rejects it; it must not partially reserve an order.
+4. Only after acceptance does the provider create a fresh Lightning invoice, intended to remain payable for 60 seconds.
+5. The provider sends the invoice and private terms to ABSL through a protected service channel. ABSL should independently decode the BOLT11 invoice and compare its amount, payee, payment hash, expiry and order linkage with the accepted intent and terms.
+6. ABSL privately delivers the validated package to the wallet. The wallet verifies the signatures and bindings, then pays during the invoice window.
+7. The provider checks payment status through its Lightning backend and, after fiat delivery, submits the `FIAT_PAID` action used by Block 4.
+
+The public ledger should expose only the information needed to verify the order and pool state. The BOLT11 invoice, payment hash, refund script and salt, payer identity, and fiat evidence should stay in protected order or case storage.
+
+## Payment evidence and limits
+
+The provider’s Lightning node can report that a specific invoice settled for the expected amount. That is useful operational evidence, but in the current design the provider controls that node and reports what it sees. A payer-provided preimage matching the invoice hash is not independent proof of settlement when the provider created the invoice and already knew the preimage. ABSL must describe its evidence honestly and must not turn `unknown` or conflicting status into success or failure automatically.
+
+The wallet’s refund destination is for an on-chain refund. It is supplied before payment and committed in the order records. Lightning and on-chain payments are different networks: the customer may pay the provider over Lightning while an eventual refund is sent on-chain.
+
+## Example
+
+The wallet requests a 20,000-sat trade. The ledger accepts and records that exact amount first. The provider then creates a 20,000-sat invoice valid for 60 seconds and sends it to ABSL. ABSL checks that the invoice is for the same provider and accepted order before delivering it privately. If the invoice is invalid, expired, or cannot be safely delivered, the flow must stop and record a linked terminal outcome. A timeout alone must not release capacity if payment could already have happened.
+
+## What exists today
+
+There are signed intent, Terms, invoice-binding and pool-block record types; a wallet bundle verifier; and an ABSL-side invoice-package validation gate. A provider-side Rust helper composes accepted-block checks, invoice metadata checks, backend settlement lookup and a provider-signed `FIAT_PAID` action. Tests exercise some of that logic with test or mock components.
+
+The running `/v1/orders` route is still the older provider-local flow. It creates an invoice before attempting a local reservation and returns it after that local reservation commits. The ABSL-mediated invoice endpoint and private package storage/delivery are not wired. No production BOLT11 decoder or real Lightning connector is connected.
+
+## What remains open
+
+The authenticated invoice relay, independent BOLT11 decoding, private package storage and delivery, real Lightning backend, 60-second deadline handling, and safe cancellation/expiry need end-to-end implementation. Unpaid quotes must not reserve capacity forever, but a timeout must not free capacity if a payment may have succeeded. The working correction rule gives a payer with valid preimage evidence 14 days to challenge a mistaken expiry; if that restores an exposure beyond the pool’s capacity, the provider has 24 hours to top up or be suspended. The current code and public/private delivery flow do not yet implement this remedy. Wallet and provider applications must be connected to the shared ledger flow.
+
+## Boundary
+
+Block 2 carries an order and payment evidence. It does not prove fiat delivery, decide a dispute, or spend collateral. The provider’s `FIAT_PAID` report is testimony from the provider; the appeal and dispute process begins in Blocks 4–6.

@@ -1,7 +1,29 @@
 # African Bitcoin Settlement Layer (ABSL)
 
-ABSL is an early-stage project exploring how Bitcoin can support safer trades between customers and providers in Africa. It is designed to complement discovery services with clear order commitments and a Bitcoin-based settlement process.
+ABSL is an early-stage project exploring how to make Bitcoin-based trades between customers and providers more accountable. It is designed to work alongside discovery services: discovery helps people find each other, while ABSL is being built to record an order, check whether the provider has room to accept it, track what happens after payment, and define how a dispute could be resolved.
 
-**Status:** Working draft and early prototype. Not audited or ready for real funds.
+**Project status:** working design and software prototype. ABSL has not been independently audited and is not ready to protect real customer funds. Some components have local code and tests, but the complete customer-to-provider-to-Bitcoin flow is not connected.
 
-See the [technical project overview](ABSL_PROJECT_OVERVIEW_DRAFT.md).
+## Read in order
+
+Start with the plain-language introduction, then follow the seven blocks. Each block is a separate page and says what it does, what exists in the code, what remains unfinished, and what it cannot prove.
+
+1. [What ABSL is](docs/01-what-is-absl.md)
+2. [Block 1 — Shared records and rules](docs/blocks/01-shared-records.md)
+3. [Block 2 — Order, invoice and payment flow](docs/blocks/02-order-invoice-payment.md)
+4. [Block 3 — Collateral capacity and the open ledger](docs/blocks/03-collateral-ledger.md)
+5. [Block 4 — Paid orders and the appeal window](docs/blocks/04-paid-order-lifecycle.md)
+6. [Block 5 — Dispute rules and voting](docs/blocks/05-dispute-rules.md)
+7. [Block 6 — The dispute case service](docs/blocks/06-case-service.md)
+8. [Block 7 — Bitcoin collateral and spend paths](docs/blocks/07-bitcoin-collateral.md)
+9. [Architecture and implementation status](docs/architecture-and-status.md)
+
+The [block-series contents page](docs/blocks/README.md) provides a second navigation point.
+
+## How to interpret the project
+
+“Implemented” means code exists; it does not mean the whole system is integrated. “Tested locally” means automated tests exercise code in the development environment; it does not mean a live network or real Bitcoin spend has been tested. Read each block’s status and limits alongside its implementation description.
+
+ABSL is intended to protect value in sats. Its working principle is that an accepted order must be fully counted against the pool’s available capacity. However, a ledger entry or signature alone does not prove the provider’s collateral is real, prove that a Lightning payment settled, prove fiat was delivered, or cause Bitcoin to pay a customer. Those protections depend on components that are still being built and reviewed.
+
+This repository’s public documents explain the proposal and prototype. They are not a final normative rulebook, a promise of protection, or investment advice.

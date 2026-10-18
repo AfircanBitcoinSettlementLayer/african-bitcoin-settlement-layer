@@ -1,0 +1,43 @@
+# ABSL architecture and implementation status
+
+**Status:** public technical overview of an early-stage design and prototype. It is not the final rulebook or an audit report. ABSL is not ready to protect real customer funds.
+
+## System at a glance
+
+ABSL is intended to coordinate an order between a wallet and a provider after they find each other. Each provider pool has its own collateral set and capacity history. For the first open-ledger design, one shared sequencer processes requests for a pool in order and commits a signed pool block. A provider must create the Lightning invoice only after the order is accepted; ABSL is intended to validate and privately relay that invoice to the wallet. The wallet pays, the provider delivers local value, and the lifecycle records either a release or an appeal. A dispute service applies the adopted rules. If a final default outcome authorizes a Bitcoin payout, Bitcoin transaction checkers and signers must validate and execute the permitted path.
+
+```text
+Discovery → wallet/provider choose a pool
+                  ↓
+Wallet → ABSL order gateway → per-pool queue and shared sequencer
+                                  ↓ accepted reservation
+Provider → invoice package → ABSL validation and private relay → wallet
+                                                              ↓ Lightning payment
+Provider delivery → lifecycle / appeal → case service → reviewed Bitcoin path
+```
+
+Discovery is separate from settlement authority. Nostr or another directory may carry listings or status, but the transport does not prove collateral, reserve a specific order, or prove payment.
+
+## Pool and capacity boundary
+
+One pool represents one provider collateral pool and its collateral set. A second pool requires a separate collateral set and separate capacity accounting. The working capacity model counts the full principal of every outstanding accepted order. It uses a 25% per-order ceiling and a 50% aggregate pool ceiling against the same net base after the fee reserve, with the provider allowed to choose a lower aggregate cap. An order that does not fit in full is rejected. The fee reserve `F_res` still requires calculation from final transaction templates and fee policy.
+
+The first sequencer is a single shared service using a database to order pool requests. That avoids a committee vote for every ordinary reservation, but it creates a trust and availability dependency. A signed block lets a verifier check what the sequencer signed; the signature does not prevent censorship or conflicting histories.
+
+## Component status
+
+- **Shared records:** Rust formats and verifiers exist for selected terms, order intents, pool records, invoice bindings, lifecycle events, receipts and dispute records. Canonical interoperability and independent TypeScript reproduction remain incomplete.
+- **Order and invoice:** record types and selected validation helpers exist. The full intent-first ABSL invoice relay, private delivery, production Lightning backend, and end-to-end wallet/provider integration are not connected. A payer-supplied preimage matching an invoice hash is not independent proof of settlement when the provider created the invoice.
+- **Capacity ledger:** deterministic Rust capacity logic and a SQLite-backed single-host sequencer prototype exist. Production authentication, resilient multi-host operation, and live collateral input verification are not complete.
+- **Paid-order lifecycle:** signed lifecycle events, durable sequencing and the selected 15-minute no-appeal release logic exist in the prototype. `FIAT_PAID` remains provider testimony; production clock/notification/recovery operations and the full connected flow remain open.
+- **Dispute engine:** selected exact-sats calculations, weights, panel selection and signed ballot checks are implemented and locally tested. Rule adoption, authenticated case operations, real panel scheduling, and finality integration remain unfinished.
+- **Case service:** signed event records, a local SQLite journal and a fail-closed service facade exist. Production trust inputs, private evidence storage, authenticated roles, panel/appeal orchestration, and final Decision Record are incomplete.
+- **Bitcoin collateral:** a Signet-specific Script/descriptor profile, collateral-verification slice and Bitcoin Core spend monitoring exist. Transaction templates, all-path checks, final-decision validation, PSBT signing and broadcasting, reorg recovery, live spend exercises and independent review remain open. The current monitor can halt new orders after a spend; it does not automatically authorize and resume legitimate transitions.
+
+For details and examples, see the [seven separate block pages](blocks/README.md).
+
+## What the prototype cannot promise
+
+A database entry does not make collateral spendable. A signature does not prove the signer told the truth. A Lightning invoice status supplied by a provider-controlled backend is not an independent settlement oracle. A `FIAT_PAID` event is a provider assertion. A tally does not by itself create a valid Bitcoin spend. Bitcoin Script cannot read the ABSL case database or determine whether fiat was delivered. Every layer must be integrated and independently checked before the intended protection exists.
+
+The current repository and local tests are engineering evidence for selected components, not proof of end-to-end safety. The system remains unaudited and unsuitable for real funds.
