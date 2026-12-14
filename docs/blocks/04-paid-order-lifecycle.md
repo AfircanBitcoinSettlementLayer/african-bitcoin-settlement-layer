@@ -13,6 +13,7 @@ Once a customer has paid and the provider says the fiat or agreed local value wa
 3. The **30-minute appeal clock starts at the sequencer’s append time**, not at a timestamp chosen by the provider.
 4. If the payer submits a valid appeal within the window, the sequencer appends it and moves the order to disputed exposure. The full principal remains encumbered while Block 6 handles the case.
 5. If no appeal is recorded before the deadline, the sequencer appends a terminal no-appeal release. Only then can the capacity be reused.
+6. If the provider never reports at all, the payer may appeal once 46 minutes have passed since the order was accepted. That path does not close, and after it is used the provider can no longer report `FIAT_PAID` for that order.
 
 An appeal does not mean the customer automatically wins. It means the amount stays accounted for while the evidence and dispute rules are applied. Likewise, the release timer does not resolve an appealed order.
 
@@ -26,7 +27,7 @@ The protocol has signed lifecycle action and event formats. The sequencer stores
 
 ## What remains open
 
-The clock starts only when the provider reports `FIAT_PAID`. If the provider never reports, the prototype gives the payer no way to appeal; a path that opens once the delivery deadline has passed is planned and not built. The first version relies on one sequencer operator to append the authoritative event history. Production authentication, TLS, notification delivery, clock operations, service recovery, and end-to-end connection to the provider and wallet apps remain open. A failed or unreachable sequencer must not silently release capacity.
+If the provider never reports `FIAT_PAID`, the sequencer does not know the order’s private delivery deadline, so it applies one public limit: the payer cannot appeal until 46 minutes after the order was accepted (the 60-second invoice lifetime plus the longest 45-minute delivery window). The sequencer also cannot tell whether the payer actually paid; that question is left to the dispute case. The first version relies on one sequencer operator to append the authoritative event history. Production authentication, TLS, notification delivery, clock operations, service recovery, and end-to-end connection to the provider and wallet apps remain open. A failed or unreachable sequencer must not silently release capacity.
 
 ## Important evidence limit
 

@@ -1,0 +1,172 @@
+# ABSL Full Build Plan: Blocks 1–10
+
+**Status:** Working engineering roadmap, updated 2026-12-14. This is a plan, not a ratified protocol specification, security audit, or claim of production readiness. “Implemented” means code exists within the stated boundary; it does not mean the block is complete end to end.
+
+## Project direction and shared rules
+
+ABSL is a settlement layer intended to let wallets and providers coordinate Bitcoin-backed payment orders. The first implementation uses Rust for canonical protocol records, signatures, state transitions, capacity decisions, and the sequencer database. A single shared sequencer is the selected prototype authority. Public per-provider-pool history makes its decisions inspectable, but does not prevent censorship or equivocation and is not decentralized consensus.
+
+One provider collateral set backs one pool. A second pool requires a separate collateral set. Every accepted order consumes its full BTC principal from available capacity; if there is not enough verified capacity, reject the whole order. The working payment principle is sats in, sats protected: a default refund is based on the exact sats principal, with no fiat repricing or penalty. The provider must have enough eligible collateral before accepting an order.
+
+The paid-order lifecycle uses the adopted 30-minute appeal window, measured from the sequencer’s appended `FIAT_PAID` event. No appeal permits a sequencer-recorded release after the window; a timely appeal keeps the order encumbered until a valid final outcome. This is an explicit prototype risk choice, not proof that fiat was delivered. Refunds use an on-chain destination supplied by the payer. The current architecture does not require witnesses to delay orders.
+
+## Agreed direction (2026-12-13)
+
+The full structure stays: the 6-of-9 committee, the C/E/F collateral outputs, juries and every protection rule. A 5,000-sat order is protected the same way as a 50,000,000-sat order. ABSL connects businesses: the provider is the hub, and ordinary users reach ABSL through a provider, a wallet or a company. There is one payer role and one order path for every payer, including a provider that buys from another provider.
+
+Eight fixes were agreed. Their status:
+
+| # | Fix | Status |
+|---|---|---|
+| 1 | Make the rulebook match the sequencer design | Open (rule-writing) |
+| 2 | Define the payer role | Record, sequencer enforcement and schema implemented 2026-12-14; admission criteria, registrar governance, bond/fee and per-payer limits open |
+| 3 | Sign the fiat promise | Record, wallet check, provider gate and schema implemented 2026-12-14; HTTP relay, rail registry and window-start rule open |
+| 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 46 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
+| 5 | Connect a decision to a payout | Open |
+| 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Open |
+| 7 | Solve the start-up problem (genesis committee, committee pay) | Open |
+| 8 | Decide later: reverse direction; per-payer capacity limits | Deferred |
+
+## Block map and status
+
+| Block | Scope and output | Current status |
+|---|---|---|
+| **1. Protocol records and pool identity** | Canonical terms, signed intents/reservations, invoice binding, receipts, pool identity, block/checkpoint/fork and refund commitment formats; shared validation rules and vectors. | Core Rust records and tests exist. Formats remain draft; independent TypeScript verification, complete vectors, and verified collateral evidence are missing. **2026-12-14:** added draft `ABSL-OFFER/1` (signed fiat offer) and `ABSL-PAYER/1` (payer registration) with schemas, self-generated vectors and tests. |
+| **2. Order and invoice flow** | Wallet requests an order; ABSL checks the intent, obtains and validates a provider invoice, returns a bound private package, and handles payment status, timeout, expiry, and late-payment correction. | Some records and helper flows exist. The actual authenticated invoice relay, independent BOLT11 validation, private package storage, production Lightning adapter, unpaid expiry, and correction/top-up path are unfinished. **2026-12-14:** the provider flow now requires a payer-accepted fiat offer before it will sign `FIAT_PAID`, and the wallet SDK verifies the offer with the package. The offer is not yet relayed or stored over HTTP. |
+| **3. Per-pool open ledger and reservation blocks** | One pool per collateral set; serialize queued orders, check full-principal capacity, append a signed block, and expose verifiable pool history. | Deterministic batch calculator and single-host SQLite sequencer exist. Registration, order admission, and block commit require a matching Bitcoin verification record in the shared SQLite database and reject persisted collateral halts. Live Signet validation of the running revalidation monitor, production auth/TLS, replicated consensus, and end-to-end provider/wallet integration remain open. **2026-12-14:** queue admission requires a current, unsuspended payer registration; the sequencer daemon imports registrations at `POST /v1/payers` and reports standing at `GET /v1/payers/{payer_key}`. |
+| **4. Paid-order lifecycle** | Record provider `FIAT_PAID`, start the sequencer-timed 30-minute appeal window, keep appealed exposure encumbered, and release only after a valid no-appeal terminal event. | Implemented within this boundary, including signed events, persistence/replay, timer and tests. It depends on a trusted single sequencer and provider status assertion. |
+| **5. Dispute policy and ballots** | Define filing and award arithmetic, deterministic panel draws, frozen-panel commitments, voting weights, commit/reveal, concurrence, appeals, and guarded case transitions. | Policy engine, deterministic selection, panel commitments, signed ballot records, and self-generated regression vectors are implemented. Working quorum/tally and routing helpers now exist; service authentication and Rulebook adoption remain. Not spend authorization. |
+| **6. Dispute case service and final outcomes** | Persist cases and evidence references; enforce panel draw, deadlines, votes, appeal/finality; issue a final decision record; connect it to order-state and capacity history. | Not implemented as a service. Must complete before appealed orders can safely leave disputed exposure. |
+| **7. Bitcoin collateral, Script and settlement transactions** | Verify collateral on-chain; build and validate allowed refund/default/exit transactions; sign, broadcast, replace if needed, and track confirmations. | Signet-only v1 profile and Script leaves, deterministic C/E/F descriptors, atomic SQLite cross-pool exclusivity, F1 exact-sats payout builder/checker, two-node Bitcoin Core verifier, and sequencer admission gate are implemented (30 focused tests pass with mocked nodes). The verifier and sequencer must use the same database file. RPC is loopback-only; remote nodes need a secured tunnel. The daemon runs startup verification and periodic revalidation from an operator-managed pool file, but has not been exercised against live Signet nodes. Revalidation can persist a halt, which the sequencer honors for new orders and queued blocks. C-to-E is not covenant-enforced; signers/checkers must inspect exact outputs. Other path templates, final Decision Record authorization, PSBT signer, broadcaster, independent second implementation, live Signet exercises, and independent review remain. Dust floor and committee-unavailability escalation need final parameters. Not ready for real funds. Smaller tiers are unsupported. |
+| **8. Independent verifier, SDK and Node integration** | Provide stable developer interfaces for wallets/providers; independent TypeScript verification; an ABSL SDK; Node.js transport/orchestration around Rust services. | Not implemented. Rust remains authoritative. TypeScript verifier must be independently written against specs/vectors; Node must not edit/sign canonical records or hold protocol keys. |
+| **9. Production security and operations** | Authentication, TLS, rate limits, key management, backups/recovery, privacy, monitoring, incident procedures and abuse controls. | Prototype gaps remain. Must be completed before exposing public production endpoints. |
+| **10. End-to-end testnet and pilot gates** | Exercise realistic flows and failures, verify independent implementations, rehearse recovery, measure economics, and decide whether a narrowly capped pilot is safe. | Not started as an end-to-end program. No real funds until independent review, security gates, and explicit pilot ratification are complete. |
+
+## Block details, dependencies and completion gates
+
+### Block 1 — Protocol records and pool identity
+
+**Purpose:** Make all participants agree on the exact meaning and bytes of protocol records. Rust owns the production encoding/decoding/signature path. The written schema and shared vectors are the contract; no service may invent a competing record format.
+
+**Existing foundation:** Terms v2, signed reservations/intents, payer receipts, exposure/checkpoint/fork records, refund commitments, pool registration/block and lifecycle records, and ballot commit/reveal records have Rust implementations or draft schemas. Existing conformance tests cover several formats.
+
+**Remaining work:** Freeze versioned schemas and invalid/valid vectors for every public record; decide exact privacy boundaries and signing authority; implement an independent TypeScript verifier without calling Rust or sharing Rust code; add differential fuzzing and reject/accept parity checks. A Rust WASM wrapper is useful for distribution, but is not an independent implementation.
+
+**Gate:** A second implementation reproduces the canonical bytes and validation results from vectors before a record family is declared interoperable.
+
+### Block 2 — Order, invoice and payment flow
+
+**Intended flow:**
+
+1. Wallet sends a signed order intent naming the pool, exact sats, nonce/expiry and committed on-chain refund destination.
+2. The order is not insured while queued. Block 3 decides it against current pool capacity.
+3. Only after reservation acceptance does the provider create a fresh Lightning invoice.
+4. Provider sends invoice plus signed offer/terms to ABSL through authenticated private transport.
+5. ABSL independently parses BOLT11 and checks amount, payee/provider, expiry and linkage to the accepted order; it stores and delivers the private package to the wallet.
+6. Wallet verifies the signed package and pays before the 60-second invoice deadline. Payment status is checked separately; unknown or conflicting status keeps capacity encumbered.
+7. Provider reports fiat delivery. The 30-minute Block 4 appeal timer starts only when the sequencer appends the signed status event.
+
+**Required failure handling:** Invoice creation, validation or delivery failure must produce a linked, public terminal release event under a defined deadline. A 60-second timeout alone cannot free capacity if payment may have occurred. Unpaid-invoice expiry and the previously agreed 14-day correction / 24-hour top-up-or-suspend remedy need explicit implementation and tests. Keep invoice, payment hash, refund script/salt, identity and fiat evidence private; publish only necessary commitments and state changes.
+
+**Gate:** Wallet and provider can complete or safely abort the full flow through the real API, with replay-safe records and no silent capacity release.
+
+### Block 3 — Per-pool open ledger and reservation blocks
+
+**Purpose:** Prevent two accepted orders from spending the same available capacity in the normal ledger path. This is one provider, one collateral set, one pool; a second pool needs separate collateral.
+
+**Working mechanism:** A one-minute batch is an ABSL reservation block, not a Bitcoin block. The selected single shared sequencer orders requests, evaluates each against a running exposure total, accepts only whole orders that fit, and signs the resulting block. For example, if 7,500 sats remain and requests are 5,000 then 4,000 sats, the first may pass and the second is rejected in full. An order’s principal must be covered 1:1 by eligible collateral; per-order and aggregate caps can only reduce that limit, never permit oversubscription.
+
+**Remaining work:** Independently verify collateral UTXOs, confirmations, scripts/control, spent state and overlap across pools; secure provider pool registration; authenticate ingress; define stale-head and sequencer-recovery rules; connect wallet/provider clients. Public visibility helps detect errors but does not itself stop a malicious sequencer from signing conflicting histories.
+
+**Gate:** The verifier-backed collateral amount and every active reservation reconcile deterministically; stale, missing, forked or unverified state fails closed.
+
+### Block 4 — Paid-order lifecycle and capacity release
+
+**Silent provider:** if no `FIAT_PAID` is recorded, the payer may appeal once 46 minutes have passed since the accepting pool block (60-second invoice lifetime plus the longest 45-minute delivery class). The sequencer applies one public bound because it cannot see the private offer. After such an appeal the provider can no longer report `FIAT_PAID` for that order.
+
+**Rule:** A provider-signed `FIAT_PAID` event begins the 30-minute window at sequencer append time, not at a provider-selected timestamp. If the payer appeal is appended on time, the order remains disputed and fully encumbered. Without an appeal, the sequencer must append the terminal release after the window. No database edit or elapsed local timer alone releases capacity.
+
+**Existing implementation:** Canonical signed actions/events, sequencer event-chain append/replay, authorization checks, deadline handling and capacity reuse after no-appeal release are implemented. The release sequence still relies on the first shared sequencer. `FIAT_PAID` is provider testimony; it does not prove fiat delivery.
+
+**Gate:** Preserve the boundary when integrating: only Block 6 final dispute outcomes may end an appealed order’s obligation; Block 4 must never time-release it.
+
+### Block 5 — Dispute policy and ballot records
+
+**Implemented policy engine:** Exact-sats award arithmetic; six-confirmation entropy-anchor check; deterministic panel selection; frozen-panel commitment; standard panels 5 providers + 2 wallets, small claims 4 + 1, appeal panels 8 + 3; provider-only panels before wallet activation; full eligible bench; wallet weight derived from seats and split equally; provider weight based on square-root collateral with a 20% per ownership-group cap; 67% outcome threshold; default concurrence and dissent/fallback rules; and commit/reveal ballots bound to case, order, pool and frozen panel context. Governance weights remain separate from dispute weights. Rust-generated fixtures now check ballot bytes, selection, and panel digest. These still need independent TypeScript reproduction in Block 8.
+
+**Current boundary:** Block 5's reusable calculation, selection, and record components are implemented. They do not establish that the registry's identities, eligibility, beneficial ownership, collateral or evidence are truthful, and a pure function cannot enforce its result against a bypassing service. The signed registry/case workflow remains Block 6.
+
+**Working Block 6 policy resolution:** 70% of original seated jurors must reveal; defaults additionally need 67% of revealed weight and yes votes from more than half of original seats. Provider-only defaults use 75% weight and a 24-hour review window. Routing, one redraw/arbitrator fallback, and a 14-day-compatible timeline are drafted in Rulebook §9.6. The engine enforces the quorum and tally arithmetic, but the service does not yet schedule panels, alternates, arbitration, or finality. These remain non-production working rules until the Rulebook version is ratified and the independent-arbitrator and Script paths are operational.
+
+**Gate:** Block 6 must persist the authoritative roster/panel/case, enforce eligibility, deadlines and one-appeal rules, verify ballot records, and prevent a result from changing exposure until finality requirements are met. Block 8 must reproduce the vectors independently before calling these formats interoperable.
+
+### Block 6 — Dispute case service and final outcomes
+
+**Current status:** Partially implemented. The draft signed envelope distinguishes provisional, final, and appeal-final outcomes; `SqliteCaseJournal` persists and replays the signed chain and enforces procedural transitions. The new `CaseService` facade adds role-to-event restrictions and requires a trusted `CaseTrust` implementation to authenticate the actor and validate event-specific facts before signing an append receipt. No production `CaseTrust` implementation is connected yet. Order/evidence validation, decision-proof integration, route/alternate/arbitrator scheduling, encrypted private evidence handling, authoritative appeal clocks, and the final Decision Record service remain missing. See [`ABSL_BLOCK6_CASE_SERVICE.md`](ABSL_BLOCK6_CASE_SERVICE.md) for remaining gates.
+
+**Build:** Case creation and order linkage; private evidence submission/access log; provider response and cure windows; frozen roster and panel draw; ballot commit/reveal scheduling; redraw and missing-wallet handling; appeal filing/finality; signed final decision record; idempotent replay and audit history. The case service must enforce the Block 5 rules, not reinterpret them.
+
+**Outcome handling:** Dismissal or cure can close a dispute only under the rulebook’s defined acknowledgement/finality rules. A provider-default finding creates an exact-sats payout obligation tied to the original order/refund destination and verified decision. It does not itself spend Bitcoin. Keep the order encumbered until a valid payout is confirmed on-chain; broadcast, committee approval, or an API response is not confirmation. Preserve sats-in/sats-out; no fiat repricing or punitive surcharge.
+
+**Still requiring implementation or ratification:** evidence sufficiency and privacy; case/jury anti-Sybil and affiliation checks; the independent arbitrator registry and challenge process; exit-freeze timing against compiled Script; durable case service; how multiple simultaneous claims are handled; and exact terminal records consumed by Blocks 3, 4 and 7. No-quorum is never itself a case outcome.
+
+**Gate:** A deterministic, persisted case can be replayed from signed records and cannot release capacity or authorize a payout before finality and the required transaction checks.
+
+### Block 7 — Bitcoin collateral, Script and transaction execution
+
+The detailed Block 7 path inventory, agreed v1 decisions, implementation status, unresolved parameters, and implementation sequence are tracked in [`ABSL_BLOCK7_BITCOIN.md`](ABSL_BLOCK7_BITCOIN.md). The Rust slice validates the Signet-only policy-v1 profile, compiles deterministic C/E/F descriptors, maintains a durable cross-pool outpoint and verification registry, builds/checks the F1 exact-sats payout shape, and queries two Bitcoin Core nodes for collateral verification. The sequencer uses that shared registry as a fail-closed admission and block-commit gate. Live Signet validation of the running monitor, remaining transaction paths, and signing/broadcast remain.
+
+**Build order:** First freeze script branches, timelocks, signer roles, transaction templates, fee-reserve policy, sequence/confirmation rules and recovery behavior. Then implement collateral verification and transaction construction/validation. Keep signing keys behind a Rust signer boundary or hardware-backed key-management interface; do not pass them into Node or a browser.
+
+**BDK timing:** Evaluate current BDK components after ABSL’s Script and transaction requirements are written. BDK can help with wallet descriptors, transaction construction and chain monitoring; it does not define ABSL’s committee rules, prove fiat delivery, or decide disputes. Use it only where its current APIs and supported Script features match the frozen design. Test the exact transactions and scripts independently before using them for a pilot.
+
+**Gate:** Script-path and transaction vectors, fee stress cases, replacement/confirmation handling, and independent review pass on local fixtures and Bitcoin test networks. No mainnet collateral before this gate.
+
+### Block 8 — Independent verifier, ABSL SDK and Node.js integration
+
+**8A — Independent TypeScript verifier:** Implement directly from the schemas and vectors, separately from Rust. Check canonical parsing, signatures, commitments, pool ancestry, order package binding and state proofs. Add differential fuzzing. This is assurance code, not a Rust wrapper.
+
+**8B — ABSL SDK:** Once records and API contracts are stable, provide a versioned TypeScript package for wallet/provider developers. It should request orders, verify accepted packages/statuses, submit payment evidence/refund destination/appeals, handle retries/errors, and expose clear `queued`, `insured`, `paid`, `appealed`, `resolved` states. The SDK must not invent protocol rules or claim stronger evidence than the underlying record proves. A Rust WASM verifier may be distributed as a convenience alongside the independent TypeScript implementation, not instead of it.
+
+**8C — Node.js:** Add Node only for app-facing orchestration, transport adaptation, and developer APIs. Production state transitions, canonical record construction/signing, capacity decisions, and database commits stay in Rust. Node talks to Rust over a protected Unix socket or restricted loopback interface, never a public unauthenticated sidecar. Node must not hold private protocol keys or alter Rust-produced records. Consider a native Node addon only if measurements show the chosen interface is too slow.
+
+**Gate:** Shared API and record versions, parity tests, least-privilege credentials, authenticated local IPC, and end-to-end wallet/provider test flows pass before inviting external integrators.
+
+### Block 9 — Security and operational hardening
+
+Implement public API authentication/authorization, TLS, rate and abuse limits, protected secrets, signing-key custody and rotation, backup/restore, database integrity checks, audit logs, privacy/access controls, monitoring/alerts, sequencer outage/fork recovery, incident response and upgrades. Model threats from malicious provider, wallet, committee member, sequencer operator, relay, Lightning backend and network attacker. Keep the prototype’s trust assumptions visible in UX and documentation.
+
+**Gate:** Independent security review closes critical findings; operators demonstrate recovery and key-compromise procedures; fail-closed behavior is tested under dependency outages and corrupted/stale state.
+
+### Block 10 — End-to-end tests and controlled pilot decision
+
+Test the complete lifecycle on local deterministic fixtures, then regtest/Signet and Lightning test environments: registration, capacity admission, private invoice relay, payment evidence, fiat status, 30-minute appeal timer, dispute, payout/refund transaction, confirmations, expiry, sequencer restart/fork, and recovery. Exercise concurrent requests, replay, crashes at each persistence boundary, fee spikes, chain reorgs and malicious conflicting records. Measure capacity economics, fee reserve and operational latency from data, not guesses.
+
+Only after Blocks 1–9 gates pass should the project consider a narrowly capped, explicitly approved pilot. A successful test suite is not an audit and does not alone justify mainnet funds.
+
+## Dependency and implementation sequence
+
+```text
+Freeze record/API contracts (1, 2)
+          ↓
+Collateral-backed pool admission (3) ──→ Paid lifecycle (4)
+                                             ↓
+                                  Dispute policy (5) → Case service/finality (6)
+                                                               ↓
+                                              Bitcoin paths and transactions (7)
+                                                               ↓
+                                   Independent TS verifier + SDK + Node (8)
+                                                               ↓
+                                      Security/operations (9) → Testnet/pilot gate (10)
+```
+
+Work can proceed in parallel only where contracts are stable: conformance vectors and threat models can be written while service work continues. Do not let SDK convenience or Node APIs become a second source of protocol truth. Do not use BDK to choose protocol behavior; specify ABSL’s Bitcoin rules first, then select the appropriate Bitcoin tooling.
+
+## Explicit non-goals for the current prototype
+
+- The one-minute ABSL reservation block is not a Bitcoin block and does not create decentralized consensus.
+- Public ledger visibility does not stop a dishonest sequencer or prove the collateral is unspent.
+- A wallet-signed receipt or preimage is not by itself independent proof of Lightning settlement when the provider generated the invoice secret.
+- A provider’s `FIAT_PAID` event does not independently prove fiat delivery.
+- The Block 5 policy engine is not a dispute service, a final Bitcoin decision, or permission to spend collateral.
+- No current implementation should be described as audited, production-ready, or safe for real funds.

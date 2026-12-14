@@ -1,0 +1,1664 @@
+//! Durable reference store for the first shared ABSL pool sequencer.
+//!
+//! SQLite serializes queue admission and block commits with `BEGIN IMMEDIATE`.
+//! This is a single-host prototype: it does not provide replicated consensus,
+//! authenticated operator enrollment, or HA. The collateral verifier must use
+//! the same SQLite database path so its verified record and halt are visible
+//! atomically to this store.
+
+use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
+
+use absl_engine::{
+    batch::{PoolId, PoolReservationBook, QueuedOrder, process_pool_batch},
+    capacity::CapacityConditions,
+    order::OrderState,
+    reservation::Reservation,
+};
+use absl_protocol::{
+    errors::ProtocolError,
+    order_intent::SignedOrderIntentV1,
+    payer_registration::SignedPayerRegistrationV1,
+    pool_block::{PoolBlockV1, SignedPoolBlockV1},
+    pool_lifecycle::{
+        PAID_APPEAL_WINDOW_SECONDS, PoolOrderActionKind, PoolOrderActionV1,
+        SignedPoolLifecycleEventV1, silent_provider_appeal_opens_at,
+    },
+    pool_registration::{PoolRegistrationV1, SignedPoolRegistrationV1},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use secp256k1::{SecretKey, XOnlyPublicKey};
+
+const MAX_PENDING_PER_POOL: u64 = 10_000;
+const MAX_PENDING_PER_WALLET: u64 = 5;
+const MAX_WALLET_SUBMISSIONS_PER_MINUTE: u64 = 20;
+const MIN_INTENT_RUNWAY_SECONDS: u64 = 60;
+
+const SCHEMA: &str = r#"
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS sequencer_pools (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    registration BLOB NOT NULL,
+    outpoint_set_commitment BLOB NOT NULL UNIQUE CHECK(length(outpoint_set_commitment) = 32),
+    next_queue_sequence INTEGER NOT NULL CHECK(next_queue_sequence > 0),
+    next_block_sequence INTEGER NOT NULL CHECK(next_block_sequence > 0),
+    head_hash BLOB NOT NULL CHECK(length(head_hash) = 32),
+    halted INTEGER NOT NULL DEFAULT 0 CHECK(halted IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS sequencer_queue (
+    pool_id BLOB NOT NULL REFERENCES sequencer_pools(pool_id),
+    queue_sequence INTEGER NOT NULL CHECK(queue_sequence > 0),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    sats_amount INTEGER NOT NULL CHECK(sats_amount > 0),
+    request_commitment BLOB NOT NULL CHECK(length(request_commitment) = 32),
+    status INTEGER NOT NULL DEFAULT 0 CHECK(status IN (0, 1)),
+    block_sequence INTEGER,
+    PRIMARY KEY(pool_id, queue_sequence),
+    UNIQUE(pool_id, order_id)
+);
+CREATE TABLE IF NOT EXISTS sequencer_blocks (
+    pool_id BLOB NOT NULL REFERENCES sequencer_pools(pool_id),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    encoded_block BLOB NOT NULL,
+    PRIMARY KEY(pool_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS sequencer_intent_auth (
+    pool_id BLOB NOT NULL,
+    queue_sequence INTEGER NOT NULL,
+    wallet_key BLOB NOT NULL CHECK(length(wallet_key) = 32),
+    wallet_nonce BLOB NOT NULL CHECK(length(wallet_nonce) = 32),
+    received_at INTEGER NOT NULL CHECK(received_at > 0),
+    issued_at INTEGER NOT NULL CHECK(issued_at > 0),
+    expires_at INTEGER NOT NULL CHECK(expires_at > issued_at),
+    signature BLOB NOT NULL CHECK(length(signature) = 64),
+    PRIMARY KEY(pool_id, queue_sequence),
+    UNIQUE(wallet_key, wallet_nonce),
+    FOREIGN KEY(pool_id, queue_sequence)
+        REFERENCES sequencer_queue(pool_id, queue_sequence) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS sequencer_intent_auth_wallet_time
+    ON sequencer_intent_auth(wallet_key, received_at);
+CREATE TABLE IF NOT EXISTS sequencer_order_events (
+    pool_id BLOB NOT NULL REFERENCES sequencer_pools(pool_id),
+    event_sequence INTEGER NOT NULL CHECK(event_sequence > 0),
+    event_hash BLOB NOT NULL CHECK(length(event_hash) = 32),
+    encoded_event BLOB NOT NULL,
+    PRIMARY KEY(pool_id, event_sequence),
+    UNIQUE(pool_id, event_hash)
+);
+CREATE TABLE IF NOT EXISTS sequencer_payers (
+    payer_key BLOB PRIMARY KEY CHECK(length(payer_key) = 32),
+    chain_genesis_hash BLOB NOT NULL CHECK(length(chain_genesis_hash) = 32),
+    registration BLOB NOT NULL,
+    registered_at INTEGER NOT NULL CHECK(registered_at > 0),
+    valid_until INTEGER NOT NULL CHECK(valid_until > registered_at),
+    suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0, 1)),
+    suspension_reason TEXT CHECK(suspension_reason IS NULL OR length(suspension_reason) BETWEEN 1 AND 64)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS collateral_pool_halts (
+    genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    reason_code TEXT NOT NULL CHECK(length(reason_code) BETWEEN 1 AND 64),
+    halted_at_unix INTEGER NOT NULL CHECK(halted_at_unix >= 0),
+    PRIMARY KEY (genesis_hash, pool_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS collateral_pool_verifications (
+    genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    outpoint_set_commitment BLOB NOT NULL CHECK(length(outpoint_set_commitment) = 32),
+    collateral_sats INTEGER NOT NULL CHECK(collateral_sats > 0),
+    verification_reference BLOB NOT NULL CHECK(length(verification_reference) = 32),
+    tip_height INTEGER NOT NULL CHECK(tip_height >= 0),
+    tip_hash BLOB NOT NULL CHECK(length(tip_hash) = 32),
+    PRIMARY KEY (genesis_hash, pool_id)
+) WITHOUT ROWID;
+"#;
+
+#[derive(Debug)]
+pub enum SequencerStoreError {
+    Database(rusqlite::Error),
+    Protocol(ProtocolError),
+    Corrupt(&'static str),
+    UnknownPool,
+    PoolAlreadyRegistered,
+    CollateralSetAlreadyRegistered,
+    CollateralNotVerified,
+    BitcoinVerification(crate::bitcoin::BitcoinVerificationError),
+    PoolHalted,
+    WrongSequencer,
+    InvalidIntent,
+    PayerNotRegistered,
+    PayerSuspended,
+    InvalidPayerRegistration,
+    ReplayedIntent,
+    RateLimited,
+    DuplicateOrder,
+    InvalidLifecycleAction,
+    IntegerRange,
+    LockPoisoned,
+}
+
+impl std::fmt::Display for SequencerStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(e) => write!(f, "sequencer database error: {e}"),
+            Self::Protocol(e) => write!(f, "invalid sequencer record: {e}"),
+            Self::Corrupt(e) => write!(f, "sequencer database integrity error: {e}"),
+            Self::UnknownPool => f.write_str("unknown pool"),
+            Self::PoolAlreadyRegistered => f.write_str("pool is already registered"),
+            Self::CollateralSetAlreadyRegistered => {
+                f.write_str("collateral set is already assigned to a pool")
+            }
+            Self::CollateralNotVerified => {
+                f.write_str("pool collateral has no matching Bitcoin verification record")
+            }
+            Self::BitcoinVerification(error) => {
+                write!(f, "Bitcoin collateral verification failed: {error:?}")
+            }
+            Self::PoolHalted => f.write_str("pool is halted"),
+            Self::WrongSequencer => f.write_str("record uses a different sequencer key"),
+            Self::InvalidIntent => f.write_str("invalid order intent"),
+            Self::PayerNotRegistered => {
+                f.write_str("intent was signed by a key with no current payer registration")
+            }
+            Self::PayerSuspended => f.write_str("payer is suspended"),
+            Self::InvalidPayerRegistration => {
+                f.write_str("payer registration is invalid, expired, or older than the stored one")
+            }
+            Self::ReplayedIntent => f.write_str("wallet nonce was already used"),
+            Self::RateLimited => f.write_str("wallet or pool request limit was reached"),
+            Self::DuplicateOrder => f.write_str("order ID was already submitted to this pool"),
+            Self::InvalidLifecycleAction => {
+                f.write_str("lifecycle action is invalid for this order")
+            }
+            Self::IntegerRange => f.write_str("integer is outside SQLite's signed range"),
+            Self::LockPoisoned => f.write_str("sequencer database lock was poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for SequencerStoreError {}
+impl From<rusqlite::Error> for SequencerStoreError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Database(value)
+    }
+}
+impl From<ProtocolError> for SequencerStoreError {
+    fn from(value: ProtocolError) -> Self {
+        Self::Protocol(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueReceipt {
+    pub pool_id: PoolId,
+    pub order_id: [u8; 32],
+    pub queue_sequence: u64,
+}
+
+/// Service-side standing of a registered payer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayerStanding {
+    Active,
+    Suspended,
+    Expired,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayerStatus {
+    pub registration: SignedPayerRegistrationV1,
+    pub standing: PayerStanding,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolHead {
+    pub sequence: u64,
+    pub block_hash: [u8; 32],
+}
+
+pub struct SqliteSequencerStore {
+    connection: Mutex<Connection>,
+    sequencer_key: [u8; 32],
+}
+
+impl SqliteSequencerStore {
+    pub fn open(
+        path: impl AsRef<Path>,
+        sequencer_key: [u8; 32],
+    ) -> Result<Self, SequencerStoreError> {
+        XOnlyPublicKey::from_slice(&sequencer_key)
+            .map_err(|_| SequencerStoreError::WrongSequencer)?;
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(10))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.execute_batch(SCHEMA)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            sequencer_key,
+        })
+    }
+
+    pub fn in_memory(sequencer_key: [u8; 32]) -> Result<Self, SequencerStoreError> {
+        XOnlyPublicKey::from_slice(&sequencer_key)
+            .map_err(|_| SequencerStoreError::WrongSequencer)?;
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(SCHEMA)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            sequencer_key,
+        })
+    }
+
+    /// Import a sequencer-signed registration after the operator's collateral
+    /// verifier has approved it. This function verifies signatures and identity;
+    /// it cannot independently inspect Bitcoin or validate the verifier report.
+    pub fn register_pool(
+        &self,
+        registration: SignedPoolRegistrationV1,
+    ) -> Result<(), SequencerStoreError> {
+        self.register_pool_inner(registration, None)
+    }
+
+    /// Register a pool and atomically persist the verifier result that gates
+    /// all future order admission. Production callers should pass the result
+    /// returned by `BitcoinCollateralVerifier`; the sequencer HTTP import path
+    /// can instead read the same record written by a verifier sharing this DB.
+    pub fn register_verified_pool(
+        &self,
+        registration: SignedPoolRegistrationV1,
+        verified: &crate::bitcoin::VerifiedPoolCollateral,
+    ) -> Result<(), SequencerStoreError> {
+        self.register_pool_inner(registration, Some(verified))
+    }
+
+    /// Verify a new C-state pool and create/register its sequencer-signed
+    /// registration only after the Bitcoin verifier succeeds. The verifier's
+    /// SQLite registry and this sequencer store must point to the same file.
+    pub fn verify_and_register_pool(
+        &self,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        fee_reserve_sats: u64,
+        aggregate_cap_sats: u64,
+        registry_sequence: u64,
+        previous_registration_hash: [u8; 32],
+        verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
+        signing_key: &SecretKey,
+    ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
+        if request.state != crate::bitcoin::CollateralState::C
+            || request.pool_id
+                != PoolRegistrationV1::derive_pool_id(
+                    &request.chain_genesis_hash,
+                    &request.provider_key,
+                    &request.collateral_policy_hash,
+                    &PoolRegistrationV1::outpoint_set_commitment(&request.outpoints)?,
+                )
+        {
+            return Err(SequencerStoreError::CollateralNotVerified);
+        }
+        let verified = verifier
+            .verify_pool_collateral(request)
+            .map_err(SequencerStoreError::BitcoinVerification)?;
+        let net_base = verified
+            .collateral_sats
+            .checked_sub(fee_reserve_sats)
+            .ok_or(SequencerStoreError::CollateralNotVerified)?;
+        let record = PoolRegistrationV1 {
+            chain_genesis_hash: request.chain_genesis_hash,
+            pool_id: request.pool_id,
+            provider_key: request.provider_key,
+            collateral_policy_hash: request.collateral_policy_hash,
+            outpoint_set_commitment: verified.outpoint_set_commitment,
+            collateral_verification_ref: verified.verification_reference,
+            collateral_sats: verified.collateral_sats,
+            fee_reserve_sats,
+            aggregate_cap_sats,
+            sequencer_key: self.sequencer_key,
+            registry_sequence,
+            previous_registration_hash,
+        };
+        if aggregate_cap_sats > net_base / 2 {
+            return Err(SequencerStoreError::CollateralNotVerified);
+        }
+        let signed = SignedPoolRegistrationV1::sign(record, signing_key)?;
+        self.register_pool(signed.clone())?;
+        Ok(signed)
+    }
+
+    /// Persist a fail-closed collateral halt. The Bitcoin monitor should use
+    /// the same database path as this sequencer; this method is also useful to
+    /// an in-process monitor that shares the sequencer store directly.
+    pub fn halt_pool(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+        reason_code: &str,
+    ) -> Result<(), SequencerStoreError> {
+        if genesis_hash == [0; 32]
+            || pool_id == [0; 32]
+            || reason_code.is_empty()
+            || reason_code.len() > 64
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "invalid collateral halt record",
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| SequencerStoreError::Corrupt("system clock before epoch"))?
+            .as_secs();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        connection.execute(
+            "INSERT OR IGNORE INTO collateral_pool_halts
+             (genesis_hash, pool_id, reason_code, halted_at_unix) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                genesis_hash.as_slice(),
+                pool_id.as_slice(),
+                reason_code,
+                to_i64(now)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn register_pool_inner(
+        &self,
+        registration: SignedPoolRegistrationV1,
+        verified: Option<&crate::bitcoin::VerifiedPoolCollateral>,
+    ) -> Result<(), SequencerStoreError> {
+        registration.verify()?;
+        let record = &registration.record;
+        if record.sequencer_key != self.sequencer_key {
+            return Err(SequencerStoreError::WrongSequencer);
+        }
+        let bytes = registration.encode()?.to_vec();
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(verified) = verified {
+            if verified.outpoint_set_commitment != record.outpoint_set_commitment
+                || verified.collateral_sats != record.collateral_sats
+                || verified.verification_reference != record.collateral_verification_ref
+            {
+                return Err(SequencerStoreError::CollateralNotVerified);
+            }
+            transaction.execute(
+                "INSERT INTO collateral_pool_verifications
+                 (genesis_hash, pool_id, outpoint_set_commitment, collateral_sats, verification_reference, tip_height, tip_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (genesis_hash, pool_id) DO UPDATE SET
+                     outpoint_set_commitment = excluded.outpoint_set_commitment,
+                     collateral_sats = excluded.collateral_sats,
+                     verification_reference = excluded.verification_reference,
+                     tip_height = excluded.tip_height,
+                     tip_hash = excluded.tip_hash",
+                params![
+                    record.chain_genesis_hash.as_slice(), record.pool_id.as_slice(),
+                    verified.outpoint_set_commitment.as_slice(),
+                    to_i64(verified.collateral_sats)?, verified.verification_reference.as_slice(),
+                    i64::from(verified.tip_height), verified.tip_hash.as_slice()
+                ],
+            )?;
+        }
+        require_collateral_gate(&transaction, record)?;
+        let existing_pool: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT pool_id FROM sequencer_pools WHERE pool_id = ?1",
+                params![record.pool_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_pool.is_some() {
+            return Err(SequencerStoreError::PoolAlreadyRegistered);
+        }
+        let existing_set: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT pool_id FROM sequencer_pools WHERE outpoint_set_commitment = ?1",
+                params![record.outpoint_set_commitment.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_set.is_some() {
+            return Err(SequencerStoreError::CollateralSetAlreadyRegistered);
+        }
+        transaction.execute(
+            "INSERT INTO sequencer_pools(pool_id, registration, outpoint_set_commitment, next_queue_sequence, next_block_sequence, head_hash, halted) VALUES(?1, ?2, ?3, 1, 1, ?4, 0)",
+            params![record.pool_id.as_slice(), bytes, record.outpoint_set_commitment.as_slice(), [0_u8; 32].as_slice()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Admit a payer. The record must carry the payer's own signature and an
+    /// admission signature from this sequencer's key, which is the prototype
+    /// registrar. A renewal replaces the stored record only when it extends
+    /// the validity; it never clears a suspension.
+    pub fn register_payer(
+        &self,
+        registration: &SignedPayerRegistrationV1,
+        now: u64,
+    ) -> Result<(), SequencerStoreError> {
+        registration
+            .verify_from(&self.sequencer_key)
+            .map_err(|_| SequencerStoreError::InvalidPayerRegistration)?;
+        let record = &registration.record;
+        if !record.is_valid_at(now) {
+            return Err(SequencerStoreError::InvalidPayerRegistration);
+        }
+        let encoded = registration.encode()?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(Vec<u8>, Vec<u8>, i64)> = transaction
+            .query_row(
+                "SELECT registration, chain_genesis_hash, valid_until FROM sequencer_payers WHERE payer_key = ?1",
+                params![record.payer_key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                transaction.execute(
+                    "INSERT INTO sequencer_payers(payer_key, chain_genesis_hash, registration, registered_at, valid_until) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        record.payer_key.as_slice(),
+                        record.chain_genesis_hash.as_slice(),
+                        encoded.as_slice(),
+                        to_i64(record.registered_at)?,
+                        to_i64(record.valid_until)?,
+                    ],
+                )?;
+            }
+            Some((stored, _, _)) if stored.as_slice() == encoded => {}
+            Some((_, chain, valid_until)) => {
+                if chain.as_slice() != record.chain_genesis_hash
+                    || record.valid_until <= positive(valid_until)?
+                {
+                    return Err(SequencerStoreError::InvalidPayerRegistration);
+                }
+                transaction.execute(
+                    "UPDATE sequencer_payers SET registration = ?2, registered_at = ?3, valid_until = ?4 WHERE payer_key = ?1",
+                    params![
+                        record.payer_key.as_slice(),
+                        encoded.as_slice(),
+                        to_i64(record.registered_at)?,
+                        to_i64(record.valid_until)?,
+                    ],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Stop a registered payer from opening new orders. Orders it already
+    /// has, and its right to appeal them, are not affected.
+    pub fn suspend_payer(
+        &self,
+        payer_key: [u8; 32],
+        reason_code: &str,
+    ) -> Result<(), SequencerStoreError> {
+        if reason_code.is_empty() || reason_code.len() > 64 {
+            return Err(SequencerStoreError::InvalidPayerRegistration);
+        }
+        self.set_payer_suspension(payer_key, Some(reason_code))
+    }
+
+    pub fn reinstate_payer(&self, payer_key: [u8; 32]) -> Result<(), SequencerStoreError> {
+        self.set_payer_suspension(payer_key, None)
+    }
+
+    fn set_payer_suspension(
+        &self,
+        payer_key: [u8; 32],
+        reason_code: Option<&str>,
+    ) -> Result<(), SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let changed = connection.execute(
+            "UPDATE sequencer_payers SET suspended = ?2, suspension_reason = ?3 WHERE payer_key = ?1",
+            params![
+                payer_key.as_slice(),
+                i64::from(reason_code.is_some()),
+                reason_code
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SequencerStoreError::PayerNotRegistered);
+        }
+        Ok(())
+    }
+
+    pub fn payer_status(
+        &self,
+        payer_key: [u8; 32],
+        now: u64,
+    ) -> Result<Option<PayerStatus>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let row: Option<(Vec<u8>, i64)> = connection
+            .query_row(
+                "SELECT registration, suspended FROM sequencer_payers WHERE payer_key = ?1",
+                params![payer_key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((bytes, suspended)) = row else {
+            return Ok(None);
+        };
+        let registration = SignedPayerRegistrationV1::decode(&bytes)?;
+        let standing = if suspended != 0 {
+            PayerStanding::Suspended
+        } else if registration.record.is_valid_at(now) {
+            PayerStanding::Active
+        } else {
+            PayerStanding::Expired
+        };
+        Ok(Some(PayerStatus {
+            registration,
+            standing,
+        }))
+    }
+
+    /// Atomically assign queue position. The private refund commitment is
+    /// validated but only its salted request commitment is persisted/published.
+    pub fn submit_intent(
+        &self,
+        signed_intent: &SignedOrderIntentV1,
+        received_at: u64,
+    ) -> Result<QueueReceipt, SequencerStoreError> {
+        signed_intent
+            .verify_at(received_at)
+            .map_err(|_| SequencerStoreError::InvalidIntent)?;
+        if signed_intent.expires_at.saturating_sub(received_at) < MIN_INTENT_RUNWAY_SECONDS {
+            return Err(SequencerStoreError::InvalidIntent);
+        }
+        let intent = &signed_intent.intent;
+        let commitment = signed_intent.request_commitment()?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_active_payer(
+            &transaction,
+            &self.sequencer_key,
+            signed_intent,
+            received_at,
+        )?;
+        let registration_row: Option<(Vec<u8>, i64)> = transaction
+            .query_row(
+                "SELECT registration, halted FROM sequencer_pools WHERE pool_id = ?1",
+                params![intent.pool_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (registration_bytes, halted) =
+            registration_row.ok_or(SequencerStoreError::UnknownPool)?;
+        if halted != 0 {
+            return Err(SequencerStoreError::PoolHalted);
+        }
+        let registration = SignedPoolRegistrationV1::decode(&registration_bytes)?;
+        if registration.record.pool_id != intent.pool_id
+            || registration.record.chain_genesis_hash != intent.chain_genesis_hash
+        {
+            return Err(SequencerStoreError::InvalidIntent);
+        }
+        require_collateral_gate(&transaction, &registration.record)?;
+        let existing_order: Option<(i64, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT queue_sequence, request_commitment FROM sequencer_queue WHERE pool_id = ?1 AND order_id = ?2",
+                params![intent.pool_id.as_slice(), intent.order_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sequence, existing_commitment)) = existing_order {
+            if existing_commitment.as_slice() == commitment {
+                transaction.commit()?;
+                return Ok(QueueReceipt {
+                    pool_id: intent.pool_id,
+                    order_id: intent.order_id,
+                    queue_sequence: positive(sequence)?,
+                });
+            }
+            return Err(SequencerStoreError::DuplicateOrder);
+        }
+        let nonce_used: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sequencer_intent_auth WHERE wallet_key = ?1 AND wallet_nonce = ?2)",
+            params![signed_intent.wallet_key.as_slice(), intent.wallet_nonce.as_slice()],
+            |row| row.get(0),
+        )?;
+        if nonce_used {
+            return Err(SequencerStoreError::ReplayedIntent);
+        }
+        let pending_pool: i64 = transaction.query_row(
+            "SELECT count(*) FROM sequencer_queue WHERE pool_id = ?1 AND status = 0",
+            params![intent.pool_id.as_slice()],
+            |row| row.get(0),
+        )?;
+        let pending_wallet: i64 = transaction.query_row(
+            "SELECT count(*) FROM sequencer_queue q JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.status = 0 AND a.wallet_key = ?1",
+            params![signed_intent.wallet_key.as_slice()],
+            |row| row.get(0),
+        )?;
+        let recent_wallet: i64 = transaction.query_row(
+            "SELECT count(*) FROM sequencer_intent_auth WHERE wallet_key = ?1 AND received_at > ?2",
+            params![
+                signed_intent.wallet_key.as_slice(),
+                to_i64(received_at.saturating_sub(60))?
+            ],
+            |row| row.get(0),
+        )?;
+        if pending_pool >= MAX_PENDING_PER_POOL as i64
+            || pending_wallet >= MAX_PENDING_PER_WALLET as i64
+            || recent_wallet >= MAX_WALLET_SUBMISSIONS_PER_MINUTE as i64
+        {
+            return Err(SequencerStoreError::RateLimited);
+        }
+        let next: i64 = transaction.query_row(
+            "SELECT next_queue_sequence FROM sequencer_pools WHERE pool_id = ?1",
+            params![intent.pool_id.as_slice()],
+            |row| row.get(0),
+        )?;
+        let sequence = positive(next)?;
+        let result = transaction.execute(
+            "INSERT INTO sequencer_queue(pool_id, queue_sequence, order_id, sats_amount, request_commitment, status) VALUES(?1, ?2, ?3, ?4, ?5, 0)",
+            params![intent.pool_id.as_slice(), to_i64(sequence)?, intent.order_id.as_slice(), to_i64(intent.sats_amount)?, commitment.as_slice()],
+        );
+        if let Err(rusqlite::Error::SqliteFailure(error, _)) = &result {
+            if error.code == rusqlite::ErrorCode::ConstraintViolation {
+                return Err(SequencerStoreError::DuplicateOrder);
+            }
+        }
+        result?;
+        transaction.execute(
+            "INSERT INTO sequencer_intent_auth(pool_id, queue_sequence, wallet_key, wallet_nonce, received_at, issued_at, expires_at, signature) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                intent.pool_id.as_slice(),
+                to_i64(sequence)?,
+                signed_intent.wallet_key.as_slice(),
+                intent.wallet_nonce.as_slice(),
+                to_i64(received_at)?,
+                to_i64(signed_intent.issued_at)?,
+                to_i64(signed_intent.expires_at)?,
+                signed_intent.signature.as_slice(),
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE sequencer_pools SET next_queue_sequence = ?2 WHERE pool_id = ?1",
+            params![
+                intent.pool_id.as_slice(),
+                to_i64(
+                    sequence
+                        .checked_add(1)
+                        .ok_or(SequencerStoreError::IntegerRange)?
+                )?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(QueueReceipt {
+            pool_id: intent.pool_id,
+            order_id: intent.order_id,
+            queue_sequence: sequence,
+        })
+    }
+
+    /// Commit the next nonempty batch for a pool. Queue rows, signed block,
+    /// block head, and queue status change in a single durable transaction.
+    pub fn commit_next_block(
+        &self,
+        pool_id: PoolId,
+        window_start: u64,
+        committed_at: u64,
+        key: &SecretKey,
+    ) -> Result<Option<SignedPoolBlockV1>, SequencerStoreError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (registration_bytes, block_seq, head_hash, halted): (Vec<u8>, i64, Vec<u8>, i64) = transaction.query_row(
+            "SELECT registration, next_block_sequence, head_hash, halted FROM sequencer_pools WHERE pool_id = ?1",
+            params![pool_id.as_slice()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).optional()?.ok_or(SequencerStoreError::UnknownPool)?;
+        if halted != 0 {
+            return Err(SequencerStoreError::PoolHalted);
+        }
+        let registration = SignedPoolRegistrationV1::decode(&registration_bytes)?;
+        if registration.record.sequencer_key != self.sequencer_key
+            || registration.record.pool_id != pool_id
+        {
+            return Err(SequencerStoreError::WrongSequencer);
+        }
+        require_collateral_gate(&transaction, &registration.record)?;
+        let block_sequence = positive(block_seq)?;
+        let previous_hash: [u8; 32] = head_hash
+            .try_into()
+            .map_err(|_| SequencerStoreError::Corrupt("bad head hash length"))?;
+
+        let mut statement = transaction.prepare(
+            "SELECT q.queue_sequence, q.order_id, q.sats_amount, q.request_commitment, a.expires_at FROM sequencer_queue q LEFT JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.pool_id = ?1 AND q.status = 0 ORDER BY q.queue_sequence LIMIT 10000",
+        )?;
+        let queued = statement
+            .query_map(params![pool_id.as_slice()], |row| {
+                let seq: i64 = row.get(0)?;
+                let order: Vec<u8> = row.get(1)?;
+                let sats: i64 = row.get(2)?;
+                let commitment: Vec<u8> = row.get(3)?;
+                let expires_at: Option<i64> = row.get(4)?;
+                Ok((seq, order, sats, commitment, expires_at))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        if queued.is_empty() {
+            transaction.commit()?;
+            return Ok(None);
+        }
+
+        let mut requests = Vec::with_capacity(queued.len());
+        for (seq, order, sats, commitment, expires_at) in &queued {
+            let expires_at = expires_at.ok_or(SequencerStoreError::Corrupt(
+                "pending order lacks authenticated intent metadata",
+            ))?;
+            requests.push(QueuedOrder {
+                queue_sequence: positive(*seq)?,
+                pool_id,
+                order_id: fixed::<32>(order, "queued order id")?,
+                sats: positive(*sats)?,
+                request_commitment: fixed::<32>(commitment, "request commitment")?,
+                expires_at: positive(expires_at)?,
+            });
+        }
+
+        let (reservations, revision) = load_accepted_reservations(
+            &transaction,
+            pool_id,
+            &registration,
+            &previous_hash,
+            block_sequence,
+        )?;
+        let mut book = PoolReservationBook::from_snapshot(pool_id, revision, reservations)
+            .map_err(|_| SequencerStoreError::Corrupt("accepted order history does not replay"))?;
+        let conditions = CapacityConditions {
+            collateral_sats: Some(registration.record.collateral_sats),
+            fee_reserve_sats: Some(registration.record.fee_reserve_sats),
+            provider_aggregate_cap_sats: Some(registration.record.aggregate_cap_sats),
+            collateral_verified: true,
+            ledger_verified: true,
+            fork_resolved: true,
+        };
+        let block_time = committed_at.max(window_start);
+        let outcome = process_pool_batch(&mut book, revision, conditions, block_time, &requests)
+            .map_err(|_| SequencerStoreError::Corrupt("batch calculator rejected ledger state"))?;
+        let entries = outcome.block_entries();
+        let active_after = outcome.active_exposure_after_sats;
+        let net_base = registration.record.net_base_sats();
+        let available_after = registration
+            .record
+            .aggregate_cap_sats
+            .saturating_sub(active_after);
+        let unencumbered_after = net_base.saturating_sub(active_after);
+        let block = PoolBlockV1 {
+            chain_genesis_hash: registration.record.chain_genesis_hash,
+            pool_id,
+            sequencer_key: self.sequencer_key,
+            sequence: block_sequence,
+            previous_block_hash: previous_hash,
+            window_start,
+            committed_at: block_time,
+            net_base_sats: net_base,
+            aggregate_cap_sats: registration.record.aggregate_cap_sats,
+            active_exposure_before: outcome.active_exposure_before_sats,
+            active_exposure_after: active_after,
+            available_after_sats: available_after,
+            unencumbered_after_sats: unencumbered_after,
+            entries,
+        };
+        if let Some(previous) = load_block(&transaction, pool_id, block_sequence - 1)? {
+            block.verify_successor_of(&previous.block)?;
+        } else if block_sequence != 1 {
+            return Err(SequencerStoreError::Corrupt("missing preceding pool block"));
+        }
+        let signed = SignedPoolBlockV1::sign(block, key)?;
+        let encoded = signed.encode()?;
+        let hash = signed.block.block_hash()?;
+        transaction.execute(
+            "INSERT INTO sequencer_blocks(pool_id, sequence, block_hash, encoded_block) VALUES(?1, ?2, ?3, ?4)",
+            params![pool_id.as_slice(), to_i64(block_sequence)?, hash.as_slice(), encoded],
+        )?;
+        transaction.execute(
+            "UPDATE sequencer_queue SET status = 1, block_sequence = ?3 WHERE pool_id = ?1 AND status = 0 AND queue_sequence <= ?2",
+            params![pool_id.as_slice(), queued.last().map(|q| q.0).unwrap_or(0), to_i64(block_sequence)?],
+        )?;
+        transaction.execute(
+            "UPDATE sequencer_pools SET next_block_sequence = ?2, head_hash = ?3 WHERE pool_id = ?1",
+            params![pool_id.as_slice(), to_i64(block_sequence.checked_add(1).ok_or(SequencerStoreError::IntegerRange)?)?, hash.as_slice()],
+        )?;
+        transaction.commit()?;
+        Ok(Some(signed))
+    }
+
+    /// Append a provider FIAT_PAID report or payer-signed appeal to the durable
+    /// pool event chain. The report is an assertion; this method does not prove
+    /// fiat delivery or Lightning settlement.
+    pub fn append_order_action(
+        &self,
+        action: &PoolOrderActionV1,
+        appended_at: u64,
+        key: &SecretKey,
+    ) -> Result<SignedPoolLifecycleEventV1, SequencerStoreError> {
+        if action.kind == PoolOrderActionKind::Release {
+            return Err(SequencerStoreError::InvalidLifecycleAction);
+        }
+        action.validate_actor()?;
+        self.append_lifecycle_event(action.clone(), appended_at, key)
+    }
+
+    /// Append a sequencer-authorized release for every accepted paid order
+    /// whose 30-minute appeal window elapsed without an appeal.
+    pub fn release_due_orders(
+        &self,
+        pool_id: PoolId,
+        now: u64,
+        key: &SecretKey,
+    ) -> Result<Vec<SignedPoolLifecycleEventV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare(
+            "SELECT q.queue_sequence, q.order_id, q.sats_amount, q.request_commitment, q.block_sequence, b.encoded_block FROM sequencer_queue q JOIN sequencer_blocks b ON b.pool_id=q.pool_id AND b.sequence=q.block_sequence WHERE q.pool_id=?1 AND q.status=1 ORDER BY q.queue_sequence",
+        )?;
+        let rows = statement
+            .query_map(params![pool_id.as_slice()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        drop(connection);
+        let mut due = Vec::new();
+        for (queue_seq, order, sats, commitment, block_seq, block_bytes) in rows {
+            let order = fixed::<32>(&order, "order id")?;
+            let signed_block = SignedPoolBlockV1::decode(&block_bytes)?;
+            if !signed_block.block.entries.iter().any(|entry| {
+                entry.order_id == order
+                    && entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted
+            }) {
+                // Committed rejection rows have no insured exposure to release.
+                continue;
+            }
+            let action = PoolOrderActionV1::release_for(
+                signed_block.block.chain_genesis_hash,
+                pool_id,
+                positive(block_seq)?,
+                positive(queue_seq)?,
+                order,
+                positive(sats)?,
+                fixed::<32>(&commitment, "request commitment")?,
+            );
+            if self
+                .lifecycle_state(pool_id, order)?
+                .is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && now >= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                })
+            {
+                due.push(action);
+            }
+        }
+        due.into_iter()
+            .map(|action| self.append_lifecycle_event(action, now, key))
+            .collect()
+    }
+
+    pub fn order_events(
+        &self,
+        pool_id: PoolId,
+        after_sequence: u64,
+    ) -> Result<Vec<SignedPoolLifecycleEventV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare("SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 AND event_sequence>?2 ORDER BY event_sequence")?;
+        let rows = statement.query_map(
+            params![pool_id.as_slice(), to_i64(after_sequence)?],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        let events = rows
+            .map(|row| {
+                SignedPoolLifecycleEventV1::decode(&row?, &self.sequencer_key)
+                    .map_err(SequencerStoreError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut expected_sequence = after_sequence.saturating_add(1);
+        let mut previous_hash = if after_sequence == 0 {
+            [0; 32]
+        } else {
+            let prior: Option<Vec<u8>> = connection.query_row("SELECT event_hash FROM sequencer_order_events WHERE pool_id=?1 AND event_sequence=?2", params![pool_id.as_slice(),to_i64(after_sequence)?], |row| row.get(0)).optional()?;
+            fixed::<32>(
+                &prior.ok_or(SequencerStoreError::Corrupt("event cursor is not present"))?,
+                "event hash",
+            )?
+        };
+        for event in &events {
+            if event.record.event_sequence != expected_sequence
+                || event.record.previous_event_hash != previous_hash
+                || event.record.action.pool_id != pool_id
+            {
+                return Err(SequencerStoreError::Corrupt(
+                    "lifecycle event chain is inconsistent",
+                ));
+            }
+            expected_sequence = expected_sequence
+                .checked_add(1)
+                .ok_or(SequencerStoreError::IntegerRange)?;
+            previous_hash = event.event_hash()?;
+        }
+        Ok(events)
+    }
+
+    fn lifecycle_state(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<(u64, bool, bool)>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        lifecycle_state_conn(&connection, pool_id, order_id, &self.sequencer_key)
+    }
+
+    fn append_lifecycle_event(
+        &self,
+        action: PoolOrderActionV1,
+        appended_at: u64,
+        key: &SecretKey,
+    ) -> Result<SignedPoolLifecycleEventV1, SequencerStoreError> {
+        if XOnlyPublicKey::from_keypair(&secp256k1::Keypair::from_secret_key(
+            &secp256k1::Secp256k1::new(),
+            key,
+        ))
+        .0
+        .serialize()
+            != self.sequencer_key
+        {
+            return Err(SequencerStoreError::WrongSequencer);
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let context: Option<(Vec<u8>, i64, i64, Vec<u8>, i64, Vec<u8>)> = transaction.query_row(
+            "SELECT p.registration, q.queue_sequence, q.sats_amount, q.request_commitment, q.block_sequence, b.encoded_block FROM sequencer_pools p JOIN sequencer_queue q ON q.pool_id=p.pool_id JOIN sequencer_blocks b ON b.pool_id=q.pool_id AND b.sequence=q.block_sequence WHERE p.pool_id=?1 AND q.order_id=?2 AND q.status=1",
+            params![action.pool_id.as_slice(), action.order_id.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).optional()?;
+        let (registration, queue_seq, sats, commitment, block_seq, block_bytes) =
+            context.ok_or(SequencerStoreError::InvalidLifecycleAction)?;
+        let registration = SignedPoolRegistrationV1::decode(&registration)?;
+        let block = SignedPoolBlockV1::decode(&block_bytes)?;
+        if action.chain_genesis_hash != registration.record.chain_genesis_hash
+            || action.accepted_block_sequence != positive(block_seq)?
+            || action.queue_sequence != positive(queue_seq)?
+            || action.sats_amount != positive(sats)?
+            || action.request_commitment != fixed::<32>(&commitment, "request commitment")?
+            || !block.block.entries.iter().any(|entry| {
+                entry.order_id == action.order_id
+                    && entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted
+            })
+        {
+            return Err(SequencerStoreError::InvalidLifecycleAction);
+        }
+        let expected_actor = match action.kind {
+            PoolOrderActionKind::FiatPaid => registration.record.provider_key,
+            PoolOrderActionKind::Appeal => transaction.query_row("SELECT wallet_key FROM sequencer_intent_auth WHERE pool_id=?1 AND queue_sequence=?2", params![action.pool_id.as_slice(), to_i64(action.queue_sequence)?], |row| row.get::<_, Vec<u8>>(0)).optional()?.map(|key| fixed::<32>(&key, "wallet key")).transpose()?.ok_or(SequencerStoreError::InvalidLifecycleAction)?,
+            PoolOrderActionKind::Release => [0; 32],
+        };
+        if action.actor_key != expected_actor {
+            return Err(SequencerStoreError::InvalidLifecycleAction);
+        }
+        let state = lifecycle_state_tx(
+            &transaction,
+            action.pool_id,
+            action.order_id,
+            &self.sequencer_key,
+        )?;
+        match action.kind {
+            PoolOrderActionKind::FiatPaid if state.is_none() => {}
+            // The provider reported nothing. The payer may appeal once the
+            // public silent-provider delay has passed since the accepting
+            // block; a later FIAT_PAID for this order is then refused.
+            PoolOrderActionKind::Appeal
+                if state.is_none()
+                    && appended_at >= silent_provider_appeal_opens_at(block.block.committed_at) => {
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && appended_at >= paid_at
+                        && appended_at <= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) => {}
+            PoolOrderActionKind::Release
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && appended_at >= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) => {}
+            _ => return Err(SequencerStoreError::InvalidLifecycleAction),
+        }
+        let prior: Option<(i64, Vec<u8>)> = transaction.query_row("SELECT event_sequence,event_hash FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence DESC LIMIT 1", params![action.pool_id.as_slice()], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+        let (sequence, previous_hash) = match prior {
+            Some((seq, hash)) => (
+                positive(seq)?
+                    .checked_add(1)
+                    .ok_or(SequencerStoreError::IntegerRange)?,
+                fixed::<32>(&hash, "event hash")?,
+            ),
+            None => (1, [0; 32]),
+        };
+        let signed =
+            SignedPoolLifecycleEventV1::sign(action, sequence, previous_hash, appended_at, key)?;
+        signed.verify(&self.sequencer_key)?;
+        let encoded = signed.encode()?;
+        let hash = signed.event_hash()?;
+        transaction.execute("INSERT INTO sequencer_order_events(pool_id,event_sequence,event_hash,encoded_event) VALUES(?1,?2,?3,?4)", params![signed.record.action.pool_id.as_slice(),to_i64(sequence)?,hash.as_slice(),encoded.as_slice()])?;
+        transaction.commit()?;
+        Ok(signed)
+    }
+
+    pub fn pool_ids(&self) -> Result<Vec<PoolId>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare(
+            "SELECT pool_id, registration FROM sequencer_pools WHERE halted = 0 ORDER BY pool_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut pools = Vec::new();
+        for (pool_bytes, registration_bytes) in rows {
+            let pool_id = fixed::<32>(&pool_bytes, "pool id")?;
+            let registration = SignedPoolRegistrationV1::decode(&registration_bytes)?;
+            match require_collateral_gate(&connection, &registration.record) {
+                Ok(()) => pools.push(pool_id),
+                Err(SequencerStoreError::PoolHalted)
+                | Err(SequencerStoreError::CollateralNotVerified) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(pools)
+    }
+
+    pub fn head(&self, pool_id: PoolId) -> Result<Option<PoolHead>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let found: Option<(i64, Vec<u8>)> = connection
+            .query_row(
+                "SELECT next_block_sequence, head_hash FROM sequencer_pools WHERE pool_id = ?1",
+                params![pool_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        found
+            .map(|(next, hash)| {
+                Ok(PoolHead {
+                    sequence: positive(next)?.saturating_sub(1),
+                    block_hash: fixed::<32>(&hash, "head hash")?,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn block(
+        &self,
+        pool_id: PoolId,
+        sequence: u64,
+    ) -> Result<Option<SignedPoolBlockV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let bytes: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT encoded_block FROM sequencer_blocks WHERE pool_id = ?1 AND sequence = ?2",
+                params![pool_id.as_slice(), to_i64(sequence)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        bytes
+            .map(|bytes| SignedPoolBlockV1::decode(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn order_block(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<SignedPoolBlockV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let sequence: Option<i64> = connection.query_row(
+            "SELECT block_sequence FROM sequencer_queue WHERE pool_id = ?1 AND order_id = ?2 AND status = 1",
+            params![pool_id.as_slice(), order_id.as_slice()], |row| row.get(0),
+        ).optional()?.flatten();
+        drop(connection);
+        match sequence {
+            Some(seq) => self.block(pool_id, positive(seq)?),
+            None => Ok(None),
+        }
+    }
+
+    pub fn pending_order_sequence(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<u64>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let sequence: Option<i64> = connection
+            .query_row(
+                "SELECT queue_sequence FROM sequencer_queue WHERE pool_id = ?1 AND order_id = ?2 AND status = 0",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        sequence.map(positive).transpose()
+    }
+}
+
+fn require_collateral_gate(
+    connection: &Connection,
+    registration: &absl_protocol::pool_registration::PoolRegistrationV1,
+) -> Result<(), SequencerStoreError> {
+    let halted: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM collateral_pool_halts WHERE genesis_hash = ?1 AND pool_id = ?2)",
+        params![registration.chain_genesis_hash.as_slice(), registration.pool_id.as_slice()],
+        |row| row.get(0),
+    )?;
+    if halted {
+        return Err(SequencerStoreError::PoolHalted);
+    }
+    let verified: Option<(Vec<u8>, i64, Vec<u8>)> = connection
+        .query_row(
+            "SELECT outpoint_set_commitment, collateral_sats, verification_reference
+             FROM collateral_pool_verifications WHERE genesis_hash = ?1 AND pool_id = ?2",
+            params![
+                registration.chain_genesis_hash.as_slice(),
+                registration.pool_id.as_slice()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((commitment, collateral_sats, verification_reference)) = verified else {
+        return Err(SequencerStoreError::CollateralNotVerified);
+    };
+    if commitment.as_slice() != registration.outpoint_set_commitment
+        || u64::try_from(collateral_sats).ok() != Some(registration.collateral_sats)
+        || verification_reference.as_slice() != registration.collateral_verification_ref
+    {
+        return Err(SequencerStoreError::CollateralNotVerified);
+    }
+    Ok(())
+}
+
+fn load_accepted_reservations(
+    transaction: &Transaction<'_>,
+    pool_id: PoolId,
+    registration: &SignedPoolRegistrationV1,
+    expected_head: &[u8; 32],
+    next_sequence: u64,
+) -> Result<(Vec<Reservation>, u64), SequencerStoreError> {
+    // Replay accepted decisions directly from each canonical signed block.
+    let mut blocks = transaction.prepare(
+        "SELECT encoded_block FROM sequencer_blocks WHERE pool_id = ?1 ORDER BY sequence",
+    )?;
+    let rows = blocks.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut reservations = Vec::new();
+    let mut revision = 0_u64;
+    let mut accepted_orders = HashMap::<[u8; 32], (u64, u64, u64, [u8; 32], u64)>::new();
+    let mut previous: Option<SignedPoolBlockV1> = None;
+    let mut last_hash = [0_u8; 32];
+    let mut block_count = 0_u64;
+    for row in rows {
+        let signed = SignedPoolBlockV1::decode(&row?)?;
+        block_count = block_count
+            .checked_add(1)
+            .ok_or(SequencerStoreError::IntegerRange)?;
+        if signed.block.sequence != block_count
+            || signed.block.pool_id != pool_id
+            || signed.block.chain_genesis_hash != registration.record.chain_genesis_hash
+            || signed.block.sequencer_key != registration.record.sequencer_key
+            || signed.block.net_base_sats != registration.record.net_base_sats()
+            || signed.block.aggregate_cap_sats != registration.record.aggregate_cap_sats
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "pool block identity or sequence mismatch",
+            ));
+        }
+        if let Some(prior) = &previous {
+            signed.block.verify_successor_of(&prior.block)?;
+        } else if signed.block.sequence != 1
+            || signed.block.previous_block_hash != [0; 32]
+            || signed.block.active_exposure_before != 0
+        {
+            return Err(SequencerStoreError::Corrupt("invalid first pool block"));
+        }
+        last_hash = signed.block.block_hash()?;
+        for entry in &signed.block.entries {
+            if entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted {
+                revision = revision
+                    .checked_add(1)
+                    .ok_or(SequencerStoreError::IntegerRange)?;
+                accepted_orders.insert(
+                    entry.order_id,
+                    (
+                        signed.block.sequence,
+                        entry.queue_sequence,
+                        entry.sats_amount,
+                        entry.request_commitment,
+                        signed.block.committed_at,
+                    ),
+                );
+                reservations.push(Reservation {
+                    order_id: entry.order_id,
+                    sats: entry.sats_amount,
+                    sequence: revision,
+                    state: OrderState::Reserved,
+                });
+            }
+        }
+        previous = Some(signed);
+    }
+    if block_count.checked_add(1) != Some(next_sequence) || &last_hash != expected_head {
+        return Err(SequencerStoreError::Corrupt(
+            "pool head does not match replayed block history",
+        ));
+    }
+    let mut lifecycle_states = HashMap::<[u8; 32], (u64, bool, bool)>::new();
+    let mut event_statement = transaction.prepare(
+        "SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
+    )?;
+    let event_rows =
+        event_statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut expected_event_seq = 1_u64;
+    let mut previous_event_hash = [0_u8; 32];
+    for row in event_rows {
+        let event = SignedPoolLifecycleEventV1::decode(&row?, &registration.record.sequencer_key)?;
+        if event.record.event_sequence != expected_event_seq
+            || event.record.previous_event_hash != previous_event_hash
+            || event.record.action.pool_id != pool_id
+            || event.record.action.chain_genesis_hash != registration.record.chain_genesis_hash
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "lifecycle event chain is inconsistent",
+            ));
+        }
+        expected_event_seq = expected_event_seq
+            .checked_add(1)
+            .ok_or(SequencerStoreError::IntegerRange)?;
+        previous_event_hash = event.event_hash()?;
+        let order = event.record.action.order_id;
+        let (accepted_block, queue_sequence, sats, commitment, accepted_at) = accepted_orders
+            .get(&order)
+            .copied()
+            .ok_or(SequencerStoreError::Corrupt(
+                "lifecycle event references a non-accepted order",
+            ))?;
+        let action = &event.record.action;
+        if action.accepted_block_sequence != accepted_block
+            || action.queue_sequence != queue_sequence
+            || action.sats_amount != sats
+            || action.request_commitment != commitment
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "lifecycle event order binding is invalid",
+            ));
+        }
+        let expected_actor = match action.kind {
+            PoolOrderActionKind::FiatPaid => registration.record.provider_key,
+            PoolOrderActionKind::Appeal => {
+                let wallet_key: Vec<u8> = transaction.query_row(
+                    "SELECT wallet_key FROM sequencer_intent_auth WHERE pool_id=?1 AND queue_sequence=?2",
+                    params![pool_id.as_slice(), to_i64(queue_sequence)?],
+                    |row| row.get(0),
+                )?;
+                fixed::<32>(&wallet_key, "payer key")?
+            }
+            PoolOrderActionKind::Release => [0; 32],
+        };
+        if action.actor_key != expected_actor {
+            return Err(SequencerStoreError::Corrupt(
+                "lifecycle event actor does not own this action",
+            ));
+        }
+        let mut state = lifecycle_states.get_mut(&order);
+        match event.record.action.kind {
+            PoolOrderActionKind::FiatPaid if state.is_none() => {
+                lifecycle_states.insert(order, (event.record.appended_at, false, false));
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_none()
+                    && event.record.appended_at >= silent_provider_appeal_opens_at(accepted_at) =>
+            {
+                // Silent-provider appeal: disputed from its own append time.
+                lifecycle_states.insert(order, (event.record.appended_at, true, false));
+            }
+            PoolOrderActionKind::Appeal
+                if state.as_ref().is_some_and(|(paid_at, appealed, released)| {
+                    !*appealed
+                        && !*released
+                        && event.record.appended_at >= *paid_at
+                        && event.record.appended_at
+                            <= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let value = state.as_mut().expect("checked above");
+                value.1 = true;
+            }
+            PoolOrderActionKind::Release
+                if state.as_ref().is_some_and(|(paid_at, appealed, released)| {
+                    !*appealed
+                        && !*released
+                        && event.record.appended_at
+                            >= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let value = state.as_mut().expect("checked above");
+                value.2 = true;
+            }
+            _ => {
+                return Err(SequencerStoreError::Corrupt(
+                    "invalid lifecycle event transition",
+                ));
+            }
+        }
+    }
+    drop(event_statement);
+    for reservation in &mut reservations {
+        if let Some((_, appealed, released)) = lifecycle_states.get(&reservation.order_id) {
+            reservation.state = if *released {
+                OrderState::Closed
+            } else if *appealed {
+                OrderState::Disputed
+            } else {
+                OrderState::ClaimWindow
+            };
+        }
+    }
+    Ok((reservations, revision))
+}
+
+fn lifecycle_state_conn(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    sequencer_key: &[u8; 32],
+) -> Result<Option<(u64, bool, bool)>, SequencerStoreError> {
+    let mut statement = connection.prepare(
+        "SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
+    )?;
+    let rows = statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+    let silent_opens_at = accepted_block_committed_at(connection, pool_id, order_id)?
+        .map(silent_provider_appeal_opens_at);
+    let mut sequence = 1_u64;
+    let mut previous_hash = [0_u8; 32];
+    let mut state = None;
+    for row in rows {
+        let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+        if event.record.event_sequence != sequence
+            || event.record.previous_event_hash != previous_hash
+            || event.record.action.pool_id != pool_id
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "lifecycle event chain is inconsistent",
+            ));
+        }
+        sequence = sequence
+            .checked_add(1)
+            .ok_or(SequencerStoreError::IntegerRange)?;
+        previous_hash = event.event_hash()?;
+        if event.record.action.order_id != order_id {
+            continue;
+        }
+        match event.record.action.kind {
+            PoolOrderActionKind::FiatPaid if state.is_none() => {
+                state = Some((event.record.appended_at, false, false))
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_none()
+                    && silent_opens_at.is_some_and(|opens| event.record.appended_at >= opens) =>
+            {
+                state = Some((event.record.appended_at, true, false));
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && event.record.appended_at >= paid_at
+                        && event.record.appended_at
+                            <= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let (paid, _, released) = state.expect("checked above");
+                state = Some((paid, true, released));
+            }
+            PoolOrderActionKind::Release
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && event.record.appended_at
+                            >= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let (paid, appealed, _) = state.expect("checked above");
+                state = Some((paid, appealed, true));
+            }
+            _ => {
+                return Err(SequencerStoreError::Corrupt(
+                    "invalid lifecycle event transition",
+                ));
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn lifecycle_state_tx(
+    transaction: &Transaction<'_>,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    sequencer_key: &[u8; 32],
+) -> Result<Option<(u64, bool, bool)>, SequencerStoreError> {
+    let mut statement = transaction.prepare(
+        "SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
+    )?;
+    let rows = statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+    let silent_opens_at = accepted_block_committed_at(transaction, pool_id, order_id)?
+        .map(silent_provider_appeal_opens_at);
+    let mut sequence = 1_u64;
+    let mut previous_hash = [0_u8; 32];
+    let mut state = None;
+    for row in rows {
+        let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+        if event.record.event_sequence != sequence
+            || event.record.previous_event_hash != previous_hash
+            || event.record.action.pool_id != pool_id
+        {
+            return Err(SequencerStoreError::Corrupt(
+                "lifecycle event chain is inconsistent",
+            ));
+        }
+        sequence = sequence
+            .checked_add(1)
+            .ok_or(SequencerStoreError::IntegerRange)?;
+        previous_hash = event.event_hash()?;
+        if event.record.action.order_id != order_id {
+            continue;
+        }
+        match event.record.action.kind {
+            PoolOrderActionKind::FiatPaid if state.is_none() => {
+                state = Some((event.record.appended_at, false, false))
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_none()
+                    && silent_opens_at.is_some_and(|opens| event.record.appended_at >= opens) =>
+            {
+                state = Some((event.record.appended_at, true, false));
+            }
+            PoolOrderActionKind::Appeal
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && event.record.appended_at >= paid_at
+                        && event.record.appended_at
+                            <= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let (paid, _, released) = state.expect("checked above");
+                state = Some((paid, true, released));
+            }
+            PoolOrderActionKind::Release
+                if state.is_some_and(|(paid_at, appealed, released)| {
+                    !appealed
+                        && !released
+                        && event.record.appended_at
+                            >= paid_at.saturating_add(PAID_APPEAL_WINDOW_SECONDS)
+                }) =>
+            {
+                let (paid, appealed, _) = state.expect("checked above");
+                state = Some((paid, appealed, true));
+            }
+            _ => {
+                return Err(SequencerStoreError::Corrupt(
+                    "invalid lifecycle event transition",
+                ));
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn load_block(
+    transaction: &Transaction<'_>,
+    pool_id: PoolId,
+    sequence: u64,
+) -> Result<Option<SignedPoolBlockV1>, SequencerStoreError> {
+    let bytes: Option<Vec<u8>> = transaction
+        .query_row(
+            "SELECT encoded_block FROM sequencer_blocks WHERE pool_id = ?1 AND sequence = ?2",
+            params![pool_id.as_slice(), to_i64(sequence)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    bytes
+        .map(|bytes| SignedPoolBlockV1::decode(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+fn fixed<const N: usize>(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<[u8; N], SequencerStoreError> {
+    bytes
+        .try_into()
+        .map_err(|_| SequencerStoreError::Corrupt(label))
+}
+fn positive(value: i64) -> Result<u64, SequencerStoreError> {
+    u64::try_from(value)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(SequencerStoreError::Corrupt("expected positive integer"))
+}
+fn to_i64(value: u64) -> Result<i64, SequencerStoreError> {
+    i64::try_from(value).map_err(|_| SequencerStoreError::IntegerRange)
+}
+
+/// Every intent must come from a key with a current, unsuspended payer
+/// registration admitted by this sequencer for the intent's chain. There is
+/// one rule for every kind of payer.
+fn require_active_payer(
+    transaction: &Transaction<'_>,
+    sequencer_key: &[u8; 32],
+    signed_intent: &SignedOrderIntentV1,
+    now: u64,
+) -> Result<(), SequencerStoreError> {
+    let row: Option<(Vec<u8>, i64)> = transaction
+        .query_row(
+            "SELECT registration, suspended FROM sequencer_payers WHERE payer_key = ?1",
+            params![signed_intent.wallet_key.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (bytes, suspended) = row.ok_or(SequencerStoreError::PayerNotRegistered)?;
+    let registration = SignedPayerRegistrationV1::decode(&bytes)?;
+    registration.verify_from(sequencer_key)?;
+    let record = &registration.record;
+    if record.payer_key != signed_intent.wallet_key
+        || record.chain_genesis_hash != signed_intent.intent.chain_genesis_hash
+        || !record.is_valid_at(now)
+    {
+        return Err(SequencerStoreError::PayerNotRegistered);
+    }
+    if suspended != 0 {
+        return Err(SequencerStoreError::PayerSuspended);
+    }
+    Ok(())
+}
+
+/// Commit time of the pool block that accepted `order_id`, if it was accepted.
+fn accepted_block_committed_at(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+) -> Result<Option<u64>, SequencerStoreError> {
+    let block_bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT b.encoded_block FROM sequencer_queue q JOIN sequencer_blocks b ON b.pool_id=q.pool_id AND b.sequence=q.block_sequence WHERE q.pool_id=?1 AND q.order_id=?2 AND q.status=1",
+            params![pool_id.as_slice(), order_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(block_bytes) = block_bytes else {
+        return Ok(None);
+    };
+    let block = SignedPoolBlockV1::decode(&block_bytes)?;
+    let accepted = block.block.entries.iter().any(|entry| {
+        entry.order_id == order_id
+            && entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted
+    });
+    Ok(accepted.then_some(block.block.committed_at))
+}

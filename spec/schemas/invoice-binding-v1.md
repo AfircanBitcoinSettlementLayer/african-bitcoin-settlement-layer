@@ -1,0 +1,9 @@
+# Invoice Binding v1 (working draft)
+
+This provider-signed record is created only after a pool block accepts an order intent and the provider creates a fresh Lightning invoice. The provider sends the invoice package to ABSL; ABSL validates the invoice and binding, stores the private package, and delivers it to the requesting wallet. The record connects the private invoice terms to the public accepted entry. A wallet must verify the sequencer block, the exact matching intent commitment, the private Terms v2, and this provider signature before presenting the invoice as insured.
+
+The record commits to chain, pool, accepted block hash and sequence, queue sequence, order ID, full sats amount, intent commitment, Terms v2 digest, and provider x-only key. Its fixed-width encoding is 264 bytes; its signed form appends a 64-byte BIP340 signature under the provider key. The Rust type validates the signature and cross-checks the intent, block entry, and Terms.
+
+The BOLT11 invoice and payment hash are private response material; neither is published in the pool block. ABSL must parse the invoice independently and compare its amount, payment hash, payee, and expiry with Terms and the accepted intent before delivery. Merely trusting metadata supplied by the provider is insufficient. The 60-second payment clock begins only when the wallet receives the bound invoice package. If invoice generation, validation, or delivery fails, the reserved capacity remains counted until a release entry is accepted by the sequencer. It must never disappear through a provider-local database edit.
+
+This is a working format. The public sequencer endpoint, durable queue, batch scheduler, release record, independent BOLT11 decoder, private invoice relay/storage, settlement evidence endpoint, and wallet application integration are not implemented yet.

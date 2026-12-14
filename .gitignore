@@ -1,0 +1,13 @@
+/target/
+/tmp/
+/output/rendered/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.log
+/secrets/
+/data/

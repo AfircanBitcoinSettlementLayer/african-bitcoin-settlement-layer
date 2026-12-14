@@ -1,0 +1,58 @@
+# ABSL Shared Sequencer Reference Prototype
+
+**Status:** runnable local reference for Block 3, not an audited or production service. It demonstrates durable per-pool queues, 60-second batch boundaries, full-sats admission, sequencer-signed blocks, and public block retrieval. It does not independently verify Bitcoin collateral or provide replicated consensus.
+
+## What it does
+
+`absl-sequencerd` accepts a canonical `OrderIntentV1`, assigns the next queue sequence in a SQLite `BEGIN IMMEDIATE` transaction, and reports `queued` with `insured: false`. At the next UTC minute boundary, one worker takes up to 10,000 queued requests for each registered pool in ascending queue order. It applies the existing full-principal capacity engine, signs one `ABSL-POOLBLOCK/1` record, and atomically stores the signed block, updates the pool head, and marks the queue rows committed. An empty pool queue produces no empty block.
+
+Two orders in one batch cannot spend the same remaining capacity: the first accepted amount is added before the next request is evaluated. The service never partially accepts an order. A wallet should treat an order as insured only after fetching and verifying a signed block that contains that order with `Accepted`.
+
+The database is one shared SQLite file on one sequencer host. SQLite serializes concurrent local/process writers; it does not replicate the service or establish consensus among multiple sequencers. Running multiple hosts with separate databases is unsafe and outside this prototype.
+
+## Start locally
+
+Use a dedicated test key and database. Never place a real key in shell history, source control, or a shared terminal transcript.
+
+```sh
+export ABSL_SEQUENCER_DB="./absl-sequencer.sqlite"
+export ABSL_SEQUENCER_KEY_HEX="<64-hex-character-test-secret-key>"
+export ABSL_SEQUENCER_BIND="127.0.0.1:8090"
+cargo run --offline -p absl-sequencerd
+```
+
+The daemon binds to loopback by default. A non-loopback bind requires `ABSL_SEQUENCER_ALLOW_REMOTE=1`, but that switch does not add authentication or TLS; do not expose this prototype publicly.
+
+Pool registration is imported as a sequencer-signed `SignedPoolRegistrationV1` record. The operator must only produce that record after an external collateral verifier has checked the outpoints and Script policy. The verifier, registration-signing workflow, and secure operator API are not implemented here. Without a valid registration, the daemon rejects intents for that pool.
+
+## HTTP surface
+
+All record bodies use canonical protocol bytes encoded as lowercase or uppercase hex in JSON. Unknown JSON fields are rejected.
+
+| Route | Behavior |
+|---|---|
+| `GET /healthz` | Local health response; explicitly reports `production_ready: false`. |
+| `POST /v1/pools` | Import a sequencer-signed pool registration as `{"record_hex":"..."}`. The signature and configured sequencer identity are checked. |
+| `POST /v1/payers` | Import an `ABSL-PAYER/1` registration as `{"record_hex":"..."}`. It must carry the payer's signature and this sequencer's admission signature, so the route cannot admit anyone by itself. |
+| `GET /v1/payers/{payer_key}` | Return a registered payer's standing: `active`, `suspended` or `expired`. Suspension is an operator action on the store and has no HTTP route, because the daemon has no authentication. |
+| `POST /v1/intents` | Submit an encoded signed order intent. Refused with HTTP 403 unless the signing key has a current, unsuspended payer registration; returns HTTP 202 and a queue sequence with `insured: false`. |
+| `GET /v1/pools/{pool_id}/head` | Return the latest committed block sequence and hash, or `null` before the first block. |
+| `GET /v1/pools/{pool_id}/blocks/{sequence}` | Return a signed canonical block as hex. |
+| `GET /v1/pools/{pool_id}/orders/{order_id}/block` | Return `queued`, `accepted`, `rejected`, or `unknown`; accepted/rejected responses include the signed block. |
+
+An HTTP 202 means “the sequencer durably queued this request.” It does not mean capacity was reserved. A rejected block decision is final for that intent ID; a new attempt needs a fresh order ID and intent. Queue sequence, not request arrival timestamp from the wallet, determines order inside the pool batch.
+
+## Durability and fail-closed behavior
+
+- Queue position assignment is serialized with an immediate SQLite write transaction.
+- Block creation, signature, head update, and queue completion are committed atomically.
+- Before each block, the daemon re-decodes and verifies every stored signed block, checks pool identity and consecutive ancestry, replays accepted entries, and confirms the stored head matches replay. Corrupt or inconsistent history prevents that batch from being committed.
+- Missing pool, malformed intent, wrong chain, duplicate order ID, or unavailable sequencer means no accepted reservation is returned.
+- Full-sats principal is reserved. Per-order requests over 25% of NetBase or requests that exceed the configured aggregate cap are rejected; no partial reservation is created.
+- Reservations remain active indefinitely in this Block 3 slice because sequencer-signed release/status records and their lifecycle rules are not implemented yet. Do not use it for live orders.
+
+## Not implemented / not claimed
+
+The service trusts the sequencer operator and the imported pool registration. It does not prove that collateral exists, remains unspent, has enough confirmations, belongs to the stated Script, or is not partially reused in another outpoint set. Registration does not verify outpoint overlap across different set commitments. There is no authentication, TLS, rate limiting, key manager, multi-host consensus, fork gossip, public replication, release lifecycle, invoice mediation, provider/wallet integration, or production backup/restore procedure. Pool status cannot be independently trusted until those controls and their verification rules exist.
+
+The source code is a prototype implementation of Block 3's queue and batch-commit mechanism. It is not a completed insured settlement system and must not be connected to mainnet funds.

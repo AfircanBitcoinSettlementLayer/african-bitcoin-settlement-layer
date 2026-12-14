@@ -42,4 +42,4 @@ For details and examples, see the [block pages](blocks/README.md).
 
 A database entry does not make collateral spendable. A signature does not prove the signer told the truth. A Lightning invoice status supplied by a provider-controlled backend is not an independent settlement oracle. A `FIAT_PAID` event is a provider assertion. A tally does not by itself create a valid Bitcoin spend. Bitcoin Script cannot read the ABSL case database or determine whether fiat was delivered. Every layer must be integrated and independently checked before the intended protection exists.
 
-The prototype code is in a separate repository that is not public yet. Its local tests are engineering evidence for selected components, not proof of end-to-end safety. The system remains unaudited and unsuitable for real funds.
+The prototype code is in this repository. Its local tests are engineering evidence for selected components, not proof of end-to-end safety. The system remains unaudited and unsuitable for real funds.

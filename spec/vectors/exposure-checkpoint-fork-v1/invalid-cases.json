@@ -1,0 +1,60 @@
+{
+  "status": "rejection-cases",
+  "cases": [
+    {
+      "name": "exposure-sequence-zero",
+      "mutation": "Set exposure sequence to zero.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "first-entry-not-reserve",
+      "mutation": "Use Release or Restore at sequence 1, or set active_exposure_after different from sats_amount.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "later-entry-zero-parent",
+      "mutation": "Use a zero previous entry hash after sequence 1.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "exposure-total-overflow-or-underflow",
+      "mutation": "Set active_exposure_after to a value other than the checked prior total plus or minus the action amount.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "reservation-reference-mismatch",
+      "mutation": "Reference a missing or invalidly signed reservation record, or one with a different chain, provider, order, Terms digest, or amount.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "checkpoint-head-mismatch",
+      "mutation": "Checkpoint chain, provider, collateral set, sequence, exposure head hash, or active total differs from the referenced exposure head.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "fork-records-do-not-equivocate",
+      "mutation": "Fork evidence entries have different provider/chain/set/sequence/parent fields, equal entry hashes, or an invalid signature.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "fork-evidence-noncanonical-order",
+      "mutation": "Swap the two signed entries so their raw entry hashes are not in ascending lexicographic order.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "fork-branch-incomplete-or-not-linked",
+      "mutation": "Supply a branch that does not start at sequence 1, does not link each entry, or does not end at the matching fork evidence entry.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "duplicate-obligation-conflicting-amount",
+      "mutation": "The same (order_id, terms_digest) is active in both branches with different sats amounts.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "wrong-fork-disposition",
+      "mutation": "Set disposition to anything other than STOP_NEW_INSURED_ORDERS.",
+      "expected_error": "InvalidRecordChain"
+    }
+  ]
+}

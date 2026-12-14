@@ -1,0 +1,201 @@
+//! Deterministic fixed-shape Bitcoin transaction construction and checks.
+//!
+//! These helpers enforce transaction arithmetic and shape. They do not prove
+//! that a Block 6 decision is valid, that a freeze trigger occurred, or that
+//! signers followed the policy. Those checks must happen before signing.
+
+use miniscript::bitcoin::{
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, absolute::LockTime,
+    transaction::Version,
+};
+
+use crate::bitcoin_script::F1_CSV_DELAY_BLOCKS;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimantPayoutV1 {
+    /// Stable order identifier used for deterministic output ordering.
+    pub order_id: [u8; 32],
+    pub script_pubkey: ScriptBuf,
+    /// Exact sats owed to this claimant. Miner fees are never deducted here.
+    pub principal_sats: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedPayoutRequestV1 {
+    pub source_outpoint: OutPoint,
+    pub source_value_sats: u64,
+    pub successor_script_pubkey: ScriptBuf,
+    pub claims: Vec<ClaimantPayoutV1>,
+    pub miner_fee_sats: u64,
+    /// Deployment parameter derived from the selected output scripts and
+    /// relay policy. Must be set from the parameter registry; never guessed.
+    pub minimum_output_sats: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedPayoutError {
+    EmptyClaims,
+    EmptyScript,
+    ZeroPrincipal,
+    DuplicateOrderId,
+    OutputBelowConfiguredFloor,
+    ArithmeticOverflow,
+    InsufficientSuccessorValue,
+    ZeroFee,
+    InvalidRequest,
+}
+
+/// Build an F1 fixed-shape payout transaction. It has one F input, uses the
+/// 288-block block-based CSV sequence, pays every listed principal exactly,
+/// and places the successor collateral output last. The supplied fee is
+/// subtracted only from that successor output.
+pub fn build_f1_payout_transaction_v1(
+    request: &FixedPayoutRequestV1,
+) -> Result<Transaction, FixedPayoutError> {
+    if request.claims.is_empty() {
+        return Err(FixedPayoutError::EmptyClaims);
+    }
+    if request.successor_script_pubkey.is_empty() || request.minimum_output_sats == 0 {
+        return Err(FixedPayoutError::InvalidRequest);
+    }
+    if request.miner_fee_sats == 0 {
+        return Err(FixedPayoutError::ZeroFee);
+    }
+
+    let mut claims = request.claims.clone();
+    claims.sort_by_key(|claim| claim.order_id);
+    if claims.iter().any(|claim| claim.script_pubkey.is_empty()) {
+        return Err(FixedPayoutError::EmptyScript);
+    }
+    if claims.iter().any(|claim| claim.principal_sats == 0) {
+        return Err(FixedPayoutError::ZeroPrincipal);
+    }
+    if claims
+        .windows(2)
+        .any(|pair| pair[0].order_id == pair[1].order_id)
+    {
+        return Err(FixedPayoutError::DuplicateOrderId);
+    }
+    if claims
+        .iter()
+        .any(|claim| claim.principal_sats < request.minimum_output_sats)
+    {
+        return Err(FixedPayoutError::OutputBelowConfiguredFloor);
+    }
+
+    let principal_total = claims.iter().try_fold(0u64, |sum, claim| {
+        sum.checked_add(claim.principal_sats)
+            .ok_or(FixedPayoutError::ArithmeticOverflow)
+    })?;
+    let successor_value = request
+        .source_value_sats
+        .checked_sub(principal_total)
+        .and_then(|value| value.checked_sub(request.miner_fee_sats))
+        .ok_or(FixedPayoutError::InsufficientSuccessorValue)?;
+    if successor_value < request.minimum_output_sats {
+        return Err(FixedPayoutError::InsufficientSuccessorValue);
+    }
+
+    let mut outputs = claims
+        .into_iter()
+        .map(|claim| TxOut {
+            value: Amount::from_sat(claim.principal_sats),
+            script_pubkey: claim.script_pubkey,
+        })
+        .collect::<Vec<_>>();
+    outputs.push(TxOut {
+        value: Amount::from_sat(successor_value),
+        script_pubkey: request.successor_script_pubkey.clone(),
+    });
+
+    Ok(Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: request.source_outpoint,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
+            witness: Default::default(),
+        }],
+        output: outputs,
+    })
+}
+
+/// Recheck a fixed payout's accounting without relying on builder output.
+/// Returns the actual fee (input value minus all outputs) on success.
+pub fn check_f1_payout_transaction_v1(
+    transaction: &Transaction,
+    source_outpoint: OutPoint,
+    source_value_sats: u64,
+    expected_claims: &[ClaimantPayoutV1],
+    expected_successor_script_pubkey: &ScriptBuf,
+    expected_fee_sats: u64,
+    minimum_output_sats: u64,
+) -> Result<u64, FixedPayoutError> {
+    if expected_claims.is_empty()
+        || expected_successor_script_pubkey.is_empty()
+        || expected_fee_sats == 0
+        || minimum_output_sats == 0
+        || transaction.version != Version::TWO
+        || transaction.lock_time != LockTime::ZERO
+        || transaction.input.len() != 1
+        || transaction.output.len() != expected_claims.len() + 1
+        || transaction.input[0].previous_output != source_outpoint
+        || transaction.input[0].sequence.to_consensus_u32() != u32::from(F1_CSV_DELAY_BLOCKS)
+    {
+        return Err(FixedPayoutError::InvalidRequest);
+    }
+
+    let mut claims = expected_claims.to_vec();
+    claims.sort_by_key(|claim| claim.order_id);
+    if claims
+        .windows(2)
+        .any(|pair| pair[0].order_id == pair[1].order_id)
+    {
+        return Err(FixedPayoutError::DuplicateOrderId);
+    }
+    let mut expected_total = 0u64;
+    for (claim, output) in claims.iter().zip(&transaction.output) {
+        if claim.principal_sats == 0
+            || claim.script_pubkey.is_empty()
+            || claim.principal_sats < minimum_output_sats
+            || output.value.to_sat() != claim.principal_sats
+            || output.script_pubkey != claim.script_pubkey
+        {
+            return Err(FixedPayoutError::OutputBelowConfiguredFloor);
+        }
+        expected_total = expected_total
+            .checked_add(claim.principal_sats)
+            .ok_or(FixedPayoutError::ArithmeticOverflow)?;
+    }
+
+    let output_total = transaction.output.iter().try_fold(0u64, |sum, output| {
+        if output.value.to_sat() < minimum_output_sats {
+            return Err(FixedPayoutError::OutputBelowConfiguredFloor);
+        }
+        sum.checked_add(output.value.to_sat())
+            .ok_or(FixedPayoutError::ArithmeticOverflow)
+    })?;
+    if output_total > source_value_sats {
+        return Err(FixedPayoutError::InsufficientSuccessorValue);
+    }
+    let fee = source_value_sats - output_total;
+    if fee == 0 {
+        return Err(FixedPayoutError::ZeroFee);
+    }
+    let successor = transaction
+        .output
+        .last()
+        .ok_or(FixedPayoutError::EmptyClaims)?;
+    if fee != expected_fee_sats || successor.script_pubkey != *expected_successor_script_pubkey {
+        return Err(FixedPayoutError::InvalidRequest);
+    }
+    let successor_expected = source_value_sats
+        .checked_sub(expected_total)
+        .and_then(|value| value.checked_sub(fee))
+        .ok_or(FixedPayoutError::InsufficientSuccessorValue)?;
+    if successor.value.to_sat() != successor_expected {
+        return Err(FixedPayoutError::InvalidRequest);
+    }
+    Ok(fee)
+}

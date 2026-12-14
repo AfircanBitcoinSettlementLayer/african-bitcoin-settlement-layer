@@ -1,0 +1,45 @@
+{
+  "status": "rejection-cases",
+  "cases": [
+    {
+      "name": "sequence-zero",
+      "mutation": "Set sequence to 0.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "first-record-nonzero-parent",
+      "mutation": "Set sequence to 1 and previous_record_hash to any nonzero value.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "later-record-zero-parent",
+      "mutation": "Set sequence to 2 or greater and previous_record_hash to 32 zero bytes.",
+      "expected_error": "InvalidRecordChain"
+    },
+    {
+      "name": "terms-chain-mismatch",
+      "mutation": "Sign a reservation whose chain_genesis_hash differs from the supplied Terms record.",
+      "expected_error": "ReservationTermsMismatch"
+    },
+    {
+      "name": "terms-order-mismatch",
+      "mutation": "Sign a reservation whose order_id differs from the supplied Terms record.",
+      "expected_error": "ReservationTermsMismatch"
+    },
+    {
+      "name": "terms-amount-mismatch",
+      "mutation": "Sign a reservation whose sats_amount differs from the supplied Terms record.",
+      "expected_error": "ReservationTermsMismatch"
+    },
+    {
+      "name": "terms-digest-mismatch",
+      "mutation": "Sign a reservation with a Terms digest other than the digest of the supplied Terms record.",
+      "expected_error": "TermsDigestMismatch"
+    },
+    {
+      "name": "signature-mutation",
+      "mutation": "Change one byte of a valid 64-byte signature after signing.",
+      "expected_error": "InvalidSchnorrSignature"
+    }
+  ]
+}

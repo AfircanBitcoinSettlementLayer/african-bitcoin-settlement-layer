@@ -1,0 +1,15 @@
+{
+  "status": "self-generated-draft",
+  "warning": "Deterministic fixture only; salt and script are public here and must never be reused for a real payer.",
+  "input": {
+    "chain_genesis_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+    "salt": "3333333333333333333333333333333333333333333333333333333333333333",
+    "script_pubkey": "00141111111111111111111111111111111111111111"
+  },
+  "expected": {
+    "script_pubkey_length": 22,
+    "compact_size_hex": "16",
+    "commitment_preimage_hex": "4142534c2f726566756e642f7632000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f33333333333333333333333333333333333333333333333333333333333333331600141111111111111111111111111111111111111111",
+    "refund_commitment": "1ba686062ea021c3daaa2f807deb12731b29c38edce9e5936a5c2ee70d544eb2"
+  }
+}

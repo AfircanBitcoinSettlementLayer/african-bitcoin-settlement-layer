@@ -1,0 +1,13 @@
+[package]
+name = "absl-boards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+absl-protocol = { path = "../absl-protocol" }
+absl-engine = { path = "../absl-engine" }
+
+[lints]
+workspace = true

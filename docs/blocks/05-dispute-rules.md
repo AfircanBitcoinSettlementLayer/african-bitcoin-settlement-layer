@@ -10,9 +10,7 @@ The normal order remains fully reserved while disputed. The special pro-rata cla
 
 ## Claim amount and timing
 
-**Open conflict.** Block 4 closes an order 30 minutes after `FIAT_PAID` if no appeal arrives, while the dispute calculation described next still allows a much longer filing period. The agreed direction is a single appeal window; the longer filing rule below is still in the prototype and is to be retired.
-
-The working claim window is calculated from the latest of the delivery deadline, the provider’s delivery-status observation and the payer’s notice, with a 72-hour filing period and an absolute cap of five days after the delivery deadline. For a default, the working exact-sats formula is based on the undelivered local value as a proportion of the agreed local amount, multiplied by the original sats principal, rounded up and capped at the original principal; confirmed sats refunds are deducted. No BTC price or fiat conversion changes the principal after the trade.
+There is one appeal rule. After the provider reports `FIAT_PAID`, the payer has 30 minutes from the sequencer’s recorded time to appeal. If the provider reports nothing, the payer may appeal once 46 minutes have passed since the order was accepted, and that path stays open. An earlier draft allowed a 72-hour filing period with a five-day cap; it was removed in December 2026 because it conflicted with the appeal window. For a default, the working exact-sats formula is based on the undelivered local value as a proportion of the agreed local amount, multiplied by the original sats principal, rounded up and capped at the original principal; confirmed sats refunds are deducted. No BTC price or fiat conversion changes the principal after the trade.
 
 For example, if a 10,000-sat order covered 100 units of local value and the panel finds that 25 units were undelivered, the working formula gives 2,500 sats before subtracting any confirmed sats refund. The panel decides the factual inputs; the engine only calculates from them.
 

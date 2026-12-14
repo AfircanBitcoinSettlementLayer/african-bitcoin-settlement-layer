@@ -1,0 +1,22 @@
+//! Canonical ABSL wire types, encodings, signatures, and validation.
+//!
+//! This crate is the sole owner of protocol byte layouts. Do not add service,
+//! database, HTTP, Lightning, or Bitcoin RPC policy here.
+
+pub mod dispute_case;
+pub mod dispute_vote;
+pub mod errors;
+pub mod exposure;
+pub mod fiat_offer;
+pub mod invoice_binding;
+pub mod keys;
+pub mod order_intent;
+pub mod payer_registration;
+pub mod pool_block;
+pub mod pool_lifecycle;
+pub mod pool_registration;
+pub mod receipts;
+pub mod refund;
+pub mod reservation_record;
+pub mod terms;
+pub mod version;

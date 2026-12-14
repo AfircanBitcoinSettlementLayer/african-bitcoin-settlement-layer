@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/absl-protocol",
+    "crates/absl-engine",
+    "crates/absl-adapters",
+    "crates/absl-boards",
+    "crates/absl-api",
+    "apps/absl-providerd",
+    "apps/absl-sequencerd",
+    "apps/absl-boardd",
+    "apps/abslctl",
+    "clients/absl-wallet-sdk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"

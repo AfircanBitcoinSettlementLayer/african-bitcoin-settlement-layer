@@ -1,0 +1,50 @@
+{
+  "status": "rejection-cases",
+  "cases": [
+    {
+      "name": "wrong-record-length",
+      "mutation": "Remove one byte or append one byte to the 337-byte record.",
+      "expected_error": "WrongLength"
+    },
+    {
+      "name": "unknown-version-tag",
+      "mutation": "Change any byte in the 12-byte ABSL-TERMS/2 tag.",
+      "expected_error": "UnsupportedVersion"
+    },
+    {
+      "name": "zero-principal",
+      "mutation": "Set sats_amount to zero.",
+      "expected_error": "ZeroAmount"
+    },
+    {
+      "name": "zero-required-identifier",
+      "mutation": "Set any required 32-byte chain, order, payment hash, refund commitment, collateral, policy, or parameter-set identifier to 32 zero bytes.",
+      "expected_error": "ZeroIdentifier"
+    },
+    {
+      "name": "zero-delivery-window",
+      "mutation": "Set window_seconds to zero.",
+      "expected_error": "InvalidInvoiceWindow"
+    },
+    {
+      "name": "expiry-not-after-creation",
+      "mutation": "Set invoice_expiry less than or equal to invoice_created_at.",
+      "expected_error": "InvalidInvoiceWindow"
+    },
+    {
+      "name": "invoice-expiry-over-60-seconds",
+      "mutation": "Set invoice_expiry more than 60 seconds after invoice_created_at.",
+      "expected_error": "InvalidInvoiceWindow"
+    },
+    {
+      "name": "invalid-xonly-log-key",
+      "mutation": "Set log_key_ref to bytes that do not encode an x-only secp256k1 point.",
+      "expected_error": "InvalidXOnlyPublicKey"
+    },
+    {
+      "name": "invalid-compressed-payee-key",
+      "mutation": "Set ln_payee_node_id to bytes that do not encode a compressed secp256k1 point.",
+      "expected_error": "InvalidCompressedPublicKey"
+    }
+  ]
+}

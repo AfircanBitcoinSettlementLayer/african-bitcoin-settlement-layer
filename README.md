@@ -12,7 +12,26 @@ ABSL connects businesses. A **provider** holds Bitcoin collateral and delivers l
 
 ## What this repository contains
 
-This repository holds the public documentation. The Rust prototype is developed in a separate repository that is not public yet. Statements such as “exists in code” describe that prototype; they cannot be checked from this repository today.
+- **Reader guide** in [`docs/`](docs/01-what-is-absl.md): plain-language pages on what ABSL is and how each block works.
+- **Rust prototype** in `crates/`, `apps/` and `clients/`: the protocol records, the capacity and dispute engines, the sequencer and provider services, and a wallet-side verifier. See [CODEBASE.md](CODEBASE.md) for its current status and [STRUCTURE.md](STRUCTURE.md) for what each directory holds.
+- **Specifications** in [`spec/`](spec/schemas/README.md): the draft byte formats and test vectors, and a map of [which rules the code enforces today](spec/ABSL_IMPLEMENTED_RULEBOOK.md).
+- **Build plan** in [`docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md`](docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md): all ten blocks, their status and what gates each one.
+
+The code is a prototype. It is published so that its claims can be checked, not because it is ready to use.
+
+## Build and test
+
+You need Rust 1.85 or newer.
+
+```bash
+cargo test --workspace
+```
+
+The tests use fixed test keys and mock Lightning and Bitcoin nodes. Nothing in the suite touches a real network or real funds.
+
+## Taking part
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to give feedback or propose a change, and [SECURITY.md](SECURITY.md) for how to report a flaw privately. The project is licensed under [Apache-2.0](LICENSE).
 
 ## Read in order
 

@@ -1,0 +1,13 @@
+[package]
+name = "abslctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+absl-protocol = { path = "../../crates/absl-protocol" }
+absl-engine = { path = "../../crates/absl-engine" }
+
+[lints]
+workspace = true
