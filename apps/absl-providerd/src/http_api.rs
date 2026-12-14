@@ -47,6 +47,11 @@ pub struct ProviderHttpConfig {
     pub parameter_set_hash: [u8; 32],
     pub order_window_seconds: u32,
     pub capacity_conditions: CapacityConditions,
+    /// The legacy provider-local `/v1/orders` routes create an invoice before
+    /// any shared-ledger reservation and bind no fiat offer. They stay off
+    /// unless an operator turns them on for local testing; the supported
+    /// order path is the sequencer's intent, relay and offer flow.
+    pub enable_legacy_local_orders: bool,
 }
 
 #[derive(Clone)]
@@ -61,6 +66,7 @@ pub struct ProviderHttpState {
 enum HttpApiError {
     BadRequest,
     Conflict,
+    LegacyRouteDisabled,
     LightningUnavailable,
     LightningRejected,
     InvalidInvoice,
@@ -71,6 +77,10 @@ impl IntoResponse for HttpApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid order request"),
+            Self::LegacyRouteDisabled => (
+                StatusCode::GONE,
+                "legacy provider-local orders are disabled; open orders through the ABSL sequencer",
+            ),
             Self::Conflict => (
                 StatusCode::CONFLICT,
                 "order could not be reserved at current capacity",
@@ -117,6 +127,9 @@ async fn create_order(
     State(state): State<ProviderHttpState>,
     Json(request): Json<CreateOrderHttpRequest>,
 ) -> Result<Json<CreateOrderHttpResponse>, HttpApiError> {
+    if !state.config.enable_legacy_local_orders {
+        return Err(HttpApiError::LegacyRouteDisabled);
+    }
     let result = tokio::task::spawn_blocking(move || create_order_blocking(state, request))
         .await
         .map_err(|_| HttpApiError::Internal)??;
@@ -573,6 +586,7 @@ mod tests {
                     ledger_verified: true,
                     fork_resolved: true,
                 },
+                enable_legacy_local_orders: true,
             },
         }
     }
@@ -588,6 +602,26 @@ mod tests {
             sats,
             hex(&[5; 32])
         )
+    }
+
+    #[tokio::test]
+    async fn legacy_local_orders_are_refused_unless_the_operator_enables_them() {
+        let mut provider_state = state(SecretKey::from_slice(&[1; 32]).unwrap());
+        provider_state.config.enable_legacy_local_orders = false;
+        let response = router(provider_state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/orders")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body([3; 32], 20_000)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+        // Nothing was reserved and no invoice was created.
+        assert_eq!(provider_state.store.revision().unwrap(), 0);
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ Eight fixes were agreed. Their status:
 |---|---|---|
 | 1 | Make the rulebook match the sequencer design | Open (rule-writing) |
 | 2 | Define the payer role | Record, sequencer enforcement and schema implemented 2026-12-14; admission criteria, registrar governance, bond/fee and per-payer limits open |
-| 3 | Sign the fiat promise | Record, wallet check, provider gate and schema implemented 2026-12-14; HTTP relay, rail registry and window-start rule open |
+| 3 | Sign the fiat promise | Record, wallet check, provider gate and schema implemented 2026-12-14. Same day: private HTTP relay in the sequencer (`ABSL-RELAY/1`), payer acceptance recorded, and `FIAT_PAID` refused by the sequencer without it; legacy `/v1/orders` off by default. Rail registry, window-start rule, BOLT11 decoding at the relay, and the provider service driving the relay itself are open |
 | 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 46 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
 | 5 | Connect a decision to a payout | Open |
 | 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Open |

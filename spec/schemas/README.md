@@ -8,6 +8,7 @@
 - [`pool-lifecycle-v1.md`](pool-lifecycle-v1.md): draft actor-authorized and sequencer-appended order lifecycle events.
 - [`invoice-binding-v1.md`](invoice-binding-v1.md): draft binding between a private invoice Terms record and an accepted pool-block entry.
 - [`fiat-offer-v1.md`](fiat-offer-v1.md): draft provider-signed, payer-accepted delivery promise (amount, currency, rail, window, recipient commitment) bound to one order.
+- [`relay-access-v1.md`](relay-access-v1.md): draft signed access record and the sequencer's private order relay routes (intent, invoice package, fiat offer, acceptance).
 - [`payer-registration-v1.md`](payer-registration-v1.md): draft registration for the single payer role; required before any order intent is queued.
 - [`refund-commitment-v2.md`](refund-commitment-v2.md): on-chain refund-script commitment.
 - [`payer-receipt-v1.md`](payer-receipt-v1.md): payer-signed payment claim, not settlement proof.

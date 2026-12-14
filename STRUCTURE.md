@@ -7,7 +7,7 @@
 - **Pure state machine:** `crates/absl-engine/` owns deterministic order transitions, reservations, capacity arithmetic, and fork records. It has no network or database code.
 - **Persistence adapter:** `crates/absl-adapters/src/storage.rs` provides the legacy provider-local ledger. `sequencer.rs` provides SQLite-backed pool queues and atomic shared-sequencer block commits on one host. Neither establishes replicated consensus across hosts.
 - **Other adapters at the edges:** Lightning, Bitcoin chain, and HTTP transport remain interfaces. The first implementation uses fake adapters; real integrations come after conformance behavior is stable.
-- **Selected target authority:** one shared sequencer commits public, per-pool reservation blocks for the first open-ledger prototype. The connected `/v1/orders` route is still the legacy provider-local implementation. `absl-boards` and `absl-boardd` remain legacy scaffolds and are not part of the selected single-sequencer design.
+- **Selected target authority:** one shared sequencer commits public, per-pool reservation blocks for the first open-ledger prototype. Orders run through the sequencer's routes: intent, accepting block, private package relay, payer-accepted fiat offer, then `FIAT_PAID`. The provider-local `/v1/orders` route is legacy and disabled by default. `absl-boards` and `absl-boardd` remain legacy scaffolds and are not part of the selected single-sequencer design.
 - **Tests and vectors are part of the protocol:** canonical examples live under `spec/vectors/`; executable integration tests live under `tests/`.
 
 ## Directory tree

@@ -56,7 +56,7 @@ If admission fails, the API attempts invoice cancellation and does not disclose 
 
 `POST /v1/orders/{order_id}/payment-status` accepts the canonical Terms bytes and checks them against the provider-signed reservation before asking the injected Lightning backend about the matching payment hash. A matching settled status and amount advances the ledger to `Paid`; `Pending` and `Unknown` do not change order state or release capacity. This endpoint reports the provider's configured node view, not independent public proof. There is also `/healthz`. The router is a library component. The `absl-providerd` executable does not yet load configuration, instantiate a Lightning connector, or start the server.
 
-`open_ledger.rs` adds the future ABSL invoice-delivery gate: it requires an independent BOLT11 decoder, checks decoded invoice claims against Terms, verifies the accepted pool block and signed invoice binding, and then builds the private wallet package. It is not exposed as an HTTP route and does not store or relay invoices yet.
+`open_ledger.rs` adds the future ABSL invoice-delivery gate: it requires an independent BOLT11 decoder, checks decoded invoice claims against Terms, verifies the accepted pool block and signed invoice binding, and then builds the private wallet package. It is not itself an HTTP route. Since 2026-12-14 the sequencer store and daemon hold the private relay (`deliver_order_package`, `accept_order_offer`, `relayed_order`): they store and relay the invoice package and fiat offer and gate `FIAT_PAID` on the payer's acceptance, without decoding the invoice. `POST /v1/orders` is refused unless `enable_legacy_local_orders` is set.
 
 ### 5. Wallet verification library
 

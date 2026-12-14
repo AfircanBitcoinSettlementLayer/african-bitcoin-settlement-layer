@@ -17,6 +17,7 @@ pub mod pool_lifecycle;
 pub mod pool_registration;
 pub mod receipts;
 pub mod refund;
+pub mod relay_access;
 pub mod reservation_record;
 pub mod terms;
 pub mod version;

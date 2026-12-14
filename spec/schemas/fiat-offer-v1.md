@@ -61,10 +61,10 @@ It proves the provider promised these delivery terms for this order and the paye
 
 ## Open items
 
-- Which event starts the delivery window. The working reading is payment settlement as recorded by the sequencer; the lifecycle rule must adopt it.
+- Which event starts the delivery window. The working reading is payment settlement as recorded by the sequencer; the lifecycle rule must adopt it. The relay records when the payer accepted, which is a second candidate.
 - The rail registry and its class mapping.
 - How a `Service` delivery is evidenced (token, receipt number). The five-point delivery test in the Rulebook was written for money transfers.
-- Where the accepted offer is stored and how it is relayed privately. The HTTP package response does not carry it yet.
+- Retention of the relayed offer after an order closes. Storage and private relay are defined in [`relay-access-v1.md`](relay-access-v1.md): the sequencer stores the provider's signed offer, records the payer's acceptance, and refuses `FIAT_PAID` without it.
 - An exchange-rate field is deliberately absent. The promise is the local amount; the rate is whatever those two numbers imply.
 
 Vector: [`../vectors/fiat-offer-v1/`](../vectors/fiat-offer-v1/).

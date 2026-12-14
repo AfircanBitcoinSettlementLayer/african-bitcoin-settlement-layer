@@ -29,7 +29,7 @@ The wallet finds a provider, requests an order, checks the returned terms and pr
 
 In the target open-ledger design, the provider node receives an ABSL-committed order reservation, creates a fresh Lightning invoice, and sends that invoice and its private terms to ABSL. ABSL validates the invoice against the accepted order before privately delivering it to the wallet. The provider node still reports its Lightning backend's settlement state; ABSL records that evidence against the order.
 
-The code currently has a legacy provider endpoint that creates an invoice before attempting a local reservation. The ABSL-mediated flow is represented by draft protocol records and a validation/package gate, but the sequencer and HTTP route are not connected yet.
+The code currently has a legacy provider endpoint that creates an invoice before attempting a local reservation. That endpoint is now off unless an operator enables it. The ABSL-mediated flow runs through the sequencer's HTTP routes in a prototype: intent, accepting block, private relay of the provider's invoice package and fiat offer, payer acceptance, then `FIAT_PAID`. The relay does not decode the invoice itself and has no transport security yet.
 
 ### Reservation ledger
 
@@ -70,7 +70,7 @@ Discovery is an optional front door. It can help a customer or provider find a c
 7. **Settlement and fiat:** The provider's Lightning node reports settlement; ABSL records the exact hash/amount status and its evidence source. The provider then delivers fiat. The provider-node report remains an operator attestation unless a separate independent evidence source is added.
 8. **Close or dispute:** The system records acknowledgement, expiry, refund, or dispute evidence under the private access rules. Capacity is released only by an explicit accepted public ledger release record.
 
-The current `/v1/orders` route is legacy and does not implement this lifecycle. It still creates the invoice before local reservation and returns it after that local commit.
+The `/v1/orders` route is legacy and does not implement this lifecycle; it is disabled by default. The sequencer's relay routes implement the order, package and offer steps of this lifecycle in a prototype.
 
 ## 5. Exposure and capacity accounting
 

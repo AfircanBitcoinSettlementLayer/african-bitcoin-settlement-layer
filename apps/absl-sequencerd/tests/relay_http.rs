@@ -1,0 +1,417 @@
+//! The open-ledger order flow over the sequencer's HTTP routes: intent, block,
+//! private relay of the provider's package, payer acceptance, FIAT_PAID.
+//!
+//! Pool registration and block commit are done on the store directly: the
+//! first needs verified Bitcoin collateral and the second runs on a timer.
+
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use absl_adapters::{bitcoin::VerifiedPoolCollateral, sequencer::SqliteSequencerStore};
+use absl_protocol::{
+    fiat_offer::{
+        AcceptedFiatOfferV1, DeliveryClass, DeliveryKind, FiatOfferV1, SignedFiatOfferV1, rail_id,
+        recipient_commitment,
+    },
+    invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
+    order_intent::{OrderIntentV1, SignedOrderIntentV1},
+    payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
+    pool_block::SignedPoolBlockV1,
+    pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1, SignedPoolLifecycleEventV1},
+    pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    relay_access::{RelayAccessV1, SignedRelayAccessV1},
+    terms::TermsV2,
+};
+use absl_sequencerd::{AppState, RELAY_ACCESS_HEADER, router};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CHAIN: [u8; 32] = [1; 32];
+const POLICY: [u8; 32] = [2; 32];
+const ORDER: [u8; 32] = [5; 32];
+const PROVIDER: u8 = 20;
+const SEQUENCER: u8 = 21;
+const PAYER: u8 = 22;
+const OUTSIDER: u8 = 23;
+
+fn secret(byte: u8) -> SecretKey {
+    SecretKey::from_slice(&[byte; 32]).unwrap()
+}
+
+fn xonly(byte: u8) -> [u8; 32] {
+    XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(&Secp256k1::new(), &secret(byte)))
+        .0
+        .serialize()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+async fn call(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    call(
+        app,
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+async fn relay(app: &Router, pool: [u8; 32], party: u8, issued_at: u64) -> (StatusCode, Value) {
+    let access = SignedRelayAccessV1::sign(
+        RelayAccessV1 {
+            pool_id: pool,
+            order_id: ORDER,
+            party_key: xonly(party),
+            issued_at,
+        },
+        &secret(party),
+    )
+    .unwrap();
+    call(
+        app,
+        Request::builder()
+            .uri(format!(
+                "/v1/pools/{}/orders/{}/relay",
+                hex(&pool),
+                hex(&ORDER)
+            ))
+            .header(RELAY_ACCESS_HEADER, hex(&access.encode().unwrap()))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn open_ledger_order_runs_end_to_end_over_http() {
+    let store = Arc::new(SqliteSequencerStore::in_memory(xonly(SEQUENCER)).unwrap());
+    let outpoints = [PoolOutPointV1 {
+        txid: [3; 32],
+        vout: 0,
+    }];
+    let commitment = PoolRegistrationV1::outpoint_set_commitment(&outpoints).unwrap();
+    let registration = SignedPoolRegistrationV1::sign(
+        PoolRegistrationV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: PoolRegistrationV1::derive_pool_id(
+                &CHAIN,
+                &xonly(PROVIDER),
+                &POLICY,
+                &commitment,
+            ),
+            provider_key: xonly(PROVIDER),
+            collateral_policy_hash: POLICY,
+            outpoint_set_commitment: commitment,
+            collateral_verification_ref: [4; 32],
+            collateral_sats: 10_000,
+            fee_reserve_sats: 0,
+            aggregate_cap_sats: 5_000,
+            sequencer_key: xonly(SEQUENCER),
+            registry_sequence: 1,
+            previous_registration_hash: [0; 32],
+        },
+        &secret(SEQUENCER),
+    )
+    .unwrap();
+    let pool = registration.record.pool_id;
+    store
+        .register_verified_pool(
+            registration,
+            &VerifiedPoolCollateral {
+                outpoint_set_commitment: commitment,
+                collateral_sats: 10_000,
+                tip_height: 100,
+                lowest_confirmation_height: 94,
+                tip_hash: [9; 32],
+                verification_reference: [4; 32],
+            },
+        )
+        .unwrap();
+    let app = router(AppState::new(store.clone(), Arc::new(secret(SEQUENCER))));
+    let order_path = format!("/v1/pools/{}/orders/{}", hex(&pool), hex(&ORDER));
+    let start = now();
+
+    // 1. The payer is admitted, then submits a signed intent.
+    let payer_registration = SignedPayerRegistrationV1::sign(
+        PayerRegistrationV1 {
+            chain_genesis_hash: CHAIN,
+            payer_key: xonly(PAYER),
+            registrar_key: xonly(SEQUENCER),
+            identity_commitment: [0x1d; 32],
+            affiliated_provider_key: [0; 32],
+            registered_at: start - 10,
+            valid_until: start + 86_400,
+        },
+        &secret(PAYER),
+        &secret(SEQUENCER),
+    )
+    .unwrap();
+    let (status, _) = post(
+        &app,
+        "/v1/payers",
+        json!({"record_hex": hex(&payer_registration.encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: pool,
+            order_id: ORDER,
+            sats_amount: 1_000,
+            refund_commitment: [6; 32],
+            wallet_nonce: [7; 32],
+        },
+        start - 1,
+        start + 150,
+        &secret(PAYER),
+    )
+    .unwrap();
+    let (status, queued) = post(
+        &app,
+        "/v1/intents",
+        json!({"record_hex": hex(&intent.encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(queued["insured"], false);
+
+    // Before a block accepts the order, the relay shows nothing to anyone.
+    let (status, _) = relay(&app, pool, PROVIDER, now()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. The sequencer commits the block that accepts the order.
+    let committed_at = now();
+    store
+        .commit_next_block(pool, committed_at, committed_at, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+
+    // 3. The provider fetches the signed intent and block from the relay.
+    let (status, for_provider) = relay(&app, pool, PROVIDER, now()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(for_provider["party"], "provider");
+    assert_eq!(for_provider["package"], Value::Null);
+    let relayed_intent =
+        SignedOrderIntentV1::decode(&unhex(for_provider["intent_hex"].as_str().unwrap())).unwrap();
+    assert_eq!(relayed_intent, intent);
+    let block = SignedPoolBlockV1::decode(&unhex(
+        for_provider["signed_pool_block_hex"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let entry = block
+        .block
+        .entries
+        .iter()
+        .find(|entry| entry.order_id == ORDER)
+        .unwrap();
+
+    // A registered stranger, and a request with no credentials, get nothing.
+    let (status, _) = relay(&app, pool, OUTSIDER, now()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &app,
+        Request::builder()
+            .uri(format!("{order_path}/relay"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. The provider builds Terms, binding and fiat offer, and delivers them.
+    let created = now();
+    let terms = TermsV2 {
+        chain_genesis_hash: CHAIN,
+        order_id: ORDER,
+        invoice_payment_hash: [8; 32],
+        sats_amount: 1_000,
+        invoice_created_at: created,
+        invoice_expiry: created + 60,
+        window_seconds: 900,
+        refund_onchain_commit: relayed_intent.intent.refund_commitment,
+        collateral_set_hash: pool,
+        collateral_policy_hash: POLICY,
+        provider_key_epoch: 1,
+        log_key_ref: xonly(PROVIDER),
+        ln_payee_node_id: PublicKey::from_secret_key(&Secp256k1::new(), &secret(24)).serialize(),
+        parameter_set_hash: [9; 32],
+    };
+    let binding = SignedInvoiceBindingV1::sign(
+        InvoiceBindingV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: pool,
+            accepted_block_hash: block.block.block_hash().unwrap(),
+            block_sequence: block.block.sequence,
+            queue_sequence: entry.queue_sequence,
+            order_id: ORDER,
+            sats_amount: 1_000,
+            request_commitment: relayed_intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key: xonly(PROVIDER),
+        },
+        &secret(PROVIDER),
+    )
+    .unwrap();
+    let rail = rail_id("mpesa-tz").unwrap();
+    let wanted_recipient = recipient_commitment(&rail, &[0x5a; 32], b"+255700000001").unwrap();
+    let offer = SignedFiatOfferV1::sign(
+        FiatOfferV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: pool,
+            order_id: ORDER,
+            sats_amount: 1_000,
+            request_commitment: relayed_intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key: xonly(PROVIDER),
+            payer_key: xonly(PAYER),
+            currency: *b"TZS",
+            local_amount_minor: 150_000,
+            rail_id: rail,
+            delivery_kind: DeliveryKind::Money,
+            delivery_class: DeliveryClass::Fast,
+            delivery_window_seconds: 900,
+            recipient_commitment: wanted_recipient,
+            issued_at: created,
+            expires_at: created + 120,
+        },
+        &secret(PROVIDER),
+    )
+    .unwrap();
+    let package_body = json!({
+        "invoice_bolt11": "lntb-test-invoice",
+        "terms_hex": hex(&terms.encode().unwrap()),
+        "signed_invoice_binding_hex": hex(&binding.encode().unwrap()),
+        "signed_fiat_offer_hex": hex(&offer.encode().unwrap()),
+    });
+    let (status, _) = post(&app, &format!("{order_path}/package"), package_body).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The provider cannot report FIAT_PAID before the payer has accepted.
+    let paid = PoolOrderActionV1::sign(
+        CHAIN,
+        pool,
+        block.block.sequence,
+        entry.queue_sequence,
+        ORDER,
+        1_000,
+        relayed_intent.request_commitment().unwrap(),
+        PoolOrderActionKind::FiatPaid,
+        &secret(PROVIDER),
+    )
+    .unwrap();
+    let paid_body = json!({"record_hex": hex(&paid.encode().unwrap())});
+    let (status, refused) = post(&app, &format!("{order_path}/actions"), paid_body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        refused["error"],
+        "no payer-accepted fiat offer is recorded for this order"
+    );
+
+    // 5. The payer fetches the package, verifies it with the wallet SDK,
+    //    countersigns the offer and returns it.
+    let (status, for_payer) = relay(&app, pool, PAYER, now()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(for_payer["party"], "payer");
+    let package = &for_payer["package"];
+    assert_eq!(package["invoice_bolt11"], "lntb-test-invoice");
+    let field = |value: &Value| unhex(value.as_str().unwrap());
+    let payer_registration_view =
+        SignedPoolRegistrationV1::decode(&field(&for_payer["signed_pool_registration_hex"]))
+            .unwrap();
+    let payer_block =
+        SignedPoolBlockV1::decode(&field(&for_payer["signed_pool_block_hex"])).unwrap();
+    let payer_terms = TermsV2::decode(&field(&package["terms_hex"])).unwrap();
+    let payer_binding =
+        SignedInvoiceBindingV1::decode(&field(&package["signed_invoice_binding_hex"])).unwrap();
+    let payer_offer = SignedFiatOfferV1::decode(&field(&package["signed_fiat_offer_hex"])).unwrap();
+    absl_wallet_sdk::verify_pool_order_package(
+        &payer_registration_view,
+        &payer_block,
+        &intent,
+        &payer_terms,
+        &payer_binding,
+        &xonly(SEQUENCER),
+        &xonly(PROVIDER),
+    )
+    .unwrap();
+    absl_wallet_sdk::verify_fiat_offer_before_accepting(
+        &payer_offer,
+        &intent,
+        &payer_terms,
+        &payer_binding,
+        &xonly(PROVIDER),
+        &wanted_recipient,
+        now(),
+    )
+    .unwrap();
+    let accepted = payer_offer.accept(&secret(PAYER), now()).unwrap();
+    let (status, _) = post(
+        &app,
+        &format!("{order_path}/offer-acceptance"),
+        json!({"record_hex": hex(&accepted.encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 6. The provider sees the acceptance, delivers, and reports FIAT_PAID.
+    let (_, for_provider) = relay(&app, pool, PROVIDER, now()).await;
+    let seen =
+        AcceptedFiatOfferV1::decode(&field(&for_provider["accepted_fiat_offer_hex"])).unwrap();
+    assert_eq!(seen, accepted);
+    let (status, appended) = post(&app, &format!("{order_path}/actions"), paid_body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let event =
+        SignedPoolLifecycleEventV1::decode(&field(&appended["event_hex"]), &xonly(SEQUENCER))
+            .unwrap();
+    assert_eq!(event.record.action.kind, PoolOrderActionKind::FiatPaid);
+
+    // The public event log shows the report; it carries no offer fields.
+    let (status, events) = call(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/pools/{}/events", hex(&pool)))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+}

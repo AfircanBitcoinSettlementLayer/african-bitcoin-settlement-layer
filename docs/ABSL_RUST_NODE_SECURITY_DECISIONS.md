@@ -8,10 +8,10 @@
 |---|---|
 | G1 — authenticated order intents | Prototype implemented: wallet-signed short-lived intent, nonce replay protection, idempotent exact retry, and bounded per-wallet/per-pool queue admission. Since 2026-12-14 an intent is also refused unless its signing key holds a current, unsuspended `ABSL-PAYER/1` registration admitted by the sequencer. This makes abuse attributable and lets the operator suspend a payer; it does not make abuse costly. Public network anti-abuse controls, admission criteria and a registrar other than the sequencer remain open. |
 | G2 — reservation release | Normal no-appeal release slice implemented with signed durable events and replay; dispute finality, unpaid expiry, and payment-evidence integration remain open |
-| G3 — bound fiat promise | Record and checks implemented 2026-12-14: `ABSL-OFFER/1` is provider-signed and payer-countersigned, binds amount, currency, rail, window and a salted recipient commitment to the intent, Terms and invoice binding; the wallet SDK verifies it and the provider flow refuses to sign `FIAT_PAID` without it. Still open: private relay/storage of the offer over HTTP, the rail registry, the rule for when the delivery window starts, and evidence rules for service deliveries. Not ratified. |
+| G3 — bound fiat promise | Record and checks implemented 2026-12-14: `ABSL-OFFER/1` is provider-signed and payer-countersigned, binds amount, currency, rail, window and a salted recipient commitment to the intent, Terms and invoice binding; the wallet SDK verifies it and the provider flow refuses to sign `FIAT_PAID` without it. Since the same date the sequencer relays the offer privately over HTTP, records the payer's acceptance, and refuses `FIAT_PAID` without it. Still open: the rail registry, the rule for when the delivery window starts, and evidence rules for service deliveries. Not ratified. |
 | G4 — refund destination binding | Intent-to-Terms equality and refund-opening digest checks implemented; Rust workspace verification passes. Full refund transaction flow remains open |
 | G5 — dispute-to-Bitcoin path | Open |
-| G6 — collateral verification | Two-node Bitcoin Core verifier is connected to sequencer registration/admission through a shared SQLite verification and halt registry; mock-tested only. Live Signet use and a running revalidation monitor remain open. |
+| G6 — collateral verification | Two-node Bitcoin Core verifier is connected to sequencer registration/admission through a shared SQLite verification and halt registry; mock-tested only. The recurring revalidation monitor is implemented in the sequencer daemon; running it against live Signet nodes remains open. |
 | G7 — service authentication and operations | Open |
 | G8 — Lightning invoice and settlement evidence | Open; interfaces exist, no production parser/backend is connected |
 
@@ -69,7 +69,7 @@ The sequencer prototype lacks production authentication, TLS, rate limits, secur
 
 ### G8. Verify Lightning invoice and settlement evidence
 
-The provider flow still depends on an injected backend and the target invoice relay lacks independent BOLT11 decoding and settlement integration. ABSL must decode and validate the invoice itself against the accepted intent and signed provider offer before delivery. Define how a wallet-provided preimage and the provider node's settlement result are checked and what each proves; a matching preimage alone is not proof of settlement when the provider created the invoice. `Unknown`, `Pending`, mismatched amount/hash/payee, and unavailable backend states must retain exposure and never be treated as paid or unpaid automatically.
+The provider flow still depends on an injected backend. The sequencer's private relay now exists but stores the BOLT11 string without decoding it, and has no settlement integration. ABSL must decode and validate the invoice itself against the accepted intent and signed provider offer before delivery. Define how a wallet-provided preimage and the provider node's settlement result are checked and what each proves; a matching preimage alone is not proof of settlement when the provider created the invoice. `Unknown`, `Pending`, mismatched amount/hash/payee, and unavailable backend states must retain exposure and never be treated as paid or unpaid automatically.
 
 ## 3. Work order
 

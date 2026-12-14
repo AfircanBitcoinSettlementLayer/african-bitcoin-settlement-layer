@@ -1,6 +1,6 @@
 # Block 2 — Order, invoice and payment flow
 
-**Status: Protocol records and some provider-side helper logic exist. The complete ABSL invoice relay and production Lightning integration are not connected.**
+**Status: Protocol records, provider-side helper logic and a prototype private relay in the sequencer exist. Invoice decoding at the relay, transport security and production Lightning integration are not connected.**
 
 ## What Block 2 is for
 
@@ -34,11 +34,13 @@ The wallet requests a 20,000-sat trade. The ledger accepts and records that exac
 
 There are signed intent, Terms, invoice-binding, fiat-offer and pool-block record types; a wallet bundle verifier that also checks the accepted offer; and an ABSL-side invoice-package validation gate. A provider-side Rust helper composes accepted-block checks, invoice metadata checks, backend settlement lookup and a provider-signed `FIAT_PAID` action. Tests exercise some of that logic with test or mock components.
 
-The running `/v1/orders` route is still the older provider-local flow. It creates an invoice before attempting a local reservation and returns it after that local reservation commits. The ABSL-mediated invoice endpoint and private package storage/delivery are not wired. No production BOLT11 decoder or real Lightning connector is connected.
+The prototype sequencer relays an accepted order’s private records between its two parties. The provider fetches the signed intent, then delivers the invoice, Terms, invoice binding and signed fiat offer. The payer fetches that package, checks it, and returns the offer with its countersignature. Each private read needs a short-lived signed request from the payer’s or the provider’s key; anyone else is refused. The sequencer will not record a provider’s delivery report until the payer’s accepted offer is on record. A test runs this whole sequence over HTTP.
+
+The older provider-local `/v1/orders` route, which created an invoice before any shared reservation, is now off unless an operator enables it. The relay stores the invoice string without decoding it, so the payer’s software must check the invoice against the Terms. No production BOLT11 decoder or real Lightning connector is connected.
 
 ## What remains open
 
-The fiat offer is not yet carried or stored by any network route, the registry that names each payment rail is not published, and the rule for when the delivery window starts is not adopted. The authenticated invoice relay, independent BOLT11 decoding, private package storage and delivery, real Lightning backend, 60-second deadline handling, and safe cancellation/expiry need end-to-end implementation. Unpaid quotes must not reserve capacity forever, but a timeout must not free capacity if a payment may have succeeded. The working correction rule gives a payer with valid preimage evidence 14 days to challenge a mistaken expiry; if that restores an exposure beyond the pool’s capacity, the provider has 24 hours to top up or be suspended. The current code and public/private delivery flow do not yet implement this remedy. Wallet and provider applications must be connected to the shared ledger flow.
+The registry that names each payment rail is not published, and the rule for when the delivery window starts is not adopted. The relay has no transport security or rate limits, and the provider service does not drive it by itself yet. Independent BOLT11 decoding, a real Lightning backend, 60-second deadline handling, and safe cancellation/expiry need end-to-end implementation. Unpaid quotes must not reserve capacity forever, but a timeout must not free capacity if a payment may have succeeded. The working correction rule gives a payer with valid preimage evidence 14 days to challenge a mistaken expiry; if that restores an exposure beyond the pool’s capacity, the provider has 24 hours to top up or be suspended. The current code and public/private delivery flow do not yet implement this remedy. Wallet and provider applications must be connected to the shared ledger flow.
 
 ## Boundary
 

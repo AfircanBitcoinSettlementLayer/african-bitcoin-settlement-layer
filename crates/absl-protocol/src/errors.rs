@@ -32,6 +32,7 @@ pub enum ProtocolError {
     InvalidFiatOffer,
     FiatOfferOrderMismatch,
     InvalidRecipientCommitment,
+    InvalidRelayAccess,
 }
 
 impl fmt::Display for ProtocolError {
@@ -81,6 +82,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidRecipientCommitment => {
                 "rail name, recipient identifier, salt, or commitment opening is invalid"
+            }
+            Self::InvalidRelayAccess => {
+                "relay access request is malformed, stale, or for a different order"
             }
         };
         f.write_str(message)

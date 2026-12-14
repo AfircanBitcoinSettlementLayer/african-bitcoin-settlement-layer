@@ -225,3 +225,33 @@ fn payer_registration_vector_decodes_and_verifies_both_signatures() {
     tampered[100] ^= 1;
     assert!(SignedPayerRegistrationV1::decode(&tampered).is_err());
 }
+
+#[test]
+fn relay_access_vector_decodes_and_is_bound_to_its_order_and_time() {
+    use absl_protocol::relay_access::SignedRelayAccessV1;
+    let vector = vector(include_str!(
+        "../../../spec/vectors/relay-access-v1/valid-access.json"
+    ));
+    let input = &vector["input"];
+    let expected = &vector["expected"];
+    let wire = vec_bytes(expected["signed_wire_hex"].as_str().unwrap());
+    assert_eq!(wire.len(), 184);
+    let signed = SignedRelayAccessV1::decode(&wire).unwrap();
+    assert_eq!(
+        signed.access.encode().unwrap().to_vec(),
+        vec_bytes(expected["record_hex"].as_str().unwrap())
+    );
+    assert_eq!(
+        signed.access.party_key,
+        bytes::<32>(input["party_key"].as_str().unwrap())
+    );
+    let pool = bytes::<32>(input["pool_id"].as_str().unwrap());
+    let order = bytes::<32>(input["order_id"].as_str().unwrap());
+    let issued_at = input["issued_at"].as_u64().unwrap();
+    signed.verify_for(&pool, &order, issued_at + 60).unwrap();
+    assert!(signed.verify_for(&pool, &order, issued_at + 61).is_err());
+
+    let mut tampered = wire.clone();
+    tampered[119] ^= 1;
+    assert!(SignedRelayAccessV1::decode(&tampered).is_err());
+}

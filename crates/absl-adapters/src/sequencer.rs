@@ -16,6 +16,8 @@ use absl_engine::{
 };
 use absl_protocol::{
     errors::ProtocolError,
+    fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
+    invoice_binding::SignedInvoiceBindingV1,
     order_intent::SignedOrderIntentV1,
     payer_registration::SignedPayerRegistrationV1,
     pool_block::{PoolBlockV1, SignedPoolBlockV1},
@@ -24,6 +26,8 @@ use absl_protocol::{
         SignedPoolLifecycleEventV1, silent_provider_appeal_opens_at,
     },
     pool_registration::{PoolRegistrationV1, SignedPoolRegistrationV1},
+    relay_access::SignedRelayAccessV1,
+    terms::TermsV2,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use secp256k1::{SecretKey, XOnlyPublicKey};
@@ -32,6 +36,8 @@ const MAX_PENDING_PER_POOL: u64 = 10_000;
 const MAX_PENDING_PER_WALLET: u64 = 5;
 const MAX_WALLET_SUBMISSIONS_PER_MINUTE: u64 = 20;
 const MIN_INTENT_RUNWAY_SECONDS: u64 = 60;
+/// Longest BOLT11 string the relay stores. The relay does not parse it.
+pub const MAX_RELAYED_BOLT11_LEN: usize = 2_048;
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -95,6 +101,19 @@ CREATE TABLE IF NOT EXISTS sequencer_payers (
     suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0, 1)),
     suspension_reason TEXT CHECK(suspension_reason IS NULL OR length(suspension_reason) BETWEEN 1 AND 64)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_order_relay (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    signed_intent BLOB NOT NULL,
+    bolt11 TEXT CHECK(bolt11 IS NULL OR length(bolt11) BETWEEN 1 AND 2048),
+    terms BLOB,
+    signed_binding BLOB,
+    signed_offer BLOB,
+    delivered_at INTEGER CHECK(delivered_at IS NULL OR delivered_at > 0),
+    accepted_offer BLOB,
+    accepted_at INTEGER CHECK(accepted_at IS NULL OR accepted_at > 0),
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS collateral_pool_halts (
     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -134,6 +153,14 @@ pub enum SequencerStoreError {
     RateLimited,
     DuplicateOrder,
     InvalidLifecycleAction,
+    OrderNotAccepted,
+    RelayAccessDenied,
+    InvalidOrderPackage,
+    OrderPackageAlreadyDelivered,
+    OrderPackageNotDelivered,
+    FiatOfferExpired,
+    FiatOfferAlreadyAccepted,
+    FiatOfferNotAccepted,
     IntegerRange,
     LockPoisoned,
 }
@@ -171,6 +198,28 @@ impl std::fmt::Display for SequencerStoreError {
             Self::InvalidLifecycleAction => {
                 f.write_str("lifecycle action is invalid for this order")
             }
+            Self::OrderNotAccepted => {
+                f.write_str("order has no accepted entry in a committed pool block")
+            }
+            Self::RelayAccessDenied => {
+                f.write_str("relay access request is invalid or not from a party to this order")
+            }
+            Self::InvalidOrderPackage => {
+                f.write_str("order package does not match the accepted intent, pool, or provider")
+            }
+            Self::OrderPackageAlreadyDelivered => {
+                f.write_str("a different order package was already delivered for this order")
+            }
+            Self::OrderPackageNotDelivered => {
+                f.write_str("the provider has not delivered an order package for this order")
+            }
+            Self::FiatOfferExpired => f.write_str("fiat offer is outside its validity window"),
+            Self::FiatOfferAlreadyAccepted => {
+                f.write_str("a different acceptance is already recorded for this order")
+            }
+            Self::FiatOfferNotAccepted => f.write_str(
+                "FIAT_PAID refused: no payer-accepted fiat offer is recorded for this order",
+            ),
             Self::IntegerRange => f.write_str("integer is outside SQLite's signed range"),
             Self::LockPoisoned => f.write_str("sequencer database lock was poisoned"),
         }
@@ -208,6 +257,34 @@ pub enum PayerStanding {
 pub struct PayerStatus {
     pub registration: SignedPayerRegistrationV1,
     pub standing: PayerStanding,
+}
+
+/// Which party a verified relay-access request came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayParty {
+    Payer,
+    Provider,
+}
+
+/// What the provider privately delivers for an accepted order.
+#[derive(Clone, Debug)]
+pub struct ProviderOrderPackage {
+    pub bolt11: String,
+    pub terms: TermsV2,
+    pub binding: SignedInvoiceBindingV1,
+    pub offer: SignedFiatOfferV1,
+}
+
+/// Everything the relay holds for one order. `package` is absent until the
+/// provider delivers it; `accepted_offer` is absent until the payer accepts.
+#[derive(Clone, Debug)]
+pub struct RelayedOrder {
+    pub registration: SignedPoolRegistrationV1,
+    pub block: SignedPoolBlockV1,
+    pub intent: SignedOrderIntentV1,
+    pub package: Option<ProviderOrderPackage>,
+    pub accepted_offer: Option<AcceptedFiatOfferV1>,
+    pub accepted_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -695,6 +772,16 @@ impl SqliteSequencerStore {
                 signed_intent.signature.as_slice(),
             ],
         )?;
+        // The full signed intent is kept only in the private relay so the
+        // provider can build Terms for it. Public blocks carry the commitment.
+        transaction.execute(
+            "INSERT INTO sequencer_order_relay(pool_id, order_id, signed_intent) VALUES(?1, ?2, ?3)",
+            params![
+                intent.pool_id.as_slice(),
+                intent.order_id.as_slice(),
+                signed_intent.encode()?.as_slice()
+            ],
+        )?;
         transaction.execute(
             "UPDATE sequencer_pools SET next_queue_sequence = ?2 WHERE pool_id = ?1",
             params![
@@ -1069,6 +1156,18 @@ impl SqliteSequencerStore {
                 }) => {}
             _ => return Err(SequencerStoreError::InvalidLifecycleAction),
         }
+        // A provider cannot report delivery against nothing: the relay must
+        // already hold the fiat offer this payer countersigned for this order.
+        if action.kind == PoolOrderActionKind::FiatPaid {
+            let accepted: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sequencer_order_relay WHERE pool_id=?1 AND order_id=?2 AND accepted_offer IS NOT NULL)",
+                params![action.pool_id.as_slice(), action.order_id.as_slice()],
+                |row| row.get(0),
+            )?;
+            if !accepted {
+                return Err(SequencerStoreError::FiatOfferNotAccepted);
+            }
+        }
         let prior: Option<(i64, Vec<u8>)> = transaction.query_row("SELECT event_sequence,event_hash FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence DESC LIMIT 1", params![action.pool_id.as_slice()], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
         let (sequence, previous_hash) = match prior {
             Some((seq, hash)) => (
@@ -1087,6 +1186,240 @@ impl SqliteSequencerStore {
         transaction.execute("INSERT INTO sequencer_order_events(pool_id,event_sequence,event_hash,encoded_event) VALUES(?1,?2,?3,?4)", params![signed.record.action.pool_id.as_slice(),to_i64(sequence)?,hash.as_slice(),encoded.as_slice()])?;
         transaction.commit()?;
         Ok(signed)
+    }
+
+    /// Load the relay's view of an order that a committed block accepted.
+    fn relayed_order_conn(
+        connection: &Connection,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<RelayedOrder, SequencerStoreError> {
+        type Row = (
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+        );
+        let row: Option<Row> = connection
+            .query_row(
+                "SELECT p.registration, b.encoded_block, r.signed_intent, r.bolt11, r.terms, r.signed_binding, r.signed_offer, r.accepted_offer, r.accepted_at FROM sequencer_queue q JOIN sequencer_pools p ON p.pool_id=q.pool_id JOIN sequencer_blocks b ON b.pool_id=q.pool_id AND b.sequence=q.block_sequence JOIN sequencer_order_relay r ON r.pool_id=q.pool_id AND r.order_id=q.order_id WHERE q.pool_id=?1 AND q.order_id=?2 AND q.status=1",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (registration, block, intent, bolt11, terms, binding, offer, accepted, accepted_at) =
+            row.ok_or(SequencerStoreError::OrderNotAccepted)?;
+        let registration = SignedPoolRegistrationV1::decode(&registration)?;
+        let block = SignedPoolBlockV1::decode(&block)?;
+        if !block.block.entries.iter().any(|entry| {
+            entry.order_id == order_id
+                && entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted
+        }) {
+            return Err(SequencerStoreError::OrderNotAccepted);
+        }
+        let package = match (bolt11, terms, binding, offer) {
+            (Some(bolt11), Some(terms), Some(binding), Some(offer)) => Some(ProviderOrderPackage {
+                bolt11,
+                terms: TermsV2::decode(&terms)?,
+                binding: SignedInvoiceBindingV1::decode(&binding)?,
+                offer: SignedFiatOfferV1::decode(&offer)?,
+            }),
+            (None, None, None, None) => None,
+            _ => return Err(SequencerStoreError::Corrupt("partial order package")),
+        };
+        Ok(RelayedOrder {
+            registration,
+            block,
+            intent: SignedOrderIntentV1::decode(&intent)?,
+            package,
+            accepted_offer: accepted
+                .map(|bytes| AcceptedFiatOfferV1::decode(&bytes))
+                .transpose()?,
+            accepted_at: accepted_at.map(positive).transpose()?,
+        })
+    }
+
+    /// Private read of an accepted order's relay record. The request must be
+    /// freshly signed by the order's payer key or the pool's provider key.
+    /// Anyone else, including a registered payer of another order, is refused.
+    pub fn relayed_order(
+        &self,
+        access: &SignedRelayAccessV1,
+        now: u64,
+    ) -> Result<(RelayParty, RelayedOrder), SequencerStoreError> {
+        let pool_id = access.access.pool_id;
+        let order_id = access.access.order_id;
+        access
+            .verify_for(&pool_id, &order_id, now)
+            .map_err(|_| SequencerStoreError::RelayAccessDenied)?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let order = Self::relayed_order_conn(&connection, pool_id, order_id)?;
+        let party = if access.access.party_key == order.intent.wallet_key {
+            RelayParty::Payer
+        } else if access.access.party_key == order.registration.record.provider_key {
+            RelayParty::Provider
+        } else {
+            return Err(SequencerStoreError::RelayAccessDenied);
+        };
+        Ok((party, order))
+    }
+
+    /// Provider delivers the private package for an accepted order: the
+    /// invoice, its Terms, the signed invoice binding, and the signed fiat
+    /// offer. The provider's two signatures authenticate the delivery. The
+    /// relay checks every record against the accepted intent and block, but it
+    /// does not parse the BOLT11 string: the payer must decode the invoice and
+    /// compare it with the Terms before paying.
+    pub fn deliver_order_package(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        package: &ProviderOrderPackage,
+        now: u64,
+    ) -> Result<(), SequencerStoreError> {
+        if package.bolt11.is_empty()
+            || package.bolt11.len() > MAX_RELAYED_BOLT11_LEN
+            || !package.bolt11.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(SequencerStoreError::InvalidOrderPackage);
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let order = Self::relayed_order_conn(&transaction, pool_id, order_id)?;
+        let provider_key = order.registration.record.provider_key;
+        let checks = || -> Result<(), ProtocolError> {
+            package.binding.verify()?;
+            package.offer.verify()?;
+            package.terms.validate()?;
+            package.binding.record.verify_accepted_intent(
+                &order.block.block,
+                &order.intent,
+                &package.terms,
+            )?;
+            package.offer.offer.verify_for_order(
+                &order.intent,
+                &package.terms,
+                &package.binding.record,
+            )
+        };
+        if checks().is_err()
+            || package.binding.record.provider_key != provider_key
+            || package.offer.offer.provider_key != provider_key
+            || package.terms.collateral_policy_hash
+                != order.registration.record.collateral_policy_hash
+        {
+            return Err(SequencerStoreError::InvalidOrderPackage);
+        }
+        let terms = package.terms.encode()?;
+        let binding = package.binding.encode()?;
+        let offer = package.offer.encode()?;
+        if let Some(existing) = &order.package {
+            // An exact retry is harmless. A second, different package is not:
+            // the payer may already be looking at the first one.
+            if existing.bolt11 == package.bolt11
+                && existing.terms.encode()? == terms
+                && existing.binding.encode()? == binding
+                && existing.offer.encode()? == offer
+            {
+                return Ok(());
+            }
+            return Err(SequencerStoreError::OrderPackageAlreadyDelivered);
+        }
+        if now < package.offer.offer.issued_at
+            || now > package.offer.offer.expires_at
+            || now >= package.terms.invoice_expiry
+        {
+            return Err(SequencerStoreError::FiatOfferExpired);
+        }
+        transaction.execute(
+            "UPDATE sequencer_order_relay SET bolt11=?3, terms=?4, signed_binding=?5, signed_offer=?6, delivered_at=?7 WHERE pool_id=?1 AND order_id=?2",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                package.bolt11,
+                terms.as_slice(),
+                binding.as_slice(),
+                offer.as_slice(),
+                to_i64(now)?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Payer returns its countersignature on the relayed fiat offer. The
+    /// payer's signature authenticates the call. Only the exact offer the
+    /// provider delivered can be accepted, and only inside its validity window
+    /// by the relay's clock. Until this is recorded, FIAT_PAID is refused.
+    pub fn accept_order_offer(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        accepted: &AcceptedFiatOfferV1,
+        now: u64,
+    ) -> Result<(), SequencerStoreError> {
+        accepted
+            .verify()
+            .map_err(|_| SequencerStoreError::InvalidOrderPackage)?;
+        let encoded = accepted.encode()?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let order = Self::relayed_order_conn(&transaction, pool_id, order_id)?;
+        let package = order
+            .package
+            .as_ref()
+            .ok_or(SequencerStoreError::OrderPackageNotDelivered)?;
+        if accepted.signed.encode()? != package.offer.encode()?
+            || accepted.offer().payer_key != order.intent.wallet_key
+        {
+            return Err(SequencerStoreError::InvalidOrderPackage);
+        }
+        if let Some(existing) = &order.accepted_offer {
+            if existing.encode()? == encoded {
+                return Ok(());
+            }
+            return Err(SequencerStoreError::FiatOfferAlreadyAccepted);
+        }
+        if now < accepted.offer().issued_at || now > accepted.offer().expires_at {
+            return Err(SequencerStoreError::FiatOfferExpired);
+        }
+        transaction.execute(
+            "UPDATE sequencer_order_relay SET accepted_offer=?3, accepted_at=?4 WHERE pool_id=?1 AND order_id=?2",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                encoded.as_slice(),
+                to_i64(now)?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn pool_ids(&self) -> Result<Vec<PoolId>, SequencerStoreError> {

@@ -15,5 +15,9 @@ serde_json = "1"
 secp256k1 = { version = "0.29", default-features = false, features = ["std"] }
 miniscript = { version = "=13.1.0", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+absl-wallet-sdk = { path = "../../clients/absl-wallet-sdk" }
+tower = { version = "0.5", features = ["util"] }
+
 [lints]
 workspace = true

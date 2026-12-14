@@ -85,12 +85,14 @@ version = "0.1.0"
 dependencies = [
  "absl-adapters",
  "absl-protocol",
+ "absl-wallet-sdk",
  "axum",
  "miniscript",
  "secp256k1",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]

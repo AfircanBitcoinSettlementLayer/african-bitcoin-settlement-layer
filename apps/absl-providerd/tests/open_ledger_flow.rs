@@ -4,7 +4,7 @@ use absl_adapters::{
         DecodedInvoice, InvoicePaymentStatus, LightningError, LightningInvoiceBackend,
         LightningInvoiceDecoder,
     },
-    sequencer::SqliteSequencerStore,
+    sequencer::{ProviderOrderPackage, SequencerStoreError, SqliteSequencerStore},
 };
 use absl_protocol::{
     fiat_offer::{
@@ -300,6 +300,28 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
         )
         .is_err()
     );
+    // The sequencer refuses the report until its private relay holds the
+    // provider's package and the payer's countersigned offer for this order.
+    assert!(matches!(
+        store.append_order_action(&action, 150, &sequencer_secret),
+        Err(SequencerStoreError::FiatOfferNotAccepted)
+    ));
+    store
+        .deliver_order_package(
+            pool_id,
+            intent.intent.order_id,
+            &ProviderOrderPackage {
+                bolt11: "test-bolt11".into(),
+                terms: terms.clone(),
+                binding: binding.clone(),
+                offer: offer.signed.clone(),
+            },
+            131,
+        )
+        .unwrap();
+    store
+        .accept_order_offer(pool_id, intent.intent.order_id, &offer, 135)
+        .unwrap();
     let paid_event = store
         .append_order_action(&action, 200, &sequencer_secret)
         .unwrap();

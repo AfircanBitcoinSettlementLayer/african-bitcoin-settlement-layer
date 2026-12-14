@@ -1,15 +1,24 @@
 use absl_adapters::{
     bitcoin::VerifiedPoolCollateral,
-    sequencer::{PayerStanding, QueueReceipt, SequencerStoreError, SqliteSequencerStore},
+    sequencer::{
+        PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty, SequencerStoreError,
+        SqliteSequencerStore,
+    },
 };
 use absl_protocol::{
+    fiat_offer::{
+        DeliveryClass, DeliveryKind, FiatOfferV1, SignedFiatOfferV1, rail_id, recipient_commitment,
+    },
+    invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
-    pool_block::PoolBlockDecision,
+    pool_block::{PoolBlockDecision, SignedPoolBlockV1},
     pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    relay_access::{RelayAccessV1, SignedRelayAccessV1},
+    terms::TermsV2,
 };
-use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
+use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 
 fn secret(byte: u8) -> SecretKey {
     SecretKey::from_slice(&[byte; 32]).unwrap()
@@ -53,6 +62,7 @@ fn paid_order_appeal_and_release_are_durable_and_control_capacity() {
         &secret(20),
     )
     .unwrap();
+    deliver_and_accept(&store, &accepted, &wallet_intent, 22);
     let paid_event = store.append_order_action(&paid, 200, &secret(21)).unwrap();
     assert_eq!(paid_event.record.event_sequence, 1);
 
@@ -170,6 +180,7 @@ fn no_appeal_release_is_signed_and_replayed_before_capacity_reuse() {
         &secret(20),
     )
     .unwrap();
+    deliver_and_accept(&store, &block, &intent, 22);
     store.append_order_action(&paid, 200, &secret(21)).unwrap();
     let fill = SignedOrderIntentV1::sign(
         OrderIntentV1 {
@@ -262,9 +273,16 @@ fn xonly(key: &SecretKey) -> [u8; 32] {
 }
 
 fn setup() -> (SqliteSequencerStore, [u8; 32]) {
+    setup_at(None)
+}
+
+fn setup_at(path: Option<&std::path::Path>) -> (SqliteSequencerStore, [u8; 32]) {
     let sequencer_secret = secret(21);
     let sequencer_key = xonly(&sequencer_secret);
-    let store = SqliteSequencerStore::in_memory(sequencer_key).unwrap();
+    let store = match path {
+        Some(path) => SqliteSequencerStore::open(path, sequencer_key).unwrap(),
+        None => SqliteSequencerStore::in_memory(sequencer_key).unwrap(),
+    };
     let outpoints = [PoolOutPointV1 {
         txid: [3; 32],
         vout: 0,
@@ -786,6 +804,7 @@ fn a_fiat_paid_report_closes_the_silent_provider_path() {
         )
         .unwrap()
     };
+    deliver_and_accept(&store, &accepted, &intent, 22);
     store
         .append_order_action(&action(PoolOrderActionKind::FiatPaid, 20), 200, &secret(21))
         .unwrap();
@@ -806,4 +825,343 @@ fn a_fiat_paid_report_closes_the_silent_provider_path() {
             .len(),
         1
     );
+}
+
+/// The provider's private package for an accepted order, as the provider
+/// (key 20) would build it at time 130: invoice Terms, the signed invoice
+/// binding, and the signed fiat offer.
+fn provider_package(
+    block: &SignedPoolBlockV1,
+    intent: &SignedOrderIntentV1,
+) -> ProviderOrderPackage {
+    let provider_secret = secret(20);
+    let provider_key = xonly(&provider_secret);
+    let order = &intent.intent;
+    let entry = block
+        .block
+        .entries
+        .iter()
+        .find(|entry| entry.order_id == order.order_id)
+        .unwrap();
+    let terms = TermsV2 {
+        chain_genesis_hash: order.chain_genesis_hash,
+        order_id: order.order_id,
+        invoice_payment_hash: [8; 32],
+        sats_amount: order.sats_amount,
+        invoice_created_at: 130,
+        invoice_expiry: 180,
+        window_seconds: 900,
+        refund_onchain_commit: order.refund_commitment,
+        collateral_set_hash: order.pool_id,
+        collateral_policy_hash: [2; 32],
+        provider_key_epoch: 1,
+        log_key_ref: provider_key,
+        ln_payee_node_id: PublicKey::from_secret_key(&Secp256k1::new(), &secret(24)).serialize(),
+        parameter_set_hash: [9; 32],
+    };
+    let binding = SignedInvoiceBindingV1::sign(
+        InvoiceBindingV1 {
+            chain_genesis_hash: order.chain_genesis_hash,
+            pool_id: order.pool_id,
+            accepted_block_hash: block.block.block_hash().unwrap(),
+            block_sequence: block.block.sequence,
+            queue_sequence: entry.queue_sequence,
+            order_id: order.order_id,
+            sats_amount: order.sats_amount,
+            request_commitment: intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key,
+        },
+        &provider_secret,
+    )
+    .unwrap();
+    let rail = rail_id("mpesa-tz").unwrap();
+    let offer = SignedFiatOfferV1::sign(
+        FiatOfferV1 {
+            chain_genesis_hash: order.chain_genesis_hash,
+            pool_id: order.pool_id,
+            order_id: order.order_id,
+            sats_amount: order.sats_amount,
+            request_commitment: intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key,
+            payer_key: intent.wallet_key,
+            currency: *b"TZS",
+            local_amount_minor: 150_000,
+            rail_id: rail,
+            delivery_kind: DeliveryKind::Money,
+            delivery_class: DeliveryClass::Fast,
+            delivery_window_seconds: 900,
+            recipient_commitment: recipient_commitment(&rail, &[0x5a; 32], b"+255700000001")
+                .unwrap(),
+            issued_at: 130,
+            expires_at: 180,
+        },
+        &provider_secret,
+    )
+    .unwrap();
+    ProviderOrderPackage {
+        bolt11: "lntb-test-invoice".into(),
+        terms,
+        binding,
+        offer,
+    }
+}
+
+/// Run the private relay steps for an accepted order: the provider delivers
+/// its package at 130 and the payer countersigns the offer at 135.
+fn deliver_and_accept(
+    store: &SqliteSequencerStore,
+    block: &SignedPoolBlockV1,
+    intent: &SignedOrderIntentV1,
+    payer: u8,
+) {
+    let package = provider_package(block, intent);
+    let order = &intent.intent;
+    store
+        .deliver_order_package(order.pool_id, order.order_id, &package, 130)
+        .unwrap();
+    let accepted = package.offer.accept(&secret(payer), 135).unwrap();
+    store
+        .accept_order_offer(order.pool_id, order.order_id, &accepted, 135)
+        .unwrap();
+}
+
+fn relay_access(pool_id: [u8; 32], order: u8, party: u8, issued_at: u64) -> SignedRelayAccessV1 {
+    SignedRelayAccessV1::sign(
+        RelayAccessV1 {
+            pool_id,
+            order_id: [order; 32],
+            party_key: xonly(&secret(party)),
+            issued_at,
+        },
+        &secret(party),
+    )
+    .unwrap()
+}
+
+fn paid_action(
+    block: &SignedPoolBlockV1,
+    receipt: &QueueReceipt,
+    intent: &SignedOrderIntentV1,
+) -> PoolOrderActionV1 {
+    PoolOrderActionV1::sign(
+        intent.intent.chain_genesis_hash,
+        intent.intent.pool_id,
+        block.block.sequence,
+        receipt.queue_sequence,
+        intent.intent.order_id,
+        intent.intent.sats_amount,
+        intent.request_commitment().unwrap(),
+        PoolOrderActionKind::FiatPaid,
+        &secret(20),
+    )
+    .unwrap()
+}
+
+#[test]
+fn fiat_paid_is_refused_until_the_payer_accepts_the_relayed_offer() {
+    let (store, pool_id) = setup();
+    let intent = signed_intent(pool_id, 121, 122);
+    let receipt = store.submit_intent(&intent, 110).unwrap();
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+    let paid = paid_action(&block, &receipt, &intent);
+
+    // Nothing relayed yet: the provider has no promise to report against.
+    assert!(matches!(
+        store.append_order_action(&paid, 125, &secret(21)),
+        Err(SequencerStoreError::FiatOfferNotAccepted)
+    ));
+    // The payer cannot accept an offer the provider has not delivered.
+    let package = provider_package(&block, &intent);
+    let accepted = package.offer.clone().accept(&secret(22), 135).unwrap();
+    assert!(matches!(
+        store.accept_order_offer(pool_id, [121; 32], &accepted, 135),
+        Err(SequencerStoreError::OrderPackageNotDelivered)
+    ));
+    // Delivered but not yet accepted: still refused.
+    store
+        .deliver_order_package(pool_id, [121; 32], &package, 130)
+        .unwrap();
+    assert!(matches!(
+        store.append_order_action(&paid, 140, &secret(21)),
+        Err(SequencerStoreError::FiatOfferNotAccepted)
+    ));
+    // Accepted: the report is appended and starts the appeal window.
+    store
+        .accept_order_offer(pool_id, [121; 32], &accepted, 135)
+        .unwrap();
+    let event = store.append_order_action(&paid, 200, &secret(21)).unwrap();
+    assert_eq!(event.record.action.kind, PoolOrderActionKind::FiatPaid);
+}
+
+#[test]
+fn relay_rejects_packages_that_do_not_match_the_accepted_order() {
+    let (store, pool_id) = setup();
+    let intent = signed_intent(pool_id, 131, 132);
+    let other = intent_from(pool_id, 23, 133, 134);
+    store.submit_intent(&intent, 110).unwrap();
+    store.submit_intent(&other, 110).unwrap();
+
+    // Not yet in a block: there is nothing to deliver against.
+    let early = store.commit_next_block(pool_id, 120, 120, &secret(21));
+    let block = early.unwrap().unwrap();
+    let package = provider_package(&block, &intent);
+
+    // A package built for another order in the same block.
+    let wrong_order = provider_package(&block, &other);
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &wrong_order, 130),
+        Err(SequencerStoreError::InvalidOrderPackage)
+    ));
+    // An unknown order.
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [99; 32], &package, 130),
+        Err(SequencerStoreError::OrderNotAccepted)
+    ));
+    // A different local amount than the signed offer: the signature fails.
+    let mut tampered = package.clone();
+    tampered.offer.offer.local_amount_minor += 1;
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &tampered, 130),
+        Err(SequencerStoreError::InvalidOrderPackage)
+    ));
+    // Terms that do not match the signed binding.
+    let mut wrong_terms = package.clone();
+    wrong_terms.terms.invoice_payment_hash = [0x77; 32];
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &wrong_terms, 130),
+        Err(SequencerStoreError::InvalidOrderPackage)
+    ));
+    // An unusable invoice string.
+    let mut no_invoice = package.clone();
+    no_invoice.bolt11 = String::new();
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &no_invoice, 130),
+        Err(SequencerStoreError::InvalidOrderPackage)
+    ));
+    // Too late: the offer and invoice have lapsed.
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &package, 181),
+        Err(SequencerStoreError::FiatOfferExpired)
+    ));
+
+    // The real package is stored once. An exact retry is fine; a second,
+    // different package for the same order is refused.
+    store
+        .deliver_order_package(pool_id, [131; 32], &package, 130)
+        .unwrap();
+    store
+        .deliver_order_package(pool_id, [131; 32], &package, 131)
+        .unwrap();
+    let mut second = package.clone();
+    second.bolt11 = "lntb-another-invoice".into();
+    assert!(matches!(
+        store.deliver_order_package(pool_id, [131; 32], &second, 132),
+        Err(SequencerStoreError::OrderPackageAlreadyDelivered)
+    ));
+
+    // Only the payer named in the offer can accept, and only in time.
+    assert!(package.offer.clone().accept(&secret(23), 135).is_err());
+    let accepted = package.offer.clone().accept(&secret(22), 135).unwrap();
+    assert!(matches!(
+        store.accept_order_offer(pool_id, [131; 32], &accepted, 181),
+        Err(SequencerStoreError::FiatOfferExpired)
+    ));
+    // An acceptance of some other offer is not an acceptance of this one.
+    let other_package = provider_package(&block, &other);
+    store
+        .deliver_order_package(pool_id, [133; 32], &other_package, 130)
+        .unwrap();
+    let other_accepted = other_package.offer.accept(&secret(23), 135).unwrap();
+    assert!(matches!(
+        store.accept_order_offer(pool_id, [131; 32], &other_accepted, 135),
+        Err(SequencerStoreError::InvalidOrderPackage)
+    ));
+    store
+        .accept_order_offer(pool_id, [131; 32], &accepted, 135)
+        .unwrap();
+    store
+        .accept_order_offer(pool_id, [131; 32], &accepted, 136)
+        .unwrap();
+}
+
+#[test]
+fn relay_reads_are_limited_to_the_two_parties_and_survive_reopen() {
+    let directory = std::env::temp_dir().join(format!("absl-relay-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("sequencer.sqlite");
+    let _ = std::fs::remove_file(&path);
+    let pool_id;
+    let intent;
+    let package;
+    {
+        let (memory_setup, id) = setup_at(Some(&path));
+        pool_id = id;
+        intent = signed_intent(pool_id, 141, 142);
+        memory_setup.submit_intent(&intent, 110).unwrap();
+
+        // Queued but not in a block: no party can read anything yet.
+        assert!(matches!(
+            memory_setup.relayed_order(&relay_access(pool_id, 141, 22, 115), 115),
+            Err(SequencerStoreError::OrderNotAccepted)
+        ));
+        let block = memory_setup
+            .commit_next_block(pool_id, 120, 120, &secret(21))
+            .unwrap()
+            .unwrap();
+
+        // The provider reads the full signed intent to build its Terms.
+        let (party, order) = memory_setup
+            .relayed_order(&relay_access(pool_id, 141, 20, 125), 125)
+            .unwrap();
+        assert_eq!(party, RelayParty::Provider);
+        assert_eq!(order.intent, intent);
+        assert!(order.package.is_none() && order.accepted_offer.is_none());
+
+        package = provider_package(&block, &intent);
+        memory_setup
+            .deliver_order_package(pool_id, [141; 32], &package, 130)
+            .unwrap();
+        let accepted = package.offer.clone().accept(&secret(22), 135).unwrap();
+        memory_setup
+            .accept_order_offer(pool_id, [141; 32], &accepted, 135)
+            .unwrap();
+    }
+
+    let store = SqliteSequencerStore::open(&path, xonly(&secret(21))).unwrap();
+    // The payer reads back exactly what the provider delivered.
+    let (party, order) = store
+        .relayed_order(&relay_access(pool_id, 141, 22, 140), 140)
+        .unwrap();
+    assert_eq!(party, RelayParty::Payer);
+    let relayed = order.package.unwrap();
+    assert_eq!(relayed.bolt11, package.bolt11);
+    assert_eq!(relayed.terms, package.terms);
+    assert_eq!(relayed.binding, package.binding);
+    assert_eq!(relayed.offer, package.offer);
+    assert_eq!(order.accepted_at, Some(135));
+    assert_eq!(order.accepted_offer.unwrap().signed, package.offer);
+
+    // Another registered payer is not a party to this order.
+    assert!(matches!(
+        store.relayed_order(&relay_access(pool_id, 141, 23, 140), 140),
+        Err(SequencerStoreError::RelayAccessDenied)
+    ));
+    // A stale request, or one signed for a different order, is refused.
+    assert!(matches!(
+        store.relayed_order(&relay_access(pool_id, 141, 22, 140), 201),
+        Err(SequencerStoreError::RelayAccessDenied)
+    ));
+    let mut wrong_order = relay_access(pool_id, 141, 22, 140);
+    wrong_order.access.order_id = [142; 32];
+    assert!(matches!(
+        store.relayed_order(&wrong_order, 140),
+        Err(SequencerStoreError::RelayAccessDenied)
+    ));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&directory);
 }
