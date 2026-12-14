@@ -12,8 +12,10 @@ Think of a paper form used by a customer and a shop. If one copy says 10,000 sat
 
 - **Terms:** identify an order, its exact sats amount, chain and provider-related identifiers, the Lightning payment hash and invoice times, and a commitment to the payer’s on-chain refund destination. The current Terms v2 encoding is fixed-width and 337 bytes. It is a draft format, not a ratified standard.
 - **Order intent:** a wallet-signed request names the pool, amount, nonce and expiry, and commits to the refund destination. It can be sent before the invoice exists.
+- **Payer registration:** one record for every payer, whether a wallet, an NGO, a betting company or another provider. The payer signs it to prove it controls its key, and a registrar signs it to admit the payer for a limited period. It has no field for the kind of business, so no service can treat payers differently. It does not prove the payer’s legal identity or honesty.
 - **Pool registration and pool block:** the registration identifies the provider’s pool and its collateral policy. A sequencer-signed block records the ordered decisions for requests in that pool.
 - **Invoice binding:** after an order is accepted, a provider-signed binding connects the private invoice terms to the accepted public ledger entry. The invoice itself should be delivered privately.
+- **Fiat offer:** the provider signs what it will deliver for one order: the local amount, currency, payment rail, delivery window and a salted commitment to the recipient. The payer countersigns before paying, and the provider cannot change the terms afterwards and reuse that acceptance. The offer is private. It proves a promise and its acceptance, not payment or delivery.
 - **Reservation and exposure records:** these describe when capacity is taken for an order, released, or restored, and link each entry to its predecessor.
 - **Receipts, checkpoints and fork records:** a payer receipt can attribute a payment claim to a wallet; a checkpoint summarizes a log head; fork evidence can show two inconsistent signed successors. A checkpoint is not an independent witness and cannot prove that no hidden branch exists.
 - **Refund commitment:** a salted commitment can bind an order to an on-chain refund script without publishing the script and salt in the public ledger.
@@ -27,7 +29,7 @@ Brian’s wallet wants to trade 10,000 sats with Provider A. It creates a signed
 
 ## What exists today
 
-The Rust protocol crate contains encoders, decoders, validation and signatures for Terms, reservations, intents, pool registration, pool blocks, invoice bindings, exposure/checkpoint/fork records, refund commitments, payer receipts, ballots and case-event envelopes. Local tests cover many encoding, signature, tamper and linking cases. A Rust wallet library can verify several bundles.
+The Rust protocol crate contains encoders, decoders, validation and signatures for Terms, reservations, intents, payer registrations, fiat offers, pool registration, pool blocks, invoice bindings, exposure/checkpoint/fork records, refund commitments, payer receipts, ballots and case-event envelopes. Local tests cover many encoding, signature, tamper and linking cases. A Rust wallet library can verify several bundles.
 
 ## What remains open
 

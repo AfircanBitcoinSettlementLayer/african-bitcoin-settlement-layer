@@ -4,7 +4,7 @@
 
 ## System at a glance
 
-ABSL is intended to coordinate an order between a wallet and a provider after they find each other. Each provider pool has its own collateral set and capacity history. For the first open-ledger design, one shared sequencer processes requests for a pool in order and commits a signed pool block. A provider must create the Lightning invoice only after the order is accepted; ABSL is intended to validate and privately relay that invoice to the wallet. The wallet pays, the provider delivers local value, and the lifecycle records either a release or an appeal. A dispute service applies the adopted rules. If a final default outcome authorizes a Bitcoin payout, Bitcoin transaction checkers and signers must validate and execute the permitted path.
+ABSL is intended to coordinate an order between a payer and a provider after they find each other. A payer is a registered business such as a wallet, an NGO, a betting company or another provider; this page says “wallet” for the payer’s software. Each provider pool has its own collateral set and capacity history. For the first open-ledger design, one shared sequencer processes requests for a pool in order and commits a signed pool block. A provider must create the Lightning invoice only after the order is accepted; ABSL is intended to validate and privately relay that invoice to the wallet. The wallet pays, the provider delivers local value, and the lifecycle records either a release or an appeal. A dispute service applies the adopted rules. If a final default outcome authorizes a Bitcoin payout, Bitcoin transaction checkers and signers must validate and execute the permitted path.
 
 ```text
 Discovery → wallet/provider choose a pool
@@ -26,18 +26,20 @@ The first sequencer is a single shared service using a database to order pool re
 
 ## Component status
 
-- **Shared records:** Rust formats and verifiers exist for selected terms, order intents, pool records, invoice bindings, lifecycle events, receipts and dispute records. Canonical interoperability and independent TypeScript reproduction remain incomplete.
-- **Order and invoice:** record types and selected validation helpers exist. The full intent-first ABSL invoice relay, private delivery, production Lightning backend, and end-to-end wallet/provider integration are not connected. A payer-supplied preimage matching an invoice hash is not independent proof of settlement when the provider created the invoice.
-- **Capacity ledger:** deterministic Rust capacity logic and a SQLite-backed single-host sequencer prototype exist. Production authentication, resilient multi-host operation, and live collateral input verification are not complete.
-- **Paid-order lifecycle:** signed lifecycle events, durable sequencing and the selected 15-minute no-appeal release logic exist in the prototype. `FIAT_PAID` remains provider testimony; production clock/notification/recovery operations and the full connected flow remain open.
+- **Shared records:** Rust formats and verifiers exist for selected terms, order intents, payer registrations, fiat offers, pool records, invoice bindings, lifecycle events, receipts and dispute records. Canonical interoperability and independent TypeScript reproduction remain incomplete.
+- **Order and invoice:** record types and selected validation helpers exist. The provider’s delivery promise is a signed, payer-accepted fiat offer that the provider-side code requires before reporting delivery; no network route carries it yet. The full intent-first ABSL invoice relay, private delivery, production Lightning backend, and end-to-end wallet/provider integration are not connected. A payer-supplied preimage matching an invoice hash is not independent proof of settlement when the provider created the invoice.
+- **Capacity ledger:** deterministic Rust capacity logic and a SQLite-backed single-host sequencer prototype exist. Queue admission requires a current, unsuspended payer registration. Production authentication, resilient multi-host operation, and live collateral input verification are not complete.
+- **Paid-order lifecycle:** signed lifecycle events, durable sequencing and the selected 30-minute no-appeal release logic exist in the prototype. `FIAT_PAID` remains provider testimony; production clock/notification/recovery operations and the full connected flow remain open.
 - **Dispute engine:** selected exact-sats calculations, weights, panel selection and signed ballot checks are implemented and locally tested. Rule adoption, authenticated case operations, real panel scheduling, and finality integration remain unfinished.
 - **Case service:** signed event records, a local SQLite journal and a fail-closed service facade exist. Production trust inputs, private evidence storage, authenticated roles, panel/appeal orchestration, and final Decision Record are incomplete.
 - **Bitcoin collateral:** a Signet-specific Script/descriptor profile, collateral-verification slice and Bitcoin Core spend monitoring exist. Transaction templates, all-path checks, final-decision validation, PSBT signing and broadcasting, reorg recovery, live spend exercises and independent review remain open. The current monitor can halt new orders after a spend; it does not automatically authorize and resume legitimate transitions.
 
-For details and examples, see the [seven separate block pages](blocks/README.md).
+- **Blocks 8 to 10:** the independent TypeScript verifier and SDK, production security and operations, and the end-to-end testnet and pilot programme have not started.
+
+For details and examples, see the [block pages](blocks/README.md).
 
 ## What the prototype cannot promise
 
 A database entry does not make collateral spendable. A signature does not prove the signer told the truth. A Lightning invoice status supplied by a provider-controlled backend is not an independent settlement oracle. A `FIAT_PAID` event is a provider assertion. A tally does not by itself create a valid Bitcoin spend. Bitcoin Script cannot read the ABSL case database or determine whether fiat was delivered. Every layer must be integrated and independently checked before the intended protection exists.
 
-The current repository and local tests are engineering evidence for selected components, not proof of end-to-end safety. The system remains unaudited and unsuitable for real funds.
+The prototype code is in a separate repository that is not public yet. Its local tests are engineering evidence for selected components, not proof of end-to-end safety. The system remains unaudited and unsuitable for real funds.

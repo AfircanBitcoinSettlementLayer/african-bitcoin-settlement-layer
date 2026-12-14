@@ -25,7 +25,7 @@ For illustration only, if verified collateral were 100,000 sats and the cost res
 
 ## How the shared ledger works
 
-Wallet requests enter an ordered queue for one pool. The prototype sequencer processes requests in sequence, adds each accepted full amount to exposure before evaluating the next request, and produces a signed pool block. For example, if 7,500 sats remain and two queued requests are 5,000 and 4,000 sats, the first can fit and the second is rejected in full. Requests cannot spend capacity already reserved by an earlier accepted request in the same batch.
+Payer requests enter an ordered queue for one pool. The sequencer first checks that the request was signed by a registered payer that is not suspended; other requests never reach the queue. The operator can suspend a payer, which stops its new orders but leaves its existing orders and its right to appeal them. The prototype sequencer processes requests in sequence, adds each accepted full amount to exposure before evaluating the next request, and produces a signed pool block. For example, if 7,500 sats remain and two queued requests are 5,000 and 4,000 sats, the first can fit and the second is rejected in full. Requests cannot spend capacity already reserved by an earlier accepted request in the same batch.
 
 The one-minute ABSL batch is not a Bitcoin block. It is a scheduling interval for the shared sequencer. The first version uses one sequencer and one SQLite database on one host. This gives one consistent ordering in that database, but it is a trusted coordinator, not a decentralized consensus network. A signed block can be checked and audited; the signature alone cannot stop the sequencer from censoring requests or creating a conflicting history elsewhere.
 
@@ -35,7 +35,7 @@ The pure Rust engine computes caps, exposure buckets and deterministic per-pool 
 
 ## What remains open
 
-The shared sequencer is not fully integrated with the provider’s public order API or wallet app. Production authentication, TLS, multi-host consensus/recovery and secure pool registration are unfinished. The collateral verifier has not been exercised on a synced live Signet setup with two independently operated nodes. A public ledger improves visibility but does not prove completeness or prevent a dishonest sequencer from presenting conflicting branches.
+Payer admission currently relies on the sequencer’s own key, which adds to the trust placed in the sequencer. Admission criteria, a separate registrar, any bond or fee, and limits that stop one large payer from filling a pool are undecided. The shared sequencer is not fully integrated with the provider’s public order API or wallet app. Production authentication, TLS, multi-host consensus/recovery and secure pool registration are unfinished. The collateral verifier has not been exercised on a synced live Signet setup with two independently operated nodes. A public ledger improves visibility but does not prove completeness or prevent a dishonest sequencer from presenting conflicting branches.
 
 ## Boundary
 
