@@ -26,6 +26,7 @@ use absl_protocol::{
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
     order_intent::SignedOrderIntentV1,
+    payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
     pool_lifecycle::{PoolOrderActionV1, SignedPoolLifecycleEventV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
@@ -494,6 +495,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/pools/{pool_id}/orders/{order_id}/offer-acceptance",
             post(accept_order_offer),
         )
+        .route("/v1/pools/{pool_id}/status", get(pool_status))
+        .route("/v1/pools/{pool_id}/payer-blocks", post(set_payer_block))
+        .route(
+            "/v1/pools/{pool_id}/payer-blocks/{payer_key}",
+            get(payer_block),
+        )
         .route("/v1/pools/{pool_id}/events", get(pool_events))
         .route("/v1/pools/{pool_id}/head", get(pool_head))
         .route("/v1/pools/{pool_id}/blocks/{sequence}", get(get_block))
@@ -791,6 +798,89 @@ async fn accept_order_offer(
     Ok((StatusCode::CREATED, Json(json!({"accepted": true}))))
 }
 
+/// Public solvency and track-record view of a pool. `covered` is true only
+/// when collateral is currently verified, the pool is not halted, and all
+/// queued and open orders fit inside the net base.
+async fn pool_status(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let status = state
+        .store
+        .pool_status(pool)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "unknown pool",
+        })?;
+    Ok(Json(json!({
+        "pool_id": encode_hex(&pool),
+        "covered": status.covered,
+        "collateral_verified": status.collateral_verified,
+        "halted": status.halted,
+        "collateral_sats": status.collateral_sats,
+        "fee_reserve_sats": status.fee_reserve_sats,
+        "net_base_sats": status.net_base_sats,
+        "aggregate_cap_sats": status.aggregate_cap_sats,
+        "payer_cap_sats": status.payer_cap_sats,
+        "queued_sats": status.queued_sats,
+        "open_exposure_sats": status.open_exposure_sats,
+        "orders_accepted": status.orders_accepted,
+        "orders_open": status.orders_open,
+        "orders_closed_without_appeal": status.orders_closed_without_appeal,
+        "orders_appealed": status.orders_appealed,
+        "no_appeal_rate_bps": status.no_appeal_rate_bps,
+        "production_ready": false,
+    })))
+}
+
+/// A provider refuses, or accepts again, new orders from one payer in its own
+/// pool. The provider's signature on the record authenticates the call.
+async fn set_payer_block(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<HexBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let signed = decode_hex(&body.record_hex)
+        .ok()
+        .and_then(|bytes| SignedPayerBlockV1::decode(&bytes).ok())
+        .filter(|signed| signed.record.pool_id == pool)
+        .ok_or_else(bad_request)?;
+    state
+        .store
+        .set_payer_block(&signed, unix_time())
+        .map_err(map_store_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"blocked": signed.record.blocked})),
+    ))
+}
+
+async fn payer_block(
+    State(state): State<AppState>,
+    Path((pool_hex, payer_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let payer = decode_fixed::<32>(&payer_hex).map_err(|()| bad_request())?;
+    let stored = state
+        .store
+        .payer_block(pool, payer)
+        .map_err(map_store_error)?;
+    Ok(Json(match stored {
+        Some(signed) => json!({
+            "blocked": signed.record.blocked,
+            "issued_at": signed.record.issued_at,
+            "record_hex": encode_hex(&signed.encode().map_err(|_| ApiError {
+                code: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "sequencer could not process request",
+            })?),
+        }),
+        None => json!({"blocked": false, "issued_at": null, "record_hex": null}),
+    }))
+}
+
 async fn pool_events(
     State(state): State<AppState>,
     Path(pool_hex): Path<String>,
@@ -879,6 +969,22 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::PayerSuspended => ApiError {
             code: StatusCode::FORBIDDEN,
             message: "payer suspended",
+        },
+        SequencerStoreError::PayerExposureLimit => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "payer's queued and open orders would exceed its limit in this pool",
+        },
+        SequencerStoreError::PayerBlockedByProvider => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "this pool's provider does not accept new orders from this payer",
+        },
+        SequencerStoreError::InvalidPayerBlock => ApiError {
+            code: StatusCode::BAD_REQUEST,
+            message: "payer block is invalid or not from this pool's provider",
+        },
+        SequencerStoreError::StalePayerBlock => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "a newer payer block instruction is already recorded",
         },
         SequencerStoreError::OrderNotAccepted => ApiError {
             code: StatusCode::NOT_FOUND,

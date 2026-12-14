@@ -17,6 +17,7 @@ use absl_protocol::{
     },
     invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
+    payer_block::{PayerBlockV1, SignedPayerBlockV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
     pool_block::SignedPoolBlockV1,
     pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1, SignedPoolLifecycleEventV1},
@@ -414,4 +415,104 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(events["events"].as_array().unwrap().len(), 1);
+
+    // 7. Anyone can read the pool's cover and track record.
+    let get = |uri: String| Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let (status, pool_status) = call(&app, get(format!("/v1/pools/{}/status", hex(&pool)))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pool_status["covered"], true);
+    assert_eq!(pool_status["open_exposure_sats"], 1_000);
+    assert_eq!(pool_status["payer_cap_sats"], 2_500);
+    assert_eq!(pool_status["orders_accepted"], 1);
+    assert_eq!(pool_status["no_appeal_rate_bps"], Value::Null);
+
+    // 8. The per-payer limit: 1,000 open, so 1,501 more is refused.
+    let over = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: pool,
+            order_id: [0x51; 32],
+            sats_amount: 1_501,
+            refund_commitment: [6; 32],
+            wallet_nonce: [0x52; 32],
+        },
+        now() - 1,
+        now() + 150,
+        &secret(PAYER),
+    )
+    .unwrap();
+    let (status, refused) = post(
+        &app,
+        "/v1/intents",
+        json!({"record_hex": hex(&over.encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        refused["error"],
+        "payer's queued and open orders would exceed its limit in this pool"
+    );
+
+    // 9. The provider blocks this payer from its own pool. Only the
+    //    provider's signature is accepted.
+    let block_uri = format!("/v1/pools/{}/payer-blocks", hex(&pool));
+    let payer_block = |signer: u8, blocked: bool, issued_at: u64| {
+        SignedPayerBlockV1::sign(
+            PayerBlockV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id: pool,
+                provider_key: xonly(signer),
+                payer_key: xonly(PAYER),
+                blocked,
+                issued_at,
+            },
+            &secret(signer),
+        )
+        .unwrap()
+    };
+    let (status, _) = post(
+        &app,
+        &block_uri,
+        json!({"record_hex": hex(&payer_block(OUTSIDER, true, now()).encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let issued = now();
+    let (status, body) = post(
+        &app,
+        &block_uri,
+        json!({"record_hex": hex(&payer_block(PROVIDER, true, issued).encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["blocked"], true);
+    let (_, seen) = call(&app, get(format!("{block_uri}/{}", hex(&xonly(PAYER))))).await;
+    assert_eq!(seen["blocked"], true);
+    let small = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id: pool,
+            order_id: [0x53; 32],
+            sats_amount: 100,
+            refund_commitment: [6; 32],
+            wallet_nonce: [0x54; 32],
+        },
+        now() - 1,
+        now() + 150,
+        &secret(PAYER),
+    )
+    .unwrap();
+    let small_body = json!({"record_hex": hex(&small.encode().unwrap())});
+    let (status, _) = post(&app, "/v1/intents", small_body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // A newer instruction lifts the block.
+    let (status, _) = post(
+        &app,
+        &block_uri,
+        json!({"record_hex": hex(&payer_block(PROVIDER, false, issued + 1).encode().unwrap())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post(&app, "/v1/intents", small_body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 }

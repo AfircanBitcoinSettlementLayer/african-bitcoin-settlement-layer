@@ -255,3 +255,33 @@ fn relay_access_vector_decodes_and_is_bound_to_its_order_and_time() {
     tampered[119] ^= 1;
     assert!(SignedRelayAccessV1::decode(&tampered).is_err());
 }
+
+#[test]
+fn payer_block_vector_decodes_and_binds_payer_and_instruction() {
+    use absl_protocol::payer_block::SignedPayerBlockV1;
+    let vector = vector(include_str!(
+        "../../../spec/vectors/payer-block-v1/valid-block.json"
+    ));
+    let input = &vector["input"];
+    let expected = &vector["expected"];
+    let wire = vec_bytes(expected["signed_wire_hex"].as_str().unwrap());
+    assert_eq!(wire.len(), 217);
+    let signed = SignedPayerBlockV1::decode(&wire).unwrap();
+    assert_eq!(
+        signed.record.encode().unwrap().to_vec(),
+        vec_bytes(expected["record_hex"].as_str().unwrap())
+    );
+    assert_eq!(
+        signed.record.payer_key,
+        bytes::<32>(input["payer_key"].as_str().unwrap())
+    );
+    assert_eq!(
+        signed.record.provider_key,
+        bytes::<32>(input["provider_key"].as_str().unwrap())
+    );
+    assert!(signed.record.blocked);
+
+    let mut unblock = wire.clone();
+    unblock[144] = 0;
+    assert!(SignedPayerBlockV1::decode(&unblock).is_err());
+}

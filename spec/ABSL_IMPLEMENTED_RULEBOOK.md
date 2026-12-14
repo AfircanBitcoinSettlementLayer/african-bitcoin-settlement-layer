@@ -91,6 +91,18 @@ Every pending, open, or disputed order consumes its exact full principal from `a
 
 This works against the ledger snapshot passed to the engine. The connected order API still uses a provider-local ledger, so it cannot enforce the target shared pool history. The sequencer-signed pool-block type is not connected to this API and does not stop the sequencer from equivocating.
 
+### B4a. Per-payer limit, provider block and pool status — implemented 2026-12-14
+
+At intent admission the reference sequencer refuses a new intent when the payer's queued plus open orders in that pool, plus the new amount, would exceed:
+
+```text
+payer limit = floor(NetBase / 4)   # 25% of NetBase, per payer, per pool
+```
+
+An order stops counting when a block rejects it or when it is released after the appeal window. An appealed order keeps counting. The sequencer also refuses a new intent from a payer the pool's provider has blocked with a signed `ABSL-PBLOCK/1` record; the block covers that pool only and never touches queued or open orders. `GET /v1/pools/{pool_id}/status` publishes whether the pool is covered and its no-appeal rate. See `spec/schemas/payer-block-v1.md`.
+
+**Not enforced:** the limit is per payer key, so one business with several registered keys is limited only by registration. The limit is checked at admission and is not visible in pool blocks, so an outside verifier cannot confirm the sequencer applied it. There is no appeal bond by design.
+
 ### B5. Per-pool batch admission calculator and reference sequencer — partial
 
 `batch.rs` accepts a queue of order requests for one pool and processes them by unique, ascending ledger-assigned queue sequence. It adds the full amount of each accepted order before evaluating the next request. A request for a different pool is rejected; an order that does not fit is rejected in full, while a later smaller request may still fit. Duplicate or zero queue positions and stale pool revisions fail the batch operation.

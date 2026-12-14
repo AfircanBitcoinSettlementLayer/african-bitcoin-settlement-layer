@@ -6,6 +6,16 @@ use crate::errors::EngineError;
 pub const ORDER_CAP_DIVISOR: u64 = 4;
 /// Protocol-wide Tier 1 exposure ceiling as a share of `NetBase`.
 pub const AGGREGATE_CAP_DIVISOR: u64 = 2;
+/// Limit on one payer's queued plus open orders in one pool, as a share of
+/// `NetBase`. With the aggregate cap at half of `NetBase`, no payer can hold
+/// more than half of a pool's usable capacity.
+pub const PAYER_CAP_DIVISOR: u64 = 4;
+
+/// The most one payer may have queued and open in a pool with this net base.
+#[must_use]
+pub const fn payer_exposure_cap_sats(net_base_sats: u64) -> u64 {
+    net_base_sats / PAYER_CAP_DIVISOR
+}
 
 /// Current facts required before a wallet can treat capacity as insured.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

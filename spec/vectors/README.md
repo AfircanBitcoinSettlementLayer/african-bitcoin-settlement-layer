@@ -28,3 +28,4 @@ reproduce them before they count as conformance evidence.
 - `fiat-offer-v1/`: self-generated accepted fiat offer with its rail ID, recipient commitment and both signatures.
 - `payer-registration-v1/`: self-generated payer registration with payer and registrar signatures.
 - `relay-access-v1/`: self-generated signed relay-access request.
+- `payer-block-v1/`: self-generated provider-signed payer block.

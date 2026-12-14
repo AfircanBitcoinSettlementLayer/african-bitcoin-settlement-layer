@@ -33,6 +33,7 @@ pub enum ProtocolError {
     FiatOfferOrderMismatch,
     InvalidRecipientCommitment,
     InvalidRelayAccess,
+    InvalidPayerBlock,
 }
 
 impl fmt::Display for ProtocolError {
@@ -82,6 +83,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidRecipientCommitment => {
                 "rail name, recipient identifier, salt, or commitment opening is invalid"
+            }
+            Self::InvalidPayerBlock => {
+                "payer block record is malformed or not signed by its provider key"
             }
             Self::InvalidRelayAccess => {
                 "relay access request is malformed, stale, or for a different order"

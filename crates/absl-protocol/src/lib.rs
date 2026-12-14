@@ -11,6 +11,7 @@ pub mod fiat_offer;
 pub mod invoice_binding;
 pub mod keys;
 pub mod order_intent;
+pub mod payer_block;
 pub mod payer_registration;
 pub mod pool_block;
 pub mod pool_lifecycle;

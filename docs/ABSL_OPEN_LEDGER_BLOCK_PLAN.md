@@ -19,13 +19,32 @@ Eight fixes were agreed. Their status:
 | # | Fix | Status |
 |---|---|---|
 | 1 | Make the rulebook match the sequencer design | Open (rule-writing) |
-| 2 | Define the payer role | Record, sequencer enforcement and schema implemented 2026-12-14; admission criteria, registrar governance, bond/fee and per-payer limits open |
+| 2 | Define the payer role | Record, sequencer enforcement and schema implemented 2026-12-14; per-payer limit and provider block list implemented the same day (`spec/schemas/payer-block-v1.md`); admission criteria and registrar governance open. No payer bond: see the 2026-12-14 decisions below |
 | 3 | Sign the fiat promise | Record, wallet check, provider gate and schema implemented 2026-12-14. Same day: private HTTP relay in the sequencer (`ABSL-RELAY/1`), payer acceptance recorded, and `FIAT_PAID` refused by the sequencer without it; legacy `/v1/orders` off by default. Rail registry, window-start rule, BOLT11 decoding at the relay, and the provider service driving the relay itself are open |
 | 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 46 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
 | 5 | Connect a decision to a payout | Open |
-| 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Open |
-| 7 | Solve the start-up problem (genesis committee, committee pay) | Open |
-| 8 | Decide later: reverse direction; per-payer capacity limits | Deferred |
+| 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Deposit decided: none. `F_res` design decided (reserve plus a fee gauge), not built. Minimum order and combined refunds open |
+| 7 | Solve the start-up problem (genesis committee, committee pay) | Pay decided: none, seats are a duty. Selection of members open |
+| 8 | Decide later: reverse direction; per-payer capacity limits | Per-payer limit implemented 2026-12-14 (25% of NetBase per payer per pool). Reverse direction deferred |
+
+## Decisions of 2026-12-14
+
+These were agreed after comparing ABSL with custody federations (Fedimint, Liquid, Rootstock, tBTC) and escrow and jury systems (Bisq, RoboSats, Kleros, UMA).
+
+| # | Decision | Status in code |
+|---|---|---|
+| 1 | Committee seats are an unpaid duty. Every provider sits on other providers' committees. A member who signs wrongly is removed and its own pool is frozen. | Rule not written. No fee logic exists. `spec/IMPLEMENTATION_BASELINE_v0.1.md` still describes a funded Dispute Pool that pays juror and reviewer fees: reconcile or remove. |
+| 2 | How committee members are chosen stays open. A random draw from a checked list is the leading option. | Not built. |
+| 3 | Wallets and companies hold a few committee seats; providers carry the decision. Working number: 2 of 9, so wallet seats can neither sign alone nor block alone. | Not built. The collateral script takes nine keys with no class. |
+| 4 | A provider's lost key and exit use the existing design (backup key, C to E, exit timers, E to F freeze). Exit only with no dispute open. | Script leaves exist; transaction builders open. |
+| 5 | When the committee set changes, collateral moves to a successor output with the new keys. An exiting provider hands over its committee seats first. | Not built. |
+| 6 | Judging and signing are separate jobs. A pool's committee members do not sit on that pool's panels. Key holders sign only against a signed final decision and give no opinion. | Not built (work order G5). |
+| 7 | No appeal bond. A provider can block a payer from its own pool only. Open orders stay protected. | Implemented: `ABSL-PBLOCK/1`, enforced at intent admission. |
+| 8 | The fee reserve is a slice of the provider's collateral, watched by a gauge: if it cannot refund every open order at current feerates, the pool takes fewer new orders. | `F_res` is a registered number. Gauge not built. |
+| 9 | Publish each pool's cover and track record. | Implemented: `GET /v1/pools/{pool_id}/status`. |
+| 10 | One payer cannot hold a whole pool. | Implemented: per-payer limit at intent admission. |
+
+Not adopted: paid committee seats; an appeal bond. Raised and not decided: network-wide suspension after a set number of lost appeals.
 
 ## Block map and status
 

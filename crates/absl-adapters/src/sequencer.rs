@@ -10,7 +10,7 @@ use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 
 use absl_engine::{
     batch::{PoolId, PoolReservationBook, QueuedOrder, process_pool_batch},
-    capacity::CapacityConditions,
+    capacity::{CapacityConditions, payer_exposure_cap_sats},
     order::OrderState,
     reservation::Reservation,
 };
@@ -19,6 +19,7 @@ use absl_protocol::{
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
     order_intent::SignedOrderIntentV1,
+    payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
     pool_block::{PoolBlockV1, SignedPoolBlockV1},
     pool_lifecycle::{
@@ -114,6 +115,14 @@ CREATE TABLE IF NOT EXISTS sequencer_order_relay (
     accepted_at INTEGER CHECK(accepted_at IS NULL OR accepted_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_payer_blocks (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    payer_key BLOB NOT NULL CHECK(length(payer_key) = 32),
+    blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
+    issued_at INTEGER NOT NULL CHECK(issued_at > 0),
+    record BLOB NOT NULL,
+    PRIMARY KEY (pool_id, payer_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS collateral_pool_halts (
     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -161,6 +170,10 @@ pub enum SequencerStoreError {
     FiatOfferExpired,
     FiatOfferAlreadyAccepted,
     FiatOfferNotAccepted,
+    PayerExposureLimit,
+    PayerBlockedByProvider,
+    InvalidPayerBlock,
+    StalePayerBlock,
     IntegerRange,
     LockPoisoned,
 }
@@ -220,6 +233,18 @@ impl std::fmt::Display for SequencerStoreError {
             Self::FiatOfferNotAccepted => f.write_str(
                 "FIAT_PAID refused: no payer-accepted fiat offer is recorded for this order",
             ),
+            Self::PayerExposureLimit => {
+                f.write_str("payer's queued and open orders would exceed its limit in this pool")
+            }
+            Self::PayerBlockedByProvider => {
+                f.write_str("this pool's provider does not accept new orders from this payer")
+            }
+            Self::InvalidPayerBlock => f.write_str(
+                "payer block is invalid, future-dated, or not from this pool's provider",
+            ),
+            Self::StalePayerBlock => {
+                f.write_str("a newer payer block instruction is already recorded")
+            }
             Self::IntegerRange => f.write_str("integer is outside SQLite's signed range"),
             Self::LockPoisoned => f.write_str("sequencer database lock was poisoned"),
         }
@@ -257,6 +282,69 @@ pub enum PayerStanding {
 pub struct PayerStatus {
     pub registration: SignedPayerRegistrationV1,
     pub standing: PayerStanding,
+}
+
+/// Where one order stands, from the sequencer's own signed records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrderPhase {
+    /// Submitted, waiting for the next pool block.
+    Queued,
+    /// A block refused it. It never consumed capacity.
+    Rejected,
+    /// Accepted; the provider has not reported delivery.
+    Open,
+    /// Delivery reported; the appeal window is running.
+    Paid,
+    /// The payer appealed. Capacity stays reserved.
+    Appealed,
+    /// Released after the appeal window passed with no appeal.
+    Released,
+}
+
+impl OrderPhase {
+    /// Whether the order still counts against the payer and the pool.
+    #[must_use]
+    pub const fn holds_exposure(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Open | Self::Paid | Self::Appealed
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OrderSummary {
+    payer_key: [u8; 32],
+    sats: u64,
+    phase: OrderPhase,
+}
+
+/// Public solvency and track-record view of one pool, computed from the
+/// registration, the collateral verification state and the signed ledger.
+///
+/// `covered` is true only when the collateral is currently verified, the pool
+/// is not halted, and every queued and open order fits inside the net base.
+/// The track record counts what this sequencer recorded. It cannot show a
+/// delivery that was never disputed but never happened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolStatus {
+    pub collateral_sats: u64,
+    pub fee_reserve_sats: u64,
+    pub net_base_sats: u64,
+    pub aggregate_cap_sats: u64,
+    pub payer_cap_sats: u64,
+    pub queued_sats: u64,
+    pub open_exposure_sats: u64,
+    pub collateral_verified: bool,
+    pub halted: bool,
+    pub covered: bool,
+    pub orders_accepted: u64,
+    pub orders_open: u64,
+    pub orders_closed_without_appeal: u64,
+    pub orders_appealed: u64,
+    /// Share of finished orders that closed with no appeal, in basis points.
+    /// `None` until at least one order has finished.
+    pub no_appeal_rate_bps: Option<u32>,
 }
 
 /// Which party a verified relay-access request came from.
@@ -693,6 +781,11 @@ impl SqliteSequencerStore {
             return Err(SequencerStoreError::InvalidIntent);
         }
         require_collateral_gate(&transaction, &registration.record)?;
+        let provider_blocked: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sequencer_payer_blocks WHERE pool_id=?1 AND payer_key=?2 AND blocked=1)",
+            params![intent.pool_id.as_slice(), signed_intent.wallet_key.as_slice()],
+            |row| row.get(0),
+        )?;
         let existing_order: Option<(i64, Vec<u8>)> = transaction
             .query_row(
                 "SELECT queue_sequence, request_commitment FROM sequencer_queue WHERE pool_id = ?1 AND order_id = ?2",
@@ -742,6 +835,28 @@ impl SqliteSequencerStore {
             || recent_wallet >= MAX_WALLET_SUBMISSIONS_PER_MINUTE as i64
         {
             return Err(SequencerStoreError::RateLimited);
+        }
+        // A provider's block and the per-payer limit apply to new orders only.
+        // An exact retry of an order already queued returned above.
+        if provider_blocked {
+            return Err(SequencerStoreError::PayerBlockedByProvider);
+        }
+        let payer_exposure = pool_order_summaries(
+            &transaction,
+            intent.pool_id,
+            &registration.record.sequencer_key,
+        )?
+        .into_iter()
+        .filter(|order| order.payer_key == signed_intent.wallet_key && order.phase.holds_exposure())
+        .try_fold(0_u64, |total, order| total.checked_add(order.sats))
+        .ok_or(SequencerStoreError::IntegerRange)?;
+        if payer_exposure
+            .checked_add(intent.sats_amount)
+            .is_none_or(|total| {
+                total > payer_exposure_cap_sats(registration.record.net_base_sats())
+            })
+        {
+            return Err(SequencerStoreError::PayerExposureLimit);
         }
         let next: i64 = transaction.query_row(
             "SELECT next_queue_sequence FROM sequencer_pools WHERE pool_id = ?1",
@@ -1422,6 +1537,174 @@ impl SqliteSequencerStore {
         Ok(())
     }
 
+    /// Record a provider's instruction to refuse, or accept again, new orders
+    /// from one payer in its own pool. The provider's signature authenticates
+    /// the call. Only an instruction newer than the stored one is applied.
+    /// Orders already queued or open are not affected.
+    pub fn set_payer_block(
+        &self,
+        signed: &SignedPayerBlockV1,
+        now: u64,
+    ) -> Result<(), SequencerStoreError> {
+        signed
+            .verify()
+            .map_err(|_| SequencerStoreError::InvalidPayerBlock)?;
+        let record = &signed.record;
+        if record.issued_at > now.saturating_add(60) {
+            return Err(SequencerStoreError::InvalidPayerBlock);
+        }
+        let encoded = signed.encode()?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let registration: Vec<u8> = transaction
+            .query_row(
+                "SELECT registration FROM sequencer_pools WHERE pool_id = ?1",
+                params![record.pool_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(SequencerStoreError::UnknownPool)?;
+        let registration = SignedPoolRegistrationV1::decode(&registration)?;
+        if registration.record.provider_key != record.provider_key
+            || registration.record.chain_genesis_hash != record.chain_genesis_hash
+        {
+            return Err(SequencerStoreError::InvalidPayerBlock);
+        }
+        let existing: Option<(i64, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT issued_at, record FROM sequencer_payer_blocks WHERE pool_id=?1 AND payer_key=?2",
+                params![record.pool_id.as_slice(), record.payer_key.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((issued_at, stored)) = existing {
+            if stored.as_slice() == encoded {
+                return Ok(());
+            }
+            if record.issued_at <= positive(issued_at)? {
+                return Err(SequencerStoreError::StalePayerBlock);
+            }
+        }
+        transaction.execute(
+            "INSERT INTO sequencer_payer_blocks(pool_id, payer_key, blocked, issued_at, record) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(pool_id, payer_key) DO UPDATE SET blocked=excluded.blocked, issued_at=excluded.issued_at, record=excluded.record",
+            params![
+                record.pool_id.as_slice(),
+                record.payer_key.as_slice(),
+                i64::from(record.blocked),
+                to_i64(record.issued_at)?,
+                encoded.as_slice()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The provider's current instruction for a payer in this pool, if any.
+    pub fn payer_block(
+        &self,
+        pool_id: PoolId,
+        payer_key: [u8; 32],
+    ) -> Result<Option<SignedPayerBlockV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let stored: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT record FROM sequencer_payer_blocks WHERE pool_id=?1 AND payer_key=?2",
+                params![pool_id.as_slice(), payer_key.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored
+            .map(|bytes| SignedPayerBlockV1::decode(&bytes))
+            .transpose()?)
+    }
+
+    /// Public solvency and track-record view of one pool.
+    pub fn pool_status(&self, pool_id: PoolId) -> Result<Option<PoolStatus>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let row: Option<(Vec<u8>, i64)> = connection
+            .query_row(
+                "SELECT registration, halted FROM sequencer_pools WHERE pool_id = ?1",
+                params![pool_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((registration, halted_flag)) = row else {
+            return Ok(None);
+        };
+        let registration = SignedPoolRegistrationV1::decode(&registration)?;
+        let record = &registration.record;
+        let (collateral_verified, gate_halted) = match require_collateral_gate(&connection, record)
+        {
+            Ok(()) => (true, false),
+            Err(SequencerStoreError::PoolHalted) => (false, true),
+            Err(SequencerStoreError::CollateralNotVerified) => (false, false),
+            Err(error) => return Err(error),
+        };
+        let halted = halted_flag != 0 || gate_halted;
+        let mut status = PoolStatus {
+            collateral_sats: record.collateral_sats,
+            fee_reserve_sats: record.fee_reserve_sats,
+            net_base_sats: record.net_base_sats(),
+            aggregate_cap_sats: record.aggregate_cap_sats,
+            payer_cap_sats: payer_exposure_cap_sats(record.net_base_sats()),
+            queued_sats: 0,
+            open_exposure_sats: 0,
+            collateral_verified,
+            halted,
+            covered: false,
+            orders_accepted: 0,
+            orders_open: 0,
+            orders_closed_without_appeal: 0,
+            orders_appealed: 0,
+            no_appeal_rate_bps: None,
+        };
+        let add = |total: u64, sats: u64| {
+            total
+                .checked_add(sats)
+                .ok_or(SequencerStoreError::IntegerRange)
+        };
+        for order in pool_order_summaries(&connection, pool_id, &record.sequencer_key)? {
+            match order.phase {
+                OrderPhase::Queued => status.queued_sats = add(status.queued_sats, order.sats)?,
+                OrderPhase::Rejected => {}
+                OrderPhase::Open | OrderPhase::Paid => {
+                    status.orders_accepted += 1;
+                    status.orders_open += 1;
+                    status.open_exposure_sats = add(status.open_exposure_sats, order.sats)?;
+                }
+                OrderPhase::Appealed => {
+                    status.orders_accepted += 1;
+                    status.orders_appealed += 1;
+                    status.open_exposure_sats = add(status.open_exposure_sats, order.sats)?;
+                }
+                OrderPhase::Released => {
+                    status.orders_accepted += 1;
+                    status.orders_closed_without_appeal += 1;
+                }
+            }
+        }
+        status.covered = collateral_verified
+            && !halted
+            && add(status.open_exposure_sats, status.queued_sats)? <= status.net_base_sats;
+        let finished = status.orders_closed_without_appeal + status.orders_appealed;
+        if finished > 0 {
+            status.no_appeal_rate_bps = Some(
+                u32::try_from(status.orders_closed_without_appeal * 10_000 / finished)
+                    .map_err(|_| SequencerStoreError::IntegerRange)?,
+            );
+        }
+        Ok(Some(status))
+    }
+
     pub fn pool_ids(&self) -> Result<Vec<PoolId>, SequencerStoreError> {
         let connection = self
             .connection
@@ -1531,6 +1814,82 @@ impl SqliteSequencerStore {
             .optional()?;
         sequence.map(positive).transpose()
     }
+}
+
+/// Fold a pool's queue, signed blocks and signed lifecycle events into one
+/// phase per order. Event signatures are checked while decoding; transition
+/// legality is enforced where events are appended.
+fn pool_order_summaries(
+    connection: &Connection,
+    pool_id: PoolId,
+    sequencer_key: &[u8; 32],
+) -> Result<Vec<OrderSummary>, SequencerStoreError> {
+    let mut accepted = std::collections::HashSet::<[u8; 32]>::new();
+    {
+        let mut blocks =
+            connection.prepare("SELECT encoded_block FROM sequencer_blocks WHERE pool_id = ?1")?;
+        let rows = blocks.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        for row in rows {
+            for entry in SignedPoolBlockV1::decode(&row?)?.block.entries {
+                if entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted {
+                    accepted.insert(entry.order_id);
+                }
+            }
+        }
+    }
+    // (reported paid, appealed, released)
+    let mut events = HashMap::<[u8; 32], (bool, bool, bool)>::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
+        )?;
+        let rows =
+            statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        for row in rows {
+            let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+            let state = events.entry(event.record.action.order_id).or_default();
+            match event.record.action.kind {
+                PoolOrderActionKind::FiatPaid => state.0 = true,
+                PoolOrderActionKind::Appeal => state.1 = true,
+                PoolOrderActionKind::Release => state.2 = true,
+            }
+        }
+    }
+    let mut statement = connection.prepare(
+        "SELECT q.order_id, q.sats_amount, q.status, a.wallet_key FROM sequencer_queue q JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.pool_id = ?1 ORDER BY q.queue_sequence",
+    )?;
+    let rows = statement
+        .query_map(params![pool_id.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(order_id, sats, status, payer_key)| {
+            let order_id = fixed::<32>(&order_id, "order id")?;
+            let phase = if status == 0 {
+                OrderPhase::Queued
+            } else if !accepted.contains(&order_id) {
+                OrderPhase::Rejected
+            } else {
+                match events.get(&order_id).copied().unwrap_or_default() {
+                    (_, _, true) => OrderPhase::Released,
+                    (_, true, false) => OrderPhase::Appealed,
+                    (true, false, false) => OrderPhase::Paid,
+                    (false, false, false) => OrderPhase::Open,
+                }
+            };
+            Ok(OrderSummary {
+                payer_key: fixed::<32>(&payer_key, "payer key")?,
+                sats: positive(sats)?,
+                phase,
+            })
+        })
+        .collect()
 }
 
 fn require_collateral_gate(

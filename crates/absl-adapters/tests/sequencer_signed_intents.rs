@@ -100,7 +100,7 @@ fn paid_order_appeal_and_release_are_durable_and_control_capacity() {
         },
         250,
         370,
-        &secret(22),
+        &secret(25),
     )
     .unwrap();
     store.submit_intent(&next_intent, 250).unwrap();
@@ -216,7 +216,7 @@ fn no_appeal_release_is_signed_and_replayed_before_capacity_reuse() {
         },
         250,
         370,
-        &secret(22),
+        &secret(25),
     )
     .unwrap();
     store.submit_intent(&waiting, 250).unwrap();
@@ -327,6 +327,9 @@ fn setup_at(path: Option<&std::path::Path>) -> (SqliteSequencerStore, [u8; 32]) 
         .unwrap();
     admit_payer(&store, [1; 32], &secret(22), &sequencer_secret);
     admit_payer(&store, [1; 32], &secret(23), &sequencer_secret);
+    // A third payer, so tests can offer an order to a pool that two payers
+    // have already filled without tripping the per-payer limit.
+    admit_payer(&store, [1; 32], &secret(25), &sequencer_secret);
     (store, pool_id)
 }
 
@@ -766,7 +769,7 @@ fn payer_can_appeal_when_the_provider_never_reports_fiat_paid() {
         },
         opens_at + 10,
         opens_at + 130,
-        &secret(23),
+        &secret(25),
     )
     .unwrap();
     store.submit_intent(&late, opens_at + 10).unwrap();
@@ -1164,4 +1167,328 @@ fn relay_reads_are_limited_to_the_two_parties_and_survive_reopen() {
     ));
     drop(store);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn intent_at(
+    pool_id: [u8; 32],
+    payer: u8,
+    order: u8,
+    sats_amount: u64,
+    issued_at: u64,
+) -> SignedOrderIntentV1 {
+    SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: [1; 32],
+            pool_id,
+            order_id: [order; 32],
+            sats_amount,
+            refund_commitment: [5; 32],
+            wallet_nonce: [order.wrapping_add(50); 32],
+        },
+        issued_at,
+        issued_at + 120,
+        &secret(payer),
+    )
+    .unwrap()
+}
+
+fn payer_block(
+    pool_id: [u8; 32],
+    provider: u8,
+    payer: u8,
+    blocked: bool,
+    issued_at: u64,
+) -> absl_protocol::payer_block::SignedPayerBlockV1 {
+    absl_protocol::payer_block::SignedPayerBlockV1::sign(
+        absl_protocol::payer_block::PayerBlockV1 {
+            chain_genesis_hash: [1; 32],
+            pool_id,
+            provider_key: xonly(&secret(provider)),
+            payer_key: xonly(&secret(payer)),
+            blocked,
+            issued_at,
+        },
+        &secret(provider),
+    )
+    .unwrap()
+}
+
+#[test]
+fn one_payer_cannot_hold_more_than_a_quarter_of_the_net_base() {
+    // Net base 10,000 sats, so each payer may have 2,500 queued and open.
+    let (store, pool_id) = setup();
+    let first = intent_at(pool_id, 22, 151, 1_500, 100);
+    let receipt = store.submit_intent(&first, 110).unwrap();
+    store
+        .submit_intent(&intent_at(pool_id, 22, 152, 1_000, 100), 110)
+        .unwrap();
+    // Queued orders count: a third order would take the payer to 2,501.
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 153, 1, 100), 110),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+    // An exact retry of an order already queued is not a new order.
+    assert_eq!(store.submit_intent(&first, 111).unwrap(), receipt);
+    // The limit is per payer: another payer still has its own 2,500.
+    store
+        .submit_intent(&intent_at(pool_id, 23, 154, 2_500, 100), 110)
+        .unwrap();
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 25, 155, 2_501, 100), 110),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+    // Accepted and open: still counted.
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 156, 1, 130), 130),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+
+    // The 1,500-sat order is delivered and released with no appeal. Only then
+    // does that part of the payer's limit come back.
+    deliver_and_accept(&store, &block, &first, 22);
+    store
+        .append_order_action(&paid_action(&block, &receipt, &first), 200, &secret(21))
+        .unwrap();
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 157, 1, 210), 210),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+    assert_eq!(
+        store
+            .release_due_orders(pool_id, 2_000, &secret(21))
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .submit_intent(&intent_at(pool_id, 22, 158, 1_500, 2_010), 2_010)
+        .unwrap();
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 159, 1, 2_010), 2_010),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+}
+
+#[test]
+fn an_appealed_order_keeps_counting_against_its_payer() {
+    let (store, pool_id) = setup();
+    let intent = intent_at(pool_id, 22, 161, 2_500, 100);
+    let receipt = store.submit_intent(&intent, 110).unwrap();
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+    deliver_and_accept(&store, &block, &intent, 22);
+    store
+        .append_order_action(&paid_action(&block, &receipt, &intent), 200, &secret(21))
+        .unwrap();
+    let appeal = PoolOrderActionV1::sign(
+        [1; 32],
+        pool_id,
+        block.block.sequence,
+        receipt.queue_sequence,
+        [161; 32],
+        2_500,
+        intent.request_commitment().unwrap(),
+        PoolOrderActionKind::Appeal,
+        &secret(22),
+    )
+    .unwrap();
+    store
+        .append_order_action(&appeal, 300, &secret(21))
+        .unwrap();
+    assert!(
+        store
+            .release_due_orders(pool_id, 3_000, &secret(21))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 162, 1, 3_000), 3_000),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+}
+
+#[test]
+fn a_provider_can_block_a_payer_from_its_own_pool_only() {
+    let (store, pool_id) = setup();
+    // An order the payer opened before the block.
+    let earlier = intent_at(pool_id, 22, 171, 1_000, 100);
+    let receipt = store.submit_intent(&earlier, 110).unwrap();
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+
+    // Only this pool's provider can issue a block.
+    assert!(matches!(
+        store.set_payer_block(&payer_block(pool_id, 23, 22, true, 125), 125),
+        Err(SequencerStoreError::InvalidPayerBlock)
+    ));
+    assert!(matches!(
+        store.set_payer_block(&payer_block([77; 32], 20, 22, true, 125), 125),
+        Err(SequencerStoreError::UnknownPool)
+    ));
+    // Not from the future.
+    assert!(matches!(
+        store.set_payer_block(&payer_block(pool_id, 20, 22, true, 500), 125),
+        Err(SequencerStoreError::InvalidPayerBlock)
+    ));
+    assert!(
+        store
+            .payer_block(pool_id, xonly(&secret(22)))
+            .unwrap()
+            .is_none()
+    );
+
+    let blocked = payer_block(pool_id, 20, 22, true, 125);
+    store.set_payer_block(&blocked, 125).unwrap();
+    store.set_payer_block(&blocked, 126).unwrap(); // exact retry
+    assert!(
+        store
+            .payer_block(pool_id, xonly(&secret(22)))
+            .unwrap()
+            .unwrap()
+            .record
+            .blocked
+    );
+
+    // New orders from that payer are refused; other payers are untouched, and
+    // the payer stays registered and active on the network.
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 22, 172, 500, 130), 130),
+        Err(SequencerStoreError::PayerBlockedByProvider)
+    ));
+    store
+        .submit_intent(&intent_at(pool_id, 23, 173, 500, 130), 130)
+        .unwrap();
+    assert_eq!(
+        store
+            .payer_status(xonly(&secret(22)), 130)
+            .unwrap()
+            .unwrap()
+            .standing,
+        PayerStanding::Active
+    );
+
+    // The order opened before the block keeps every protection: the payer can
+    // still accept the offer and still appeal.
+    deliver_and_accept(&store, &block, &earlier, 22);
+    store
+        .append_order_action(&paid_action(&block, &receipt, &earlier), 200, &secret(21))
+        .unwrap();
+    let appeal = PoolOrderActionV1::sign(
+        [1; 32],
+        pool_id,
+        block.block.sequence,
+        receipt.queue_sequence,
+        [171; 32],
+        1_000,
+        earlier.request_commitment().unwrap(),
+        PoolOrderActionKind::Appeal,
+        &secret(22),
+    )
+    .unwrap();
+    store
+        .append_order_action(&appeal, 300, &secret(21))
+        .unwrap();
+
+    // An older "unblock" cannot be replayed over the block. A newer one lifts it.
+    assert!(matches!(
+        store.set_payer_block(&payer_block(pool_id, 20, 22, false, 124), 400),
+        Err(SequencerStoreError::StalePayerBlock)
+    ));
+    store
+        .set_payer_block(&payer_block(pool_id, 20, 22, false, 400), 400)
+        .unwrap();
+    store
+        .submit_intent(&intent_at(pool_id, 22, 174, 500, 410), 410)
+        .unwrap();
+}
+
+#[test]
+fn pool_status_reports_cover_and_track_record() {
+    let (store, pool_id) = setup();
+    assert!(store.pool_status([77; 32]).unwrap().is_none());
+    let fresh = store.pool_status(pool_id).unwrap().unwrap();
+    assert_eq!(
+        (
+            fresh.collateral_sats,
+            fresh.net_base_sats,
+            fresh.aggregate_cap_sats
+        ),
+        (10_000, 10_000, 5_000)
+    );
+    assert_eq!(fresh.payer_cap_sats, 2_500);
+    assert!(fresh.covered && fresh.collateral_verified && !fresh.halted);
+    assert_eq!(fresh.no_appeal_rate_bps, None);
+
+    // Three accepted orders: one released clean, one appealed, one still open.
+    let clean = intent_at(pool_id, 22, 181, 1_000, 100);
+    let disputed = intent_at(pool_id, 23, 182, 1_500, 100);
+    let open = intent_at(pool_id, 25, 183, 2_000, 100);
+    let clean_receipt = store.submit_intent(&clean, 110).unwrap();
+    let disputed_receipt = store.submit_intent(&disputed, 110).unwrap();
+    store.submit_intent(&open, 110).unwrap();
+    let queued = store.pool_status(pool_id).unwrap().unwrap();
+    assert_eq!((queued.queued_sats, queued.open_exposure_sats), (4_500, 0));
+
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+    deliver_and_accept(&store, &block, &clean, 22);
+    deliver_and_accept(&store, &block, &disputed, 23);
+    store
+        .append_order_action(
+            &paid_action(&block, &clean_receipt, &clean),
+            200,
+            &secret(21),
+        )
+        .unwrap();
+    store
+        .append_order_action(
+            &paid_action(&block, &disputed_receipt, &disputed),
+            200,
+            &secret(21),
+        )
+        .unwrap();
+    let appeal = PoolOrderActionV1::sign(
+        [1; 32],
+        pool_id,
+        block.block.sequence,
+        disputed_receipt.queue_sequence,
+        [182; 32],
+        1_500,
+        disputed.request_commitment().unwrap(),
+        PoolOrderActionKind::Appeal,
+        &secret(23),
+    )
+    .unwrap();
+    store
+        .append_order_action(&appeal, 300, &secret(21))
+        .unwrap();
+    store
+        .release_due_orders(pool_id, 2_000, &secret(21))
+        .unwrap();
+
+    let status = store.pool_status(pool_id).unwrap().unwrap();
+    assert_eq!(status.orders_accepted, 3);
+    assert_eq!(status.orders_closed_without_appeal, 1);
+    assert_eq!(status.orders_appealed, 1);
+    assert_eq!(status.orders_open, 1);
+    // The released order no longer counts; the appealed and open ones do.
+    assert_eq!((status.queued_sats, status.open_exposure_sats), (0, 3_500));
+    assert_eq!(status.no_appeal_rate_bps, Some(5_000));
+    assert!(status.covered);
+
+    // A halted pool is never reported as covered.
+    store.halt_pool([1; 32], pool_id, "test_halt").unwrap();
+    let halted = store.pool_status(pool_id).unwrap().unwrap();
+    assert!(halted.halted && !halted.covered);
 }
