@@ -425,6 +425,9 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
     assert_eq!(pool_status["payer_cap_sats"], 2_500);
     assert_eq!(pool_status["orders_accepted"], 1);
     assert_eq!(pool_status["no_appeal_rate_bps"], Value::Null);
+    // No fee reading has been recorded in this test, and the route says so.
+    assert_eq!(pool_status["fee_gauge"]["state"], "not_observed");
+    assert_eq!(pool_status["fee_gauge"]["ceiling_sat_per_vb"], 100);
 
     // 8. The per-payer limit: 1,000 open, so 1,501 more is refused.
     let over = SignedOrderIntentV1::sign(

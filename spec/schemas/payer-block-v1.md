@@ -49,11 +49,12 @@ Reject: zero chain hash, pool ID or `issued_at`; provider key equal to payer key
 
 | Field | Meaning |
 |---|---|
-| `covered` | `true` only when collateral is currently verified, the pool is not halted, and queued plus open exposure fits inside NetBase |
+| `covered` | `true` only when collateral is currently verified, the pool is not halted, queued plus open exposure fits inside NetBase, and the fee gauge is not `short` or `stale` |
 | `collateral_verified`, `halted` | the two inputs to `covered` |
 | `collateral_sats`, `fee_reserve_sats`, `net_base_sats`, `aggregate_cap_sats`, `payer_cap_sats` | the pool's registered amounts and derived limits |
 | `queued_sats`, `open_exposure_sats` | intents waiting for a block; accepted orders not yet released |
 | `orders_accepted`, `orders_open`, `orders_closed_without_appeal`, `orders_appealed` | counts |
+| `fee_gauge` | `state`, `feerate_sat_per_vb`, `observed_at`, `required_reserve_sats`; see [`fee-gauge-v1.md`](fee-gauge-v1.md) |
 | `no_appeal_rate_bps` | `orders_closed_without_appeal / (orders_closed_without_appeal + orders_appealed)` in basis points; `null` until one order has finished |
 
 ## Routes (prototype sequencer)
@@ -72,6 +73,5 @@ Reject: zero chain hash, pool ID or `issued_at`; provider key equal to payer key
 
 - The 25% share is a working number.
 - Whether a set number of lost appeals leads to network-wide suspension. Not adopted.
-- A fee gauge that lowers admission when the fee reserve cannot refund every open order at current feerates. Agreed, not built.
 - Releasing a payer's exposure when an appealed case becomes final depends on the dispute-to-payout path (work order G5).
 - The status route has no rate limit (work order G7).

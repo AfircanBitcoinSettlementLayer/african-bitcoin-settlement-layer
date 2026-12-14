@@ -17,6 +17,71 @@ pub const fn payer_exposure_cap_sats(net_base_sats: u64) -> u64 {
     net_base_sats / PAYER_CAP_DIVISOR
 }
 
+/// Size of a committee payout transaction, in virtual bytes, as a fixed part
+/// (one script-path input signed by six of nine keys, the successor output and
+/// the transaction envelope) plus a part for each refunded order.
+///
+/// These are upper bounds. A test in `absl-adapters` builds the real compiled
+/// collateral leaves and fails if any measured spend is larger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PayoutSizeModel {
+    pub fixed_vbytes: u64,
+    pub per_claim_vbytes: u64,
+    /// Refunds that become final in the same payout round share one
+    /// transaction, up to this many. More need a further transaction.
+    pub max_claims_per_payout: u64,
+    /// The reserve always covers at least this many payout transactions,
+    /// because disputes do not always become final in the same round.
+    pub min_payout_transactions: u64,
+}
+
+/// Working size model for the version 1 collateral policy.
+pub const PAYOUT_SIZE_MODEL_V1: PayoutSizeModel = PayoutSizeModel {
+    fixed_vbytes: 330,
+    // The largest standard refund output: 8-byte value, 1-byte length and a
+    // 34-byte P2TR or P2WSH script.
+    per_claim_vbytes: 43,
+    max_claims_per_payout: 500,
+    min_payout_transactions: 2,
+};
+
+/// The feerate, in satoshis per virtual byte, that a pool's fee reserve must
+/// always be able to pay for every open order. Agreed 2026-12-14.
+pub const FEE_CEILING_SAT_PER_VB: u64 = 100;
+
+/// The gauge multiplies the observed feerate by this, so a payout can still be
+/// fee-bumped once if fees rise after it is first broadcast.
+pub const FEE_GAUGE_HEADROOM: u64 = 2;
+
+/// Miner-fee reserve needed to refund `open_orders` orders. It is the larger
+/// of two amounts: the cost at the agreed ceiling feerate, and the cost at the
+/// observed feerate with the bump headroom applied. `None` on arithmetic
+/// overflow or a zero feerate.
+#[must_use]
+pub fn required_fee_reserve_sats(
+    model: PayoutSizeModel,
+    feerate_sat_per_vb: u64,
+    open_orders: u64,
+) -> Option<u64> {
+    if feerate_sat_per_vb == 0 || model.max_claims_per_payout == 0 {
+        return None;
+    }
+    if open_orders == 0 {
+        return Some(0);
+    }
+    let transactions = open_orders
+        .div_ceil(model.max_claims_per_payout)
+        .max(model.min_payout_transactions);
+    let vbytes = transactions
+        .checked_mul(model.fixed_vbytes)?
+        .checked_add(open_orders.checked_mul(model.per_claim_vbytes)?)?;
+    let at_ceiling = vbytes.checked_mul(FEE_CEILING_SAT_PER_VB)?;
+    let at_observed = vbytes
+        .checked_mul(feerate_sat_per_vb)?
+        .checked_mul(FEE_GAUGE_HEADROOM)?;
+    Some(at_ceiling.max(at_observed))
+}
+
 /// Current facts required before a wallet can treat capacity as insured.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapacityConditions {

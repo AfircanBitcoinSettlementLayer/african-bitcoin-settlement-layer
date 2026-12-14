@@ -101,6 +101,8 @@ payer limit = floor(NetBase / 4)   # 25% of NetBase, per payer, per pool
 
 An order stops counting when a block rejects it or when it is released after the appeal window. An appealed order keeps counting. The sequencer also refuses a new intent from a payer the pool's provider has blocked with a signed `ABSL-PBLOCK/1` record; the block covers that pool only and never touches queued or open orders. `GET /v1/pools/{pool_id}/status` publishes whether the pool is covered and its no-appeal rate. See `spec/schemas/payer-block-v1.md`.
 
+The same admission step runs the fee gauge: once the collateral monitor has stored a feerate reading, a new intent is refused if `F_res` could not refund every queued and open order plus the new one at that feerate, or if the reading is more than an hour old. See `spec/schemas/fee-gauge-v1.md`.
+
 **Not enforced:** the limit is per payer key, so one business with several registered keys is limited only by registration. The limit is checked at admission and is not visible in pool blocks, so an outside verifier cannot confirm the sequencer applied it. There is no appeal bond by design.
 
 ### B5. Per-pool batch admission calculator and reference sequencer — partial

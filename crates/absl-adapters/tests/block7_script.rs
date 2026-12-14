@@ -392,3 +392,44 @@ fn full_c_e_f_descriptors_include_the_versioned_rulebook_leaf_sets() {
 fn hex_key(key: [u8; 32]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[test]
+fn measured_committee_payout_sizes_fit_the_fee_gauge_model() {
+    use absl_adapters::bitcoin_tx::committee_payout_vbytes;
+    use absl_engine::capacity::PAYOUT_SIZE_MODEL_V1;
+
+    let profile = signet_profile().validate().unwrap();
+    let mut tweaks = [[0; 32]; 3];
+    tweaks[0][31] = 1;
+    tweaks[1][31] = 2;
+    tweaks[2][31] = 3;
+    let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+
+    // Every compiled leaf of every collateral state, spent with a six-of-nine
+    // committee witness and no refunds, must fit the model's fixed part.
+    let mut largest = 0;
+    for leaf in descriptors
+        .c
+        .leaves
+        .iter()
+        .chain(&descriptors.e.leaves)
+        .chain(&descriptors.f.leaves)
+    {
+        let fixed = committee_payout_vbytes(leaf, &[]).unwrap();
+        largest = largest.max(fixed);
+        // Each refund adds exactly its output: 43 vbytes for a 34-byte
+        // script, 31 for a 22-byte P2WPKH script.
+        assert_eq!(committee_payout_vbytes(leaf, &[34]).unwrap() - fixed, 43);
+        assert_eq!(committee_payout_vbytes(leaf, &[22]).unwrap() - fixed, 31);
+    }
+    assert!(
+        largest <= PAYOUT_SIZE_MODEL_V1.fixed_vbytes,
+        "measured {largest} vbytes exceeds the model"
+    );
+    // The model should not be padded far beyond what is measured.
+    assert!(
+        largest + 40 >= PAYOUT_SIZE_MODEL_V1.fixed_vbytes,
+        "measured only {largest} vbytes"
+    );
+    assert_eq!(PAYOUT_SIZE_MODEL_V1.per_claim_vbytes, 43);
+}

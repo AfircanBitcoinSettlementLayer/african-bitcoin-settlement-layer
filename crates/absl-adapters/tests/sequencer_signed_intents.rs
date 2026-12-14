@@ -277,6 +277,16 @@ fn setup() -> (SqliteSequencerStore, [u8; 32]) {
 }
 
 fn setup_at(path: Option<&std::path::Path>) -> (SqliteSequencerStore, [u8; 32]) {
+    setup_with(path, 10_000, 0, 5_000)
+}
+
+/// A verified pool with the given collateral, fee reserve and aggregate cap.
+fn setup_with(
+    path: Option<&std::path::Path>,
+    collateral_sats: u64,
+    fee_reserve_sats: u64,
+    aggregate_cap_sats: u64,
+) -> (SqliteSequencerStore, [u8; 32]) {
     let sequencer_secret = secret(21);
     let sequencer_key = xonly(&sequencer_secret);
     let store = match path {
@@ -303,9 +313,9 @@ fn setup_at(path: Option<&std::path::Path>) -> (SqliteSequencerStore, [u8; 32]) 
         collateral_policy_hash,
         outpoint_set_commitment,
         collateral_verification_ref: [4; 32],
-        collateral_sats: 10_000,
-        fee_reserve_sats: 0,
-        aggregate_cap_sats: 5_000,
+        collateral_sats,
+        fee_reserve_sats,
+        aggregate_cap_sats,
         sequencer_key,
         registry_sequence: 1,
         previous_registration_hash: [0; 32],
@@ -313,7 +323,7 @@ fn setup_at(path: Option<&std::path::Path>) -> (SqliteSequencerStore, [u8; 32]) 
     let pool_id = record.pool_id;
     let verified = VerifiedPoolCollateral {
         outpoint_set_commitment,
-        collateral_sats: 10_000,
+        collateral_sats,
         tip_height: 100,
         lowest_confirmation_height: 94,
         tip_hash: [9; 32],
@@ -1414,8 +1424,8 @@ fn a_provider_can_block_a_payer_from_its_own_pool_only() {
 #[test]
 fn pool_status_reports_cover_and_track_record() {
     let (store, pool_id) = setup();
-    assert!(store.pool_status([77; 32]).unwrap().is_none());
-    let fresh = store.pool_status(pool_id).unwrap().unwrap();
+    assert!(store.pool_status([77; 32], 100).unwrap().is_none());
+    let fresh = store.pool_status(pool_id, 2_000).unwrap().unwrap();
     assert_eq!(
         (
             fresh.collateral_sats,
@@ -1435,7 +1445,7 @@ fn pool_status_reports_cover_and_track_record() {
     let clean_receipt = store.submit_intent(&clean, 110).unwrap();
     let disputed_receipt = store.submit_intent(&disputed, 110).unwrap();
     store.submit_intent(&open, 110).unwrap();
-    let queued = store.pool_status(pool_id).unwrap().unwrap();
+    let queued = store.pool_status(pool_id, 2_000).unwrap().unwrap();
     assert_eq!((queued.queued_sats, queued.open_exposure_sats), (4_500, 0));
 
     let block = store
@@ -1477,7 +1487,7 @@ fn pool_status_reports_cover_and_track_record() {
         .release_due_orders(pool_id, 2_000, &secret(21))
         .unwrap();
 
-    let status = store.pool_status(pool_id).unwrap().unwrap();
+    let status = store.pool_status(pool_id, 2_000).unwrap().unwrap();
     assert_eq!(status.orders_accepted, 3);
     assert_eq!(status.orders_closed_without_appeal, 1);
     assert_eq!(status.orders_appealed, 1);
@@ -1489,6 +1499,86 @@ fn pool_status_reports_cover_and_track_record() {
 
     // A halted pool is never reported as covered.
     store.halt_pool([1; 32], pool_id, "test_halt").unwrap();
-    let halted = store.pool_status(pool_id).unwrap().unwrap();
+    let halted = store.pool_status(pool_id, 2_000).unwrap().unwrap();
     assert!(halted.halted && !halted.covered);
+}
+
+#[test]
+fn fee_gauge_limits_new_orders_to_what_the_reserve_can_refund() {
+    use absl_adapters::sequencer::FeeGaugeState;
+    // Collateral 375,000 with 75,000 set aside for miner fees.
+    let (store, pool_id) = setup_with(None, 375_000, 75_000, 150_000);
+    let before = store.pool_status(pool_id, 100).unwrap().unwrap();
+    assert_eq!(before.fee_gauge.state, FeeGaugeState::NotObserved);
+    assert_eq!(before.net_base_sats, 300_000);
+
+    // A zero feerate is not a reading.
+    assert!(matches!(
+        store.record_feerate([1; 32], 0, 900, 105),
+        Err(SequencerStoreError::InvalidFeeObservation)
+    ));
+    // At 20 sat/vB the 100 sat/vB ceiling decides. One open order needs two
+    // payout transactions' worth: 100 x (660 + 43) = 70,300 sats. It fits.
+    store.record_feerate([1; 32], 20, 900, 105).unwrap();
+    store
+        .submit_intent(&intent_at(pool_id, 22, 191, 1_000, 100), 110)
+        .unwrap();
+    let one = store.pool_status(pool_id, 110).unwrap().unwrap();
+    assert_eq!(one.fee_gauge.state, FeeGaugeState::Sufficient);
+    assert_eq!(one.fee_gauge.required_reserve_sats, Some(70_300));
+    assert!(one.covered);
+    // A second order adds one refund output: 74,600 sats. It fits.
+    store
+        .submit_intent(&intent_at(pool_id, 23, 192, 1_000, 100), 111)
+        .unwrap();
+    // A third would need 78,900 sats: refused, whichever payer sends it.
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, 100), 112),
+        Err(SequencerStoreError::FeeReserveInsufficient)
+    ));
+
+    // Fees rise to 60 sat/vB, above half the ceiling, so twice the reading
+    // decides: 2 x 60 x 746 = 89,520 sats. The orders already in keep their
+    // protection, but the pool is no longer reported as covered.
+    store.record_feerate([1; 32], 60, 901, 115).unwrap();
+    let short = store.pool_status(pool_id, 116).unwrap().unwrap();
+    assert_eq!(short.fee_gauge.state, FeeGaugeState::Short);
+    assert_eq!(short.fee_gauge.required_reserve_sats, Some(89_520));
+    assert!(!short.covered);
+    // An older reading never replaces a newer one.
+    store.record_feerate([1; 32], 1, 899, 114).unwrap();
+    assert_eq!(
+        store
+            .pool_status(pool_id, 116)
+            .unwrap()
+            .unwrap()
+            .fee_gauge
+            .feerate_sat_per_vb,
+        Some(60)
+    );
+
+    // Fees fall to 5 sat/vB: covered again at the ceiling amount.
+    store.record_feerate([1; 32], 5, 902, 120).unwrap();
+    let calm = store.pool_status(pool_id, 121).unwrap().unwrap();
+    assert_eq!(calm.fee_gauge.state, FeeGaugeState::Sufficient);
+    assert_eq!(calm.fee_gauge.required_reserve_sats, Some(74_600));
+    assert!(calm.covered);
+
+    // A reading for another chain does not apply here, and a reading more
+    // than an hour old stops new orders until the monitor reports again.
+    store.record_feerate([8; 32], 500, 902, 121).unwrap();
+    let stale_at = 120 + 3_601;
+    let stale = store.pool_status(pool_id, stale_at).unwrap().unwrap();
+    assert_eq!(stale.fee_gauge.state, FeeGaugeState::Stale);
+    assert!(!stale.covered);
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, stale_at - 1), stale_at),
+        Err(SequencerStoreError::FeeObservationStale)
+    ));
+    // With a fresh reading the stale refusal goes, and the reserve decides.
+    store.record_feerate([1; 32], 5, 930, stale_at).unwrap();
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, stale_at - 1), stale_at),
+        Err(SequencerStoreError::FeeReserveInsufficient)
+    ));
 }

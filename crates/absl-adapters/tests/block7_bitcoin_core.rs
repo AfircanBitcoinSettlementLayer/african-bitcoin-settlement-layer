@@ -661,3 +661,93 @@ fn admit_payer(
     .unwrap();
     store.register_payer(&registration, 1).unwrap();
 }
+
+/// A node that answers the fee-gauge call with fixed block medians.
+struct FeeCore {
+    inner: MockCore,
+    medians: Result<Vec<u64>, BitcoinVerificationError>,
+}
+
+impl BitcoinCoreRpc for FeeCore {
+    fn genesis_hash(&self) -> Result<[u8; 32], BitcoinVerificationError> {
+        self.inner.genesis_hash()
+    }
+
+    fn chain_snapshot(&self) -> Result<CoreChainSnapshot, BitcoinVerificationError> {
+        self.inner.chain_snapshot()
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: PoolOutPointV1,
+    ) -> Result<Option<CoreUtxo>, BitcoinVerificationError> {
+        self.inner.get_txout(outpoint)
+    }
+
+    fn recent_median_feerates(
+        &self,
+        _blocks: u32,
+    ) -> Result<(u32, Vec<u64>), BitcoinVerificationError> {
+        self.medians
+            .clone()
+            .map(|medians| (self.inner.snapshot.tip_height, medians))
+    }
+}
+
+fn fee_verifier(
+    first: Result<Vec<u64>, BitcoinVerificationError>,
+    second: Result<Vec<u64>, BitcoinVerificationError>,
+) -> BitcoinCoreQuorumVerifier {
+    let request = request();
+    BitcoinCoreQuorumVerifier::new(
+        Arc::new(FeeCore {
+            inner: mock_core(&request),
+            medians: first,
+        }),
+        [1; 32],
+        Arc::new(FeeCore {
+            inner: mock_core(&request),
+            medians: second,
+        }),
+        [2; 32],
+        Arc::new(SqliteOutpointRegistry::in_memory().unwrap()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn fee_gauge_reading_needs_both_nodes_and_takes_the_higher_feerate() {
+    // The highest block median either node saw is the reading.
+    let reading = fee_verifier(Ok(vec![3, 12, 7, 5, 4, 6]), Ok(vec![3, 12, 7, 5, 4, 19]))
+        .observe_feerate()
+        .unwrap();
+    assert_eq!(reading.feerate_sat_per_vb, 19);
+    assert_eq!(reading.tip_height, 1_000);
+
+    // Empty blocks report a zero median; the reading never goes below 1.
+    let quiet = fee_verifier(Ok(vec![0; 6]), Ok(vec![0; 6]))
+        .observe_feerate()
+        .unwrap();
+    assert_eq!(quiet.feerate_sat_per_vb, 1);
+
+    // One node failing, or answering with nothing, gives no reading at all.
+    assert_eq!(
+        fee_verifier(Ok(vec![5; 6]), Err(BitcoinVerificationError::Unavailable)).observe_feerate(),
+        Err(BitcoinVerificationError::Unavailable)
+    );
+    assert_eq!(
+        fee_verifier(Ok(vec![]), Ok(vec![5; 6])).observe_feerate(),
+        Err(BitcoinVerificationError::Unavailable)
+    );
+    // A node without block statistics uses the trait default: unavailable.
+    let request = request();
+    let plain = verifier(
+        mock_core(&request),
+        mock_core(&request),
+        Arc::new(SqliteOutpointRegistry::in_memory().unwrap()),
+    );
+    assert_eq!(
+        plain.observe_feerate(),
+        Err(BitcoinVerificationError::Unavailable)
+    );
+}

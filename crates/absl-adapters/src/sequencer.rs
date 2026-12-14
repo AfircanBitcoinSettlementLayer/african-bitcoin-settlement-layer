@@ -10,7 +10,10 @@ use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 
 use absl_engine::{
     batch::{PoolId, PoolReservationBook, QueuedOrder, process_pool_batch},
-    capacity::{CapacityConditions, payer_exposure_cap_sats},
+    capacity::{
+        CapacityConditions, PAYOUT_SIZE_MODEL_V1, payer_exposure_cap_sats,
+        required_fee_reserve_sats,
+    },
     order::OrderState,
     reservation::Reservation,
 };
@@ -39,6 +42,9 @@ const MAX_WALLET_SUBMISSIONS_PER_MINUTE: u64 = 20;
 const MIN_INTENT_RUNWAY_SECONDS: u64 = 60;
 /// Longest BOLT11 string the relay stores. The relay does not parse it.
 pub const MAX_RELAYED_BOLT11_LEN: usize = 2_048;
+pub use absl_engine::capacity::FEE_CEILING_SAT_PER_VB;
+/// A fee reading older than this is treated as unknown, and new orders stop.
+pub const FEE_OBSERVATION_MAX_AGE_SECONDS: u64 = 3_600;
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -123,6 +129,12 @@ CREATE TABLE IF NOT EXISTS sequencer_payer_blocks (
     record BLOB NOT NULL,
     PRIMARY KEY (pool_id, payer_key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chain_fee_observations (
+    genesis_hash BLOB PRIMARY KEY CHECK(length(genesis_hash) = 32),
+    feerate_sat_per_vb INTEGER NOT NULL CHECK(feerate_sat_per_vb > 0),
+    tip_height INTEGER NOT NULL CHECK(tip_height >= 0),
+    observed_at INTEGER NOT NULL CHECK(observed_at > 0)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS collateral_pool_halts (
     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -171,6 +183,9 @@ pub enum SequencerStoreError {
     FiatOfferAlreadyAccepted,
     FiatOfferNotAccepted,
     PayerExposureLimit,
+    FeeReserveInsufficient,
+    FeeObservationStale,
+    InvalidFeeObservation,
     PayerBlockedByProvider,
     InvalidPayerBlock,
     StalePayerBlock,
@@ -236,6 +251,13 @@ impl std::fmt::Display for SequencerStoreError {
             Self::PayerExposureLimit => {
                 f.write_str("payer's queued and open orders would exceed its limit in this pool")
             }
+            Self::FeeReserveInsufficient => {
+                f.write_str("fee reserve cannot refund every open order at the current feerate")
+            }
+            Self::FeeObservationStale => {
+                f.write_str("the last Bitcoin fee reading is too old to admit new orders")
+            }
+            Self::InvalidFeeObservation => f.write_str("fee reading is zero or malformed"),
             Self::PayerBlockedByProvider => {
                 f.write_str("this pool's provider does not accept new orders from this payer")
             }
@@ -319,11 +341,36 @@ struct OrderSummary {
     phase: OrderPhase,
 }
 
+/// What the fee gauge says about one pool right now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeGaugeState {
+    /// No fee reading has ever been recorded for this chain, so the gauge is
+    /// not running and the registered reserve is not being checked.
+    NotObserved,
+    /// The reserve can refund every queued and open order at the last reading.
+    Sufficient,
+    /// It cannot. New orders are refused until orders close or fees fall.
+    Short,
+    /// The last reading is too old. New orders are refused.
+    Stale,
+}
+
+/// The last fee reading and what it requires of one pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeeGauge {
+    pub state: FeeGaugeState,
+    pub feerate_sat_per_vb: Option<u64>,
+    pub observed_at: Option<u64>,
+    /// Reserve needed for the pool's queued and open orders at that feerate.
+    pub required_reserve_sats: Option<u64>,
+}
+
 /// Public solvency and track-record view of one pool, computed from the
 /// registration, the collateral verification state and the signed ledger.
 ///
 /// `covered` is true only when the collateral is currently verified, the pool
-/// is not halted, and every queued and open order fits inside the net base.
+/// is not halted, every queued and open order fits inside the net base, and
+/// the fee gauge does not report the reserve short or its reading stale.
 /// The track record counts what this sequencer recorded. It cannot show a
 /// delivery that was never disputed but never happened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,6 +385,7 @@ pub struct PoolStatus {
     pub collateral_verified: bool,
     pub halted: bool,
     pub covered: bool,
+    pub fee_gauge: FeeGauge,
     pub orders_accepted: u64,
     pub orders_open: u64,
     pub orders_closed_without_appeal: u64,
@@ -841,15 +889,19 @@ impl SqliteSequencerStore {
         if provider_blocked {
             return Err(SequencerStoreError::PayerBlockedByProvider);
         }
-        let payer_exposure = pool_order_summaries(
+        let live_orders: Vec<OrderSummary> = pool_order_summaries(
             &transaction,
             intent.pool_id,
             &registration.record.sequencer_key,
         )?
         .into_iter()
-        .filter(|order| order.payer_key == signed_intent.wallet_key && order.phase.holds_exposure())
-        .try_fold(0_u64, |total, order| total.checked_add(order.sats))
-        .ok_or(SequencerStoreError::IntegerRange)?;
+        .filter(|order| order.phase.holds_exposure())
+        .collect();
+        let payer_exposure = live_orders
+            .iter()
+            .filter(|order| order.payer_key == signed_intent.wallet_key)
+            .try_fold(0_u64, |total, order| total.checked_add(order.sats))
+            .ok_or(SequencerStoreError::IntegerRange)?;
         if payer_exposure
             .checked_add(intent.sats_amount)
             .is_none_or(|total| {
@@ -857,6 +909,22 @@ impl SqliteSequencerStore {
             })
         {
             return Err(SequencerStoreError::PayerExposureLimit);
+        }
+        // Fee gauge: with this order added, the registered reserve must still
+        // refund every queued and open order at the last observed feerate.
+        let gauge = fee_gauge(
+            &transaction,
+            &registration.record,
+            u64::try_from(live_orders.len())
+                .ok()
+                .and_then(|count| count.checked_add(1))
+                .ok_or(SequencerStoreError::IntegerRange)?,
+            received_at,
+        )?;
+        match gauge.state {
+            FeeGaugeState::NotObserved | FeeGaugeState::Sufficient => {}
+            FeeGaugeState::Short => return Err(SequencerStoreError::FeeReserveInsufficient),
+            FeeGaugeState::Stale => return Err(SequencerStoreError::FeeObservationStale),
         }
         let next: i64 = transaction.query_row(
             "SELECT next_queue_sequence FROM sequencer_pools WHERE pool_id = ?1",
@@ -1624,8 +1692,43 @@ impl SqliteSequencerStore {
             .transpose()?)
     }
 
-    /// Public solvency and track-record view of one pool.
-    pub fn pool_status(&self, pool_id: PoolId) -> Result<Option<PoolStatus>, SequencerStoreError> {
+    /// Record a Bitcoin fee reading for a chain. The collateral monitor calls
+    /// this after both of its nodes answered. From the first reading on, new
+    /// orders are checked against it and refused once it is more than
+    /// [`FEE_OBSERVATION_MAX_AGE_SECONDS`] old.
+    pub fn record_feerate(
+        &self,
+        genesis_hash: [u8; 32],
+        feerate_sat_per_vb: u64,
+        tip_height: u32,
+        observed_at: u64,
+    ) -> Result<(), SequencerStoreError> {
+        if genesis_hash == [0; 32] || feerate_sat_per_vb == 0 || observed_at == 0 {
+            return Err(SequencerStoreError::InvalidFeeObservation);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        // An older reading never replaces a newer one.
+        connection.execute(
+            "INSERT INTO chain_fee_observations(genesis_hash, feerate_sat_per_vb, tip_height, observed_at) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(genesis_hash) DO UPDATE SET feerate_sat_per_vb=excluded.feerate_sat_per_vb, tip_height=excluded.tip_height, observed_at=excluded.observed_at WHERE excluded.observed_at >= chain_fee_observations.observed_at",
+            params![
+                genesis_hash.as_slice(),
+                to_i64(feerate_sat_per_vb)?,
+                i64::from(tip_height),
+                to_i64(observed_at)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Public solvency and track-record view of one pool at time `now`.
+    pub fn pool_status(
+        &self,
+        pool_id: PoolId,
+        now: u64,
+    ) -> Result<Option<PoolStatus>, SequencerStoreError> {
         let connection = self
             .connection
             .lock()
@@ -1661,6 +1764,12 @@ impl SqliteSequencerStore {
             collateral_verified,
             halted,
             covered: false,
+            fee_gauge: FeeGauge {
+                state: FeeGaugeState::NotObserved,
+                feerate_sat_per_vb: None,
+                observed_at: None,
+                required_reserve_sats: None,
+            },
             orders_accepted: 0,
             orders_open: 0,
             orders_closed_without_appeal: 0,
@@ -1672,7 +1781,11 @@ impl SqliteSequencerStore {
                 .checked_add(sats)
                 .ok_or(SequencerStoreError::IntegerRange)
         };
+        let mut live_orders = 0_u64;
         for order in pool_order_summaries(&connection, pool_id, &record.sequencer_key)? {
+            if order.phase.holds_exposure() {
+                live_orders += 1;
+            }
             match order.phase {
                 OrderPhase::Queued => status.queued_sats = add(status.queued_sats, order.sats)?,
                 OrderPhase::Rejected => {}
@@ -1692,9 +1805,14 @@ impl SqliteSequencerStore {
                 }
             }
         }
+        status.fee_gauge = fee_gauge(&connection, record, live_orders, now)?;
         status.covered = collateral_verified
             && !halted
-            && add(status.open_exposure_sats, status.queued_sats)? <= status.net_base_sats;
+            && add(status.open_exposure_sats, status.queued_sats)? <= status.net_base_sats
+            && matches!(
+                status.fee_gauge.state,
+                FeeGaugeState::NotObserved | FeeGaugeState::Sufficient
+            );
         let finished = status.orders_closed_without_appeal + status.orders_appealed;
         if finished > 0 {
             status.no_appeal_rate_bps = Some(
@@ -1890,6 +2008,48 @@ fn pool_order_summaries(
             })
         })
         .collect()
+}
+
+/// Compare a pool's registered fee reserve with what `live_orders` refunds
+/// would cost at the chain's last fee reading.
+fn fee_gauge(
+    connection: &Connection,
+    registration: &PoolRegistrationV1,
+    live_orders: u64,
+    now: u64,
+) -> Result<FeeGauge, SequencerStoreError> {
+    let reading: Option<(i64, i64)> = connection
+        .query_row(
+            "SELECT feerate_sat_per_vb, observed_at FROM chain_fee_observations WHERE genesis_hash = ?1",
+            params![registration.chain_genesis_hash.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((feerate, observed_at)) = reading else {
+        return Ok(FeeGauge {
+            state: FeeGaugeState::NotObserved,
+            feerate_sat_per_vb: None,
+            observed_at: None,
+            required_reserve_sats: None,
+        });
+    };
+    let feerate = positive(feerate)?;
+    let observed_at = positive(observed_at)?;
+    let required = required_fee_reserve_sats(PAYOUT_SIZE_MODEL_V1, feerate, live_orders)
+        .ok_or(SequencerStoreError::IntegerRange)?;
+    let state = if now > observed_at.saturating_add(FEE_OBSERVATION_MAX_AGE_SECONDS) {
+        FeeGaugeState::Stale
+    } else if required > registration.fee_reserve_sats {
+        FeeGaugeState::Short
+    } else {
+        FeeGaugeState::Sufficient
+    };
+    Ok(FeeGauge {
+        state,
+        feerate_sat_per_vb: Some(feerate),
+        observed_at: Some(observed_at),
+        required_reserve_sats: Some(required),
+    })
 }
 
 fn require_collateral_gate(

@@ -199,3 +199,41 @@ pub fn check_f1_payout_transaction_v1(
     }
     Ok(fee)
 }
+
+/// Virtual size of a one-input script-path payout that spends `leaf` with a
+/// six-of-nine committee witness, pays the given refund scripts, and returns
+/// the remainder to a 34-byte successor output.
+///
+/// The witness carries one element per committee key: six 65-byte signatures
+/// (64 bytes plus an explicit sighash byte, the larger allowed form) and three
+/// empty elements, then the leaf script and its control block. `None` if the
+/// leaf's hex is malformed.
+#[must_use]
+pub fn committee_payout_vbytes(
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+    claim_script_lens: &[usize],
+) -> Option<u64> {
+    fn varint(value: usize) -> usize {
+        match value {
+            0..=0xfc => 1,
+            0xfd..=0xffff => 3,
+            _ => 5,
+        }
+    }
+    if leaf.script_hex.len() % 2 != 0 || leaf.control_block_hex.len() % 2 != 0 {
+        return None;
+    }
+    let script = leaf.script_hex.len() / 2;
+    let control = leaf.control_block_hex.len() / 2;
+    let outputs = claim_script_lens.len() + 1;
+    let output_bytes: usize = claim_script_lens
+        .iter()
+        .chain(std::iter::once(&34))
+        .map(|length| 8 + varint(*length) + length)
+        .sum();
+    // version, input count, outpoint, empty scriptSig, sequence, outputs, locktime
+    let base = 4 + 1 + 36 + 1 + 4 + varint(outputs) + output_bytes + 4;
+    // marker and flag, stack count, 6 signatures, 3 empty items, script, control block
+    let witness = 2 + 1 + 6 * (1 + 65) + 3 + varint(script) + script + varint(control) + control;
+    u64::try_from((base * 4 + witness).div_ceil(4)).ok()
+}

@@ -260,3 +260,50 @@ fn claim_window_timer_only_closes_an_order_after_the_window_started() {
         Ok(OrderState::Closed)
     );
 }
+
+#[test]
+fn fee_reserve_requirement_uses_the_ceiling_the_floor_and_batches() {
+    use absl_engine::capacity::{
+        FEE_CEILING_SAT_PER_VB, FEE_GAUGE_HEADROOM, PAYOUT_SIZE_MODEL_V1, PayoutSizeModel,
+        required_fee_reserve_sats,
+    };
+    let model = PAYOUT_SIZE_MODEL_V1;
+    assert_eq!((FEE_CEILING_SAT_PER_VB, FEE_GAUGE_HEADROOM), (100, 2));
+    assert_eq!(model.min_payout_transactions, 2);
+    // Nothing open needs nothing. A zero feerate is not a reading.
+    assert_eq!(required_fee_reserve_sats(model, 20, 0), Some(0));
+    assert_eq!(required_fee_reserve_sats(model, 0, 3), None);
+
+    // One open order still reserves two payout transactions:
+    // 2 x 330 + 43 = 703 vbytes, at the 100 sat/vB ceiling.
+    assert_eq!(required_fee_reserve_sats(model, 20, 1), Some(70_300));
+    // Each further order adds one 43-vbyte refund output: 4,300 sats.
+    assert_eq!(required_fee_reserve_sats(model, 20, 2), Some(74_600));
+    assert_eq!(required_fee_reserve_sats(model, 20, 10), Some(109_000));
+    // Below 50 sat/vB the ceiling decides, so the reading changes nothing.
+    assert_eq!(
+        required_fee_reserve_sats(model, 1, 10),
+        required_fee_reserve_sats(model, 50, 10)
+    );
+    // Above it, twice the observed feerate decides: 2 x 80 x 1,090.
+    assert_eq!(required_fee_reserve_sats(model, 80, 10), Some(174_400));
+
+    // 500 refunds fit one transaction but the floor keeps two; 1,001 need three.
+    assert_eq!(
+        required_fee_reserve_sats(model, 1, 500),
+        Some(100 * (2 * 330 + 500 * 43))
+    );
+    assert_eq!(
+        required_fee_reserve_sats(model, 1, 1_001),
+        Some(100 * (3 * 330 + 1_001 * 43))
+    );
+    let small_batches = PayoutSizeModel {
+        max_claims_per_payout: 4,
+        ..model
+    };
+    assert_eq!(
+        required_fee_reserve_sats(small_batches, 1, 9),
+        Some(100 * (3 * 330 + 9 * 43))
+    );
+    assert_eq!(required_fee_reserve_sats(model, u64::MAX, 2), None);
+}

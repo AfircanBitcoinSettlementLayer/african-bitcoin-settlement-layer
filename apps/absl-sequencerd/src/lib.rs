@@ -18,8 +18,8 @@ use absl_adapters::{
     bitcoin_core::{BitcoinCoreClient, BitcoinCoreQuorumVerifier},
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty, SequencerStoreError,
-        SqliteSequencerStore,
+        FeeGaugeState, PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty,
+        SequencerStoreError, SqliteSequencerStore,
     },
 };
 use absl_protocol::{
@@ -197,15 +197,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!("absl-sequencerd listening on {bind}; prototype only, not for real funds");
-    let worker_store = store;
+    let worker_store = store.clone();
     tokio::spawn(async move {
         batch_worker(worker_store, worker_key).await;
     });
+    let monitor_store = store;
     let monitor_verifier = verifier.clone();
     tokio::spawn(async move {
         revalidation_worker(
             monitor_verifier,
             registry,
+            monitor_store,
             monitor_requests,
             recheck_interval,
         )
@@ -420,9 +422,40 @@ fn monitor_or_revalidate(
     verify_or_revalidate(verifier, registry, request)
 }
 
+/// Read recent block feerates from both nodes and store the reading for each
+/// monitored chain. A failed reading is not stored: the previous one ages
+/// until the gauge reports it stale and new orders stop.
+fn record_fee_reading(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+) -> Result<(), &'static str> {
+    let reading = verifier
+        .observe_feerate()
+        .map_err(|error| error.reason_code())?;
+    let mut chains: Vec<[u8; 32]> = requests
+        .iter()
+        .map(|request| request.chain_genesis_hash)
+        .collect();
+    chains.sort_unstable();
+    chains.dedup();
+    for chain in chains {
+        store
+            .record_feerate(
+                chain,
+                reading.feerate_sat_per_vb,
+                reading.tip_height,
+                unix_time(),
+            )
+            .map_err(|_| "fee_reading_not_stored")?;
+    }
+    Ok(())
+}
+
 async fn revalidation_worker(
     verifier: Arc<BitcoinCoreQuorumVerifier>,
     registry: Arc<SqliteOutpointRegistry>,
+    store: Arc<SqliteSequencerStore>,
     requests: Vec<PoolCollateralRequest>,
     interval: Duration,
 ) {
@@ -430,6 +463,20 @@ async fn revalidation_worker(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        if !requests.is_empty() {
+            let verifier_for_fees = verifier.clone();
+            let store_for_fees = store.clone();
+            let requests_for_fees = requests.clone();
+            match tokio::task::spawn_blocking(move || {
+                record_fee_reading(&verifier_for_fees, &store_for_fees, &requests_for_fees)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => eprintln!("fee gauge reading failed: {reason}"),
+                Err(_) => eprintln!("fee gauge reading task failed"),
+            }
+        }
         for request in &requests {
             let verifier = verifier.clone();
             let registry_for_task = registry.clone();
@@ -808,7 +855,7 @@ async fn pool_status(
     let pool = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
     let status = state
         .store
-        .pool_status(pool)
+        .pool_status(pool, unix_time())
         .map_err(map_store_error)?
         .ok_or(ApiError {
             code: StatusCode::NOT_FOUND,
@@ -831,6 +878,18 @@ async fn pool_status(
         "orders_closed_without_appeal": status.orders_closed_without_appeal,
         "orders_appealed": status.orders_appealed,
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
+        "fee_gauge": {
+            "state": match status.fee_gauge.state {
+                FeeGaugeState::NotObserved => "not_observed",
+                FeeGaugeState::Sufficient => "sufficient",
+                FeeGaugeState::Short => "short",
+                FeeGaugeState::Stale => "stale",
+            },
+            "feerate_sat_per_vb": status.fee_gauge.feerate_sat_per_vb,
+            "observed_at": status.fee_gauge.observed_at,
+            "required_reserve_sats": status.fee_gauge.required_reserve_sats,
+            "ceiling_sat_per_vb": absl_adapters::sequencer::FEE_CEILING_SAT_PER_VB,
+        },
         "production_ready": false,
     })))
 }
@@ -969,6 +1028,14 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::PayerSuspended => ApiError {
             code: StatusCode::FORBIDDEN,
             message: "payer suspended",
+        },
+        SequencerStoreError::FeeReserveInsufficient => ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "fee reserve cannot refund every open order at the current feerate",
+        },
+        SequencerStoreError::FeeObservationStale => ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "the last Bitcoin fee reading is too old to admit new orders",
         },
         SequencerStoreError::PayerExposureLimit => ApiError {
             code: StatusCode::CONFLICT,

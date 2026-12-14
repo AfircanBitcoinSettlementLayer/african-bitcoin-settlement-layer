@@ -81,6 +81,29 @@ pub trait BitcoinCoreRpc: Send + Sync {
     ) -> Result<Option<CoreSpendingTransaction>, BitcoinVerificationError> {
         Err(BitcoinVerificationError::Unavailable)
     }
+
+    /// The median feerate, in satoshis per virtual byte, of each of the last
+    /// `blocks` blocks ending at the current tip, with the tip height.
+    /// Implementations that cannot read block statistics must return an
+    /// error, never an empty or invented list.
+    fn recent_median_feerates(
+        &self,
+        _blocks: u32,
+    ) -> Result<(u32, Vec<u64>), BitcoinVerificationError> {
+        Err(BitcoinVerificationError::Unavailable)
+    }
+}
+
+/// How many recent blocks the fee gauge reads.
+pub const FEE_GAUGE_BLOCKS: u32 = 6;
+
+/// A fee reading both nodes produced. `feerate_sat_per_vb` is the highest
+/// median feerate either node saw in the last [`FEE_GAUGE_BLOCKS`] blocks,
+/// and never below 1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeeObservation {
+    pub feerate_sat_per_vb: u64,
+    pub tip_height: u32,
 }
 
 /// Bitcoin Core JSON-RPC client restricted to a loopback socket and HTTP.
@@ -207,6 +230,30 @@ impl BitcoinCoreRpc for BitcoinCoreClient {
             tip_height: height,
             tip_hash,
         })
+    }
+
+    fn recent_median_feerates(
+        &self,
+        blocks: u32,
+    ) -> Result<(u32, Vec<u64>), BitcoinVerificationError> {
+        if blocks == 0 {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        }
+        let tip = self.chain_snapshot()?.tip_height;
+        let first = tip.saturating_sub(blocks - 1);
+        let mut medians = Vec::new();
+        for height in first..=tip {
+            // feerate_percentiles is [10th, 25th, 50th, 75th, 90th] in sat/vB.
+            let stats = self.call("getblockstats", json!([height, ["feerate_percentiles"]]))?;
+            let median = stats
+                .get("feerate_percentiles")
+                .and_then(Value::as_array)
+                .filter(|values| values.len() == 5)
+                .and_then(|values| values[2].as_u64())
+                .ok_or(BitcoinVerificationError::Unavailable)?;
+            medians.push(median);
+        }
+        Ok((tip, medians))
     }
 
     fn get_txout(
@@ -352,6 +399,29 @@ impl BitcoinCoreQuorumVerifier {
             secondary,
             secondary_operator_id,
             registry,
+        })
+    }
+
+    /// Read recent block feerates from both nodes for the fee gauge. If
+    /// either node cannot answer there is no reading. When the nodes differ,
+    /// the higher feerate is used, since a reserve sized for the lower one
+    /// could fall short.
+    pub fn observe_feerate(&self) -> Result<FeeObservation, BitcoinVerificationError> {
+        let (primary_tip, primary) = self.primary.recent_median_feerates(FEE_GAUGE_BLOCKS)?;
+        let (secondary_tip, secondary) = self.secondary.recent_median_feerates(FEE_GAUGE_BLOCKS)?;
+        if primary.is_empty() || secondary.is_empty() {
+            return Err(BitcoinVerificationError::Unavailable);
+        }
+        let highest = primary
+            .iter()
+            .chain(secondary.iter())
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        Ok(FeeObservation {
+            feerate_sat_per_vb: highest,
+            tip_height: primary_tip.min(secondary_tip),
         })
     }
 
