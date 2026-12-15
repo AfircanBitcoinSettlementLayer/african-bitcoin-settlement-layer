@@ -241,3 +241,25 @@ fn skipping_judging_duty_holds_new_orders_after_the_working_limit() {
     assert!(judging_duty_holds_new_orders(3));
     assert!(judging_duty_holds_new_orders(10));
 }
+
+#[test]
+fn panels_are_three_then_five_and_a_strict_majority_decides() {
+    use absl_engine::committee::{outside_judges_per_case, votes_to_decide};
+    assert_eq!(outside_judges_per_case(CommitteeStage::One), 0);
+    assert_eq!(outside_judges_per_case(CommitteeStage::Two), 3);
+    assert_eq!(outside_judges_per_case(CommitteeStage::Three), 5);
+    // Outside panels: two of three, three of five.
+    assert_eq!(votes_to_decide(3), 2);
+    assert_eq!(votes_to_decide(5), 3);
+    // Key holders judging as a fallback: a majority of the committee.
+    assert_eq!(votes_to_decide(9), 5);
+    // Stage one never draws outside judges, whatever the count asked for.
+    assert_eq!(
+        first_judge_step(
+            CommitteeStage::One,
+            100,
+            outside_judges_per_case(CommitteeStage::One)
+        ),
+        JudgeStep::KeyHolders
+    );
+}

@@ -10,6 +10,7 @@
 - [`fiat-offer-v1.md`](fiat-offer-v1.md): draft provider-signed, payer-accepted delivery promise (amount, currency, rail, window, recipient commitment) bound to one order.
 - [`committee-stages-v1.md`](committee-stages-v1.md): draft three-stage committee ladder (2 of 3, 4 of 5, 6 of 9), pool sizes per stage, seat rules and the judging chain.
 - [`committee-seat-v1.md`](committee-seat-v1.md): draft provider admission and committee seat records, and the checks a pool must pass before it opens.
+- [`judge-vote-v1.md`](judge-vote-v1.md): draft judge vote and judging decision records, panel sizes, the majority rule and the hold on silent key holders.
 - [`fee-gauge-v1.md`](fee-gauge-v1.md): draft fee-reserve gauge: payout size model, feerate reading, and the admission rule.
 - [`payer-block-v1.md`](payer-block-v1.md): draft provider-signed payer block, the per-payer limit, and the public pool status route.
 - [`relay-access-v1.md`](relay-access-v1.md): draft signed access record and the sequencer's private order relay routes (intent, invoice package, fiat offer, acceptance).

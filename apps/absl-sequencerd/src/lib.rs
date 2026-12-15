@@ -24,8 +24,10 @@ use absl_adapters::{
 };
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1, SignedProviderAdmissionV1},
+    dispute_vote::DisputeVoteOutcome,
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
+    judge_vote::SignedJudgeVoteV1,
     order_intent::SignedOrderIntentV1,
     payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
@@ -624,6 +626,10 @@ pub fn router(state: AppState) -> Router {
             "/v1/pools/{pool_id}/orders/{order_id}/judging",
             get(order_judging),
         )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/judging/votes",
+            post(submit_judge_vote),
+        )
         .route("/v1/payers/{payer_key}", get(payer_status))
         .route("/v1/intents", post(submit_intent))
         .route(
@@ -749,6 +755,38 @@ async fn order_judging(
         .iter()
         .map(|(key, answered_at)| json!({"judge_key": encode_hex(key), "answered_at": answered_at}))
         .collect();
+    // Votes are published only with the decision, so that judges cannot
+    // copy each other while the round is open.
+    let decision = match state
+        .store
+        .judge_decision(pool_id, order_id)
+        .map_err(map_store_error)?
+    {
+        Some(decision) => {
+            let votes = state
+                .store
+                .decided_votes(pool_id, order_id)
+                .map_err(map_store_error)?
+                .iter()
+                .map(|vote| vote.encode().map(|bytes| encode_hex(&bytes)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| bad_request())?;
+            Some(json!({
+                "outcome": match decision.record.outcome {
+                    DisputeVoteOutcome::Default => "default",
+                    DisputeVoteOutcome::Dismiss => "dismiss",
+                    DisputeVoteOutcome::Cure => "cure",
+                    DisputeVoteOutcome::Frivolous => "frivolous",
+                },
+                "votes_for": decision.record.votes_for,
+                "panel_size": decision.record.panel_size,
+                "decided_at": decision.record.decided_at,
+                "decision_hex": encode_hex(&decision.encode().map_err(|_| bad_request())?),
+                "votes_hex": votes,
+            }))
+        }
+        None => None,
+    };
     Ok(Json(json!({
         "round": draw.round,
         "judged_by": match draw.step {
@@ -758,7 +796,36 @@ async fn order_judging(
         "opened_at": draw.opened_at,
         "answer_by": draw.deadline,
         "judges": judges,
+        "decision": decision,
     })))
+}
+
+/// A drawn judge casts its signed `ABSL-JVOTE/1` vote. If the vote gives one
+/// outcome a majority of the round, the response carries the signed decision.
+async fn submit_judge_vote(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<HexBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let bytes = decode_hex(&body.record_hex).map_err(|_| bad_request())?;
+    let vote = SignedJudgeVoteV1::decode(&bytes).map_err(|_| bad_request())?;
+    if vote.record.pool_id != pool_id || vote.record.order_id != order_id {
+        return Err(bad_request());
+    }
+    let decision = state
+        .store
+        .submit_judge_vote(&vote, unix_time(), &state.signing_key)
+        .map_err(map_store_error)?;
+    let decision_hex = decision
+        .map(|decision| decision.encode().map(|bytes| encode_hex(&bytes)))
+        .transpose()
+        .map_err(|_| bad_request())?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"recorded": true, "decision_hex": decision_hex})),
+    ))
 }
 
 async fn payer_status(
@@ -1051,6 +1118,7 @@ async fn pool_status(
         "orders_closed_without_appeal": status.orders_closed_without_appeal,
         "orders_appealed": status.orders_appealed,
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
+        "held_for_judging": status.held_for_judging,
         "committee": status.committee_stage.map(|stage| {
             let rules = stage.rules();
             json!({
@@ -1275,6 +1343,30 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::InvalidProviderAdmission => ApiError {
             code: StatusCode::FORBIDDEN,
             message: "provider admission is invalid, expired, or not from this sequencer's registrar",
+        },
+        SequencerStoreError::ProviderJudgingHold => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "the pool's provider has not answered a case as a key holder; new orders are held until it votes",
+        },
+        SequencerStoreError::JudgingNotOpen => ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no judges have been drawn for this order",
+        },
+        SequencerStoreError::NotADrawnJudge => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "key is not a judge in the open draw, or the draw's time has passed",
+        },
+        SequencerStoreError::InvalidJudgeVote => ApiError {
+            code: StatusCode::BAD_REQUEST,
+            message: "judge vote does not match the open draw for this order",
+        },
+        SequencerStoreError::JudgeVoteAlreadyCast => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "this judge already cast a different vote in this round",
+        },
+        SequencerStoreError::CaseAlreadyDecided => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the case is already decided",
         },
         SequencerStoreError::CommitteeSeatsMissing => ApiError {
             code: StatusCode::CONFLICT,

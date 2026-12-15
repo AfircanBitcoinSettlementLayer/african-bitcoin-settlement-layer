@@ -36,6 +36,8 @@ pub enum ProtocolError {
     InvalidPayerBlock,
     InvalidProviderAdmission,
     InvalidCommitteeSeat,
+    InvalidJudgeVote,
+    InvalidJudgeDecision,
 }
 
 impl fmt::Display for ProtocolError {
@@ -88,6 +90,10 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidProviderAdmission => {
                 "provider admission is malformed, too long-lived, or not doubly signed"
+            }
+            Self::InvalidJudgeVote => "judge vote is malformed or not signed by its judge key",
+            Self::InvalidJudgeDecision => {
+                "judging decision is malformed, not a majority, or not signed by its sequencer key"
             }
             Self::InvalidCommitteeSeat => {
                 "committee seat is malformed, reuses a key across roles, or is not doubly signed"

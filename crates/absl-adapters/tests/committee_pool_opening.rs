@@ -14,14 +14,18 @@ use absl_adapters::{
     bitcoin_descriptor::build_block7_state_descriptors_v1,
     bitcoin_script::{BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1},
     sequencer::{
-        CommitteeRuleError, CommitteeStage, JudgeStep, SequencerStoreError, SqliteSequencerStore,
-        WORKING_JUDGE_ANSWER_WINDOW_SECONDS, WORKING_OUTSIDE_JUDGES_PER_CASE,
+        CommitteeRuleError, CommitteeStage, JUDGE_ANSWER_WINDOW_SECONDS, JudgeStep,
+        SequencerStoreError, SqliteSequencerStore,
     },
 };
 use absl_protocol::{
     committee_seat::{
         CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
         SignedProviderAdmissionV1,
+    },
+    dispute_vote::DisputeVoteOutcome,
+    judge_vote::{
+        JudgeDecisionV1, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
     },
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
@@ -83,12 +87,18 @@ fn decode_hex(value: &str) -> Vec<u8> {
 
 /// A request for the pool of provider 10 with `key_holders` committee keys.
 fn request(key_holders: u8) -> (PoolCollateralRequest, Vec<u8>) {
+    request_for(10, &(1..=key_holders).collect::<Vec<_>>(), 42)
+}
+
+/// A request for `provider`'s pool, guarded by the committee keys with these
+/// seeds, funded by the outpoint `txid`:1.
+fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralRequest, Vec<u8>) {
     let profile = Block7KeyProfileV1 {
         policy_version: BLOCK7_POLICY_VERSION_V1,
         network: Network::Signet,
-        provider_key: key(10),
-        backup_key: key(11),
-        committee_keys: (1..=key_holders).map(key).collect(),
+        provider_key: key(provider),
+        backup_key: key(provider + 150),
+        committee_keys: committee.iter().copied().map(key).collect(),
     };
     let mut tweaks = [[0; 32]; 3];
     tweaks[0][31] = 1;
@@ -97,7 +107,7 @@ fn request(key_holders: u8) -> (PoolCollateralRequest, Vec<u8>) {
     let descriptors =
         build_block7_state_descriptors_v1(&profile.clone().validate().unwrap(), tweaks).unwrap();
     let outpoints = vec![PoolOutPointV1 {
-        txid: [42; 32],
+        txid: [txid; 32],
         vout: 1,
     }];
     let request = PoolCollateralRequest {
@@ -149,7 +159,7 @@ impl Fixture {
                         registrar_key: key(SEQUENCER),
                         identity_commitment: [0x1d; 32],
                         registered_at: 1,
-                        valid_until: 86_401,
+                        valid_until: 30 * 86_400 + 1,
                     },
                     &secret(seed),
                     &secret(SEQUENCER),
@@ -171,7 +181,7 @@ impl Fixture {
                         identity_commitment: [0x1d; 32],
                         affiliated_provider_key: [0; 32],
                         registered_at: 1,
-                        valid_until: 86_401,
+                        valid_until: 30 * 86_400 + 1,
                     },
                     &secret(seed),
                     &secret(SEQUENCER),
@@ -189,7 +199,25 @@ impl Fixture {
         collateral_sats: u64,
         seats: &[SignedCommitteeSeatV1],
     ) -> Result<[u8; 32], SequencerStoreError> {
-        let (request, script_pubkey) = request(key_holders);
+        self.open_pool_for(
+            10,
+            &(1..=key_holders).collect::<Vec<_>>(),
+            42,
+            collateral_sats,
+            seats,
+        )
+    }
+
+    /// Try to open `provider`'s pool.
+    fn open_pool_for(
+        &self,
+        provider: u8,
+        committee: &[u8],
+        txid: u8,
+        collateral_sats: u64,
+        seats: &[SignedCommitteeSeatV1],
+    ) -> Result<[u8; 32], SequencerStoreError> {
+        let (request, script_pubkey) = request_for(provider, committee, txid);
         let core = MockCore {
             utxo: CoreUtxo {
                 value_sats: collateral_sats,
@@ -219,6 +247,44 @@ impl Fixture {
                 &secret(SEQUENCER),
             )
             .map(|_| request.pool_id)
+    }
+
+    fn intent(&self, pool_id: [u8; 32], payer: u8, order: u8, at: u64) -> SignedOrderIntentV1 {
+        SignedOrderIntentV1::sign(
+            OrderIntentV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id,
+                order_id: [order; 32],
+                sats_amount: 1_000,
+                refund_commitment: [5; 32],
+                wallet_nonce: [order.wrapping_add(100); 32],
+            },
+            at,
+            at + 120,
+            &secret(payer),
+        )
+        .unwrap()
+    }
+
+    /// Judge `judge` votes `outcome` in the order's current round.
+    fn vote(
+        &self,
+        pool_id: [u8; 32],
+        order: u8,
+        judge: u8,
+        outcome: DisputeVoteOutcome,
+        now: u64,
+    ) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
+        let round = self
+            .store
+            .judging(pool_id, [order; 32])
+            .unwrap()
+            .map_or(1, |draw| draw.round);
+        self.store.submit_judge_vote(
+            &signed_vote(pool_id, order, round, judge, outcome, now),
+            now,
+            &secret(SEQUENCER),
+        )
     }
 
     /// Payer 22 opens an order of 1,000 sats at `at`, the block accepts it,
@@ -273,11 +339,52 @@ impl Drop for Fixture {
     }
 }
 
+fn signed_vote(
+    pool_id: [u8; 32],
+    order: u8,
+    round: u8,
+    judge: u8,
+    outcome: DisputeVoteOutcome,
+    now: u64,
+) -> SignedJudgeVoteV1 {
+    SignedJudgeVoteV1::sign(
+        JudgeVoteV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id,
+            order_id: [order; 32],
+            round,
+            judge_key: key(judge),
+            outcome,
+            reasons_commitment: [0x77; 32],
+            issued_at: now,
+        },
+        &secret(judge),
+    )
+    .unwrap()
+}
+
+/// Which seeds these judge keys belong to.
+fn seeds_of(judges: &[([u8; 32], Option<u64>)]) -> Vec<u8> {
+    judges
+        .iter()
+        .map(|(judge, _)| (1..=255_u8).find(|seed| key(*seed) == *judge).unwrap())
+        .collect()
+}
+
 fn seat(operator: u8, committee: u8, class: SeatHolderClass) -> SignedCommitteeSeatV1 {
+    seat_for(10, operator, committee, class)
+}
+
+fn seat_for(
+    pool_provider: u8,
+    operator: u8,
+    committee: u8,
+    class: SeatHolderClass,
+) -> SignedCommitteeSeatV1 {
     SignedCommitteeSeatV1::sign(
         CommitteeSeatV1 {
             chain_genesis_hash: CHAIN,
-            pool_provider_key: key(10),
+            pool_provider_key: key(pool_provider),
             operator_key: key(operator),
             committee_key: key(committee),
             class,
@@ -381,19 +488,25 @@ fn a_pool_opens_only_with_an_admitted_provider_a_big_enough_network_and_true_sea
     assert_eq!(status.collateral_sats, 1_000_000);
 }
 
-#[test]
-fn at_stage_one_the_key_holders_judge_and_a_silent_committee_is_reported() {
-    let fixture = Fixture::new("stage-one-judging");
+/// Stage one: provider 10's pool with key holders 31, 32 and 33, and payer 22.
+fn stage_one(name: &str) -> (Fixture, [u8; 32]) {
+    let fixture = Fixture::new(name);
     for seed in [10, 31, 32, 33] {
         fixture.admit_provider(seed);
     }
     fixture.register_payer(PAYER);
+    let pool_id = fixture.open_pool(3, 1_000_000, &provider_seats(3)).unwrap();
+    (fixture, pool_id)
+}
+
+#[test]
+fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
+    use DisputeVoteOutcome::{Default, Dismiss};
+    let (fixture, pool_id) = stage_one("stage-one-decision");
     // Plenty of other payers exist; at stage one they are still not asked.
     for seed in 51..=58 {
         fixture.register_payer(seed);
     }
-    let pool_id = fixture.open_pool(3, 1_000_000, &provider_seats(3)).unwrap();
-
     // Nothing to judge until an order is under appeal.
     assert!(matches!(
         fixture.store.open_judging(pool_id, [99; 32], [1; 32], 200),
@@ -401,17 +514,19 @@ fn at_stage_one_the_key_holders_judge_and_a_silent_committee_is_reported() {
     ));
     let appealed_at = fixture.appealed_order(pool_id, 61, 100);
     let opened = appealed_at + 100;
+    assert!(matches!(
+        fixture.vote(pool_id, 61, 31, Default, opened),
+        Err(SequencerStoreError::JudgingNotOpen)
+    ));
     let draw = fixture
         .store
         .open_judging(pool_id, [61; 32], [1; 32], opened)
         .unwrap();
     assert_eq!(draw.step, JudgeStep::KeyHolders);
-    let mut judges: Vec<[u8; 32]> = draw.judges.iter().map(|(judge, _)| *judge).collect();
+    let mut judges = seeds_of(&draw.judges);
     judges.sort_unstable();
-    let mut holders = vec![key(31), key(32), key(33)];
-    holders.sort_unstable();
-    assert_eq!(judges, holders);
-    assert_eq!(draw.deadline, opened + WORKING_JUDGE_ANSWER_WINDOW_SECONDS);
+    assert_eq!(judges, vec![31, 32, 33]);
+    assert_eq!(draw.deadline, opened + JUDGE_ANSWER_WINDOW_SECONDS);
     assert!(matches!(
         fixture
             .store
@@ -419,25 +534,204 @@ fn at_stage_one_the_key_holders_judge_and_a_silent_committee_is_reported() {
         Err(SequencerStoreError::JudgingAlreadyOpen)
     ));
 
-    // If the key holders never answer there is nobody further to ask. The
-    // case is reported as stalled every time, never dropped.
-    for _ in 0..2 {
-        assert!(matches!(
-            fixture
-                .store
-                .advance_judging(pool_id, [61; 32], draw.deadline + 1),
-            Err(SequencerStoreError::JudgingStalled)
-        ));
-    }
+    // Only a drawn judge can vote, only in the open round, and only once.
+    assert!(matches!(
+        fixture.vote(pool_id, 61, 51, Default, opened + 10),
+        Err(SequencerStoreError::NotADrawnJudge)
+    ));
+    assert!(matches!(
+        fixture.store.submit_judge_vote(
+            &signed_vote(pool_id, 61, 2, 31, Default, opened + 10),
+            opened + 10,
+            &secret(SEQUENCER)
+        ),
+        Err(SequencerStoreError::InvalidJudgeVote)
+    ));
+    assert_eq!(
+        fixture.vote(pool_id, 61, 31, Default, opened + 10).unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture.vote(pool_id, 61, 31, Default, opened + 10).unwrap(),
+        None
+    );
+    assert!(matches!(
+        fixture.vote(pool_id, 61, 31, Dismiss, opened + 20),
+        Err(SequencerStoreError::JudgeVoteAlreadyCast)
+    ));
+    // One each way decides nothing, and no vote is shown yet.
+    assert_eq!(
+        fixture.vote(pool_id, 61, 32, Dismiss, opened + 30).unwrap(),
+        None
+    );
+    assert!(
+        fixture
+            .store
+            .judge_decision(pool_id, [61; 32])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .store
+            .decided_votes(pool_id, [61; 32])
+            .unwrap()
+            .is_empty()
+    );
+
+    // The third key holder makes it two of three for a refund.
+    let decision = fixture
+        .vote(pool_id, 61, 33, Default, opened + 40)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, Default);
+    assert_eq!(decision.record.body, JudgingBody::KeyHolders);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (2, 3)
+    );
+    assert_eq!(decision.record.sequencer_key, key(SEQUENCER));
+    decision.verify().unwrap();
+    assert_eq!(
+        fixture.store.judge_decision(pool_id, [61; 32]).unwrap(),
+        Some(decision.clone())
+    );
+    // The decision commits to all three votes, the dissent included, and
+    // anyone can recount them.
+    let votes = fixture.store.decided_votes(pool_id, [61; 32]).unwrap();
+    assert_eq!(votes.len(), 3);
+    assert_eq!(
+        JudgeDecisionV1::votes_commitment_for(&votes).unwrap(),
+        decision.record.votes_commitment
+    );
+    // A decided case takes no more votes and never stalls.
+    assert!(matches!(
+        fixture.vote(pool_id, 61, 32, Default, opened + 50),
+        Err(SequencerStoreError::CaseAlreadyDecided)
+    ));
+    assert!(
+        fixture
+            .store
+            .advance_judging(pool_id, [61; 32], draw.deadline + 1)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         fixture
             .store
             .advance_all_due_judging(draw.deadline + 1)
             .unwrap(),
-        (0, 1)
+        (0, 0)
     );
-    // Key holders are providers, not payers: no duty count is kept for them.
-    assert_eq!(fixture.store.missed_judging_draws(key(31)).unwrap(), 0);
+}
+
+#[test]
+fn a_key_holder_that_ignores_a_case_has_its_own_pool_paused_until_it_votes() {
+    use DisputeVoteOutcome::Dismiss;
+    let (fixture, pool_id) = stage_one("silent-key-holders");
+    // Provider 31, a key holder of pool 10, runs its own pool. Its key
+    // holders are providers 10, 32 and 33.
+    let seats_31 = [
+        seat_for(31, 10, 41, SeatHolderClass::Provider),
+        seat_for(31, 32, 42, SeatHolderClass::Provider),
+        seat_for(31, 33, 43, SeatHolderClass::Provider),
+    ];
+    let pool_31 = fixture
+        .open_pool_for(31, &[41, 42, 43], 43, 1_000_000, &seats_31)
+        .unwrap();
+
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], appealed_at + 100)
+        .unwrap();
+    // While the key holders still have time, provider 31 trades as usual.
+    let before = draw.deadline - 100;
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_31, PAYER, 70, before), before + 5)
+        .unwrap();
+    assert!(!fixture.store.has_judging_hold(key(31)).unwrap());
+
+    // Nobody answers. The case is reported as stalled on every tick, never
+    // dropped, and every silent key holder is put on hold.
+    let late = draw.deadline + 1;
+    for _ in 0..2 {
+        assert!(matches!(
+            fixture.store.advance_judging(pool_id, [61; 32], late),
+            Err(SequencerStoreError::JudgingStalled)
+        ));
+    }
+    assert_eq!(fixture.store.advance_all_due_judging(late).unwrap(), (0, 1));
+    for seed in [31, 32, 33] {
+        assert!(fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    // Provider 31's own pool takes no new orders, and says so publicly.
+    assert!(matches!(
+        fixture
+            .store
+            .submit_intent(&fixture.intent(pool_31, PAYER, 71, late), late + 5),
+        Err(SequencerStoreError::ProviderJudgingHold)
+    ));
+    assert!(
+        fixture
+            .store
+            .pool_status(pool_31, late)
+            .unwrap()
+            .unwrap()
+            .held_for_judging
+    );
+    // Pool 10's provider ignored nothing, so pool 10 still takes orders.
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_id, PAYER, 72, late), late + 5)
+        .unwrap();
+    assert!(
+        !fixture
+            .store
+            .pool_status(pool_id, late)
+            .unwrap()
+            .unwrap()
+            .held_for_judging
+    );
+
+    // Provider 31 votes, late. Its hold lifts at once; the others stay held
+    // and the case is still open with one vote of three.
+    assert_eq!(
+        fixture.vote(pool_id, 61, 31, Dismiss, late + 60).unwrap(),
+        None
+    );
+    assert!(!fixture.store.has_judging_hold(key(31)).unwrap());
+    assert!(fixture.store.has_judging_hold(key(32)).unwrap());
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_31, PAYER, 71, late + 60), late + 65)
+        .unwrap();
+    assert!(matches!(
+        fixture.store.advance_judging(pool_id, [61; 32], late + 70),
+        Err(SequencerStoreError::JudgingStalled)
+    ));
+
+    // A second vote decides it. Nobody owes an answer any more, so the last
+    // key holder's hold is lifted too.
+    let decision = fixture
+        .vote(pool_id, 61, 32, Dismiss, late + 120)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, Dismiss);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (2, 3)
+    );
+    for seed in [31, 32, 33] {
+        assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    assert_eq!(
+        fixture.store.advance_all_due_judging(late + 200).unwrap(),
+        (0, 0)
+    );
+    // Key holders here are providers, not payers: no missed-draw count.
+    assert_eq!(fixture.store.missed_judging_draws(key(33)).unwrap(), 0);
 }
 
 /// A stage-two pool: provider 10, key holders are providers 31 to 34 and
@@ -465,43 +759,93 @@ fn stage_two(name: &str) -> (Fixture, [u8; 32]) {
 }
 
 #[test]
-fn from_stage_two_outside_judges_are_drawn_redrawn_once_then_the_key_holders_judge() {
-    let (fixture, pool_id) = stage_two("stage-two-judging");
+fn at_stage_two_three_outside_judges_are_drawn_and_two_decide() {
+    use DisputeVoteOutcome::{Cure, Default};
+    let (fixture, pool_id) = stage_two("stage-two-decision");
+    for seed in 52..=62 {
+        fixture.register_payer(seed);
+    }
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let opened = appealed_at + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
+    let judges = seeds_of(&draw.judges);
+    assert_eq!(judges.len(), 3);
+    // Never the payer in the dispute, the provider, or a seat holder on this
+    // pool (wallet 51 holds one).
+    assert!(judges.iter().all(|seed| (52..=62).contains(seed)));
+    // A key holder is not a judge in this round.
+    assert!(matches!(
+        fixture.vote(pool_id, 61, 31, Default, opened + 10),
+        Err(SequencerStoreError::NotADrawnJudge)
+    ));
+
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[0], Default, opened + 10)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[1], Cure, opened + 20)
+            .unwrap(),
+        None
+    );
+    let decision = fixture
+        .vote(pool_id, 61, judges[2], Default, opened + 30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, Default);
+    assert_eq!(decision.record.body, JudgingBody::OutsideJudges);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (2, 3)
+    );
+    decision.verify().unwrap();
+    // Decided: no redraw, no fallback, nothing counted against anyone.
+    assert!(
+        fixture
+            .store
+            .advance_judging(pool_id, [61; 32], draw.deadline + 1)
+            .unwrap()
+            .is_none()
+    );
+    for seed in &judges {
+        assert_eq!(fixture.store.missed_judging_draws(key(*seed)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
+    use DisputeVoteOutcome::Default;
+    let (fixture, pool_id) = stage_two("stage-two-chain");
     // Eleven other registered payers can be asked to judge.
     for seed in 52..=62 {
         fixture.register_payer(seed);
     }
-    let outside: Vec<[u8; 32]> = (52..=62).map(key).collect();
     let appealed_at = fixture.appealed_order(pool_id, 61, 100);
     let opened = appealed_at + 100;
-
     let first = fixture
         .store
         .open_judging(pool_id, [61; 32], [1; 32], opened)
         .unwrap();
-    assert_eq!(first.step, JudgeStep::OutsideJudges { attempt: 1 });
-    assert_eq!(first.judges.len(), WORKING_OUTSIDE_JUDGES_PER_CASE);
-    let first_judges: Vec<[u8; 32]> = first.judges.iter().map(|(judge, _)| *judge).collect();
-    for judge in &first_judges {
-        // Never the payer in the dispute, the provider, or a seat holder on
-        // this pool (wallet 51 holds one).
-        assert!(outside.contains(judge));
-    }
+    let first_judges = seeds_of(&first.judges);
     assert_eq!(
         fixture.store.judging(pool_id, [61; 32]).unwrap().unwrap(),
         first
     );
-    // Someone who was not drawn cannot answer, and nothing moves early.
-    let not_drawn = *outside
-        .iter()
-        .find(|judge| !first_judges.contains(judge))
-        .unwrap();
-    assert!(matches!(
+    // One judge votes; one vote of three decides nothing. Nothing moves
+    // before the time has passed.
+    assert_eq!(
         fixture
-            .store
-            .record_judge_answer(pool_id, [61; 32], not_drawn, opened + 10),
-        Err(SequencerStoreError::NotADrawnJudge)
-    ));
+            .vote(pool_id, 61, first_judges[0], Default, opened + 10)
+            .unwrap(),
+        None
+    );
     assert!(
         fixture
             .store
@@ -510,8 +854,9 @@ fn from_stage_two_outside_judges_are_drawn_redrawn_once_then_the_key_holders_jud
             .is_none()
     );
 
-    // Nobody answers: each drawn judge has one missed draw, and a second,
-    // different group is drawn.
+    // Time passes with no majority: a second, different group is drawn. The
+    // two who stayed silent each have one missed draw; the one who voted has
+    // none.
     let second = fixture
         .store
         .advance_judging(pool_id, [61; 32], first.deadline + 1)
@@ -519,21 +864,43 @@ fn from_stage_two_outside_judges_are_drawn_redrawn_once_then_the_key_holders_jud
         .unwrap();
     assert_eq!(second.step, JudgeStep::OutsideJudges { attempt: 2 });
     assert_eq!(second.round, 2);
-    for (judge, _) in &second.judges {
-        assert!(outside.contains(judge) && !first_judges.contains(judge));
-    }
-    for judge in &first_judges {
-        assert_eq!(fixture.store.missed_judging_draws(*judge).unwrap(), 1);
-    }
-    // An answer after the first group's time has passed is not accepted.
-    assert!(matches!(
+    assert_eq!(
+        second.deadline,
+        first.deadline + 1 + JUDGE_ANSWER_WINDOW_SECONDS
+    );
+    let second_judges = seeds_of(&second.judges);
+    assert_eq!(second_judges.len(), 3);
+    assert!(
+        second_judges
+            .iter()
+            .all(|seed| !first_judges.contains(seed))
+    );
+    assert_eq!(
         fixture
             .store
-            .record_judge_answer(pool_id, [61; 32], first_judges[0], first.deadline + 2),
+            .missed_judging_draws(key(first_judges[0]))
+            .unwrap(),
+        0
+    );
+    for seed in &first_judges[1..] {
+        assert_eq!(fixture.store.missed_judging_draws(key(*seed)).unwrap(), 1);
+    }
+    // The first group's time is over: its members cannot vote any more, in
+    // the old round or the new one.
+    assert!(matches!(
+        fixture.store.submit_judge_vote(
+            &signed_vote(pool_id, 61, 1, first_judges[1], Default, first.deadline + 2),
+            first.deadline + 2,
+            &secret(SEQUENCER)
+        ),
+        Err(SequencerStoreError::InvalidJudgeVote)
+    ));
+    assert!(matches!(
+        fixture.vote(pool_id, 61, first_judges[1], Default, first.deadline + 2),
         Err(SequencerStoreError::NotADrawnJudge)
     ));
 
-    // Nobody answers again: the pool's key holders judge.
+    // Nobody in the second group answers: the pool's key holders judge.
     let fallback = fixture
         .store
         .advance_judging(pool_id, [61; 32], second.deadline + 1)
@@ -541,31 +908,128 @@ fn from_stage_two_outside_judges_are_drawn_redrawn_once_then_the_key_holders_jud
         .unwrap();
     assert_eq!(fallback.step, JudgeStep::KeyHolders);
     assert_eq!(fallback.round, 3);
-    let mut holders: Vec<[u8; 32]> = fallback.judges.iter().map(|(judge, _)| *judge).collect();
+    let mut holders = seeds_of(&fallback.judges);
     holders.sort_unstable();
-    let mut expected = vec![key(31), key(32), key(33), key(34), key(51)];
-    expected.sort_unstable();
-    assert_eq!(holders, expected);
+    assert_eq!(holders, vec![31, 32, 33, 34, 51]);
 
-    // A key holder answers in time, so the case is not stalled.
-    fixture
-        .store
-        .record_judge_answer(pool_id, [61; 32], key(31), fallback.opened_at + 60)
-        .unwrap();
-    assert!(
+    // One key holder votes in time; four do not. Past the deadline the four
+    // are held, including the wallet, which can send no new orders.
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, 31, Default, fallback.opened_at + 60)
+            .unwrap(),
+        None
+    );
+    let late = fallback.deadline + 1;
+    assert!(matches!(
+        fixture.store.advance_judging(pool_id, [61; 32], late),
+        Err(SequencerStoreError::JudgingStalled)
+    ));
+    assert!(!fixture.store.has_judging_hold(key(31)).unwrap());
+    for seed in [32, 33, 34, 51] {
+        assert!(fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    assert!(matches!(
         fixture
             .store
-            .advance_judging(pool_id, [61; 32], fallback.deadline + 1)
+            .submit_intent(&fixture.intent(pool_id, 51, 80, late), late + 5),
+        Err(SequencerStoreError::JudgingDutyHold)
+    ));
+    // Three of the five key holders decide it.
+    assert_eq!(
+        fixture.vote(pool_id, 61, 51, Default, late + 60).unwrap(),
+        None
+    );
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_id, 51, 80, late + 60), late + 65)
+        .unwrap();
+    let decision = fixture
+        .vote(pool_id, 61, 32, Default, late + 120)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.body, JudgingBody::KeyHolders);
+    assert_eq!(decision.record.round, 3);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (3, 5)
+    );
+    for seed in [33, 34] {
+        assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+}
+
+#[test]
+fn at_stage_three_five_outside_judges_are_drawn_and_three_decide() {
+    use DisputeVoteOutcome::{Default, Dismiss};
+    let fixture = Fixture::new("stage-three");
+    for seed in std::iter::once(10).chain(31..=39) {
+        fixture.admit_provider(seed);
+    }
+    fixture.register_payer(PAYER);
+    for seed in 52..=62 {
+        fixture.register_payer(seed);
+    }
+    let pool_id = fixture.open_pool(9, 2_500_000, &provider_seats(9)).unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .pool_status(pool_id, 100)
             .unwrap()
-            .is_none()
+            .unwrap()
+            .committee_stage,
+        Some(CommitteeStage::Three)
+    );
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let opened = appealed_at + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
+    let judges = seeds_of(&draw.judges);
+    assert_eq!(judges.len(), 5);
+    // Two votes each way decide nothing.
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[0], Dismiss, opened + 10)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[1], Default, opened + 20)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[2], Dismiss, opened + 30)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, judges[3], Default, opened + 40)
+            .unwrap(),
+        None
+    );
+    let decision = fixture
+        .vote(pool_id, 61, judges[4], Dismiss, opened + 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, Dismiss);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (3, 5)
     );
 }
 
 #[test]
 fn the_draw_is_fixed_by_its_entropy_and_falls_back_at_once_when_judges_are_too_few() {
-    // Four other payers: one short of the five a case needs.
+    // Two other payers: one short of the three a stage-two case needs.
     let (fixture, pool_id) = stage_two("too-few-judges");
-    for seed in 52..=55 {
+    for seed in 52..=53 {
         fixture.register_payer(seed);
     }
     let appealed_at = fixture.appealed_order(pool_id, 61, 100);
@@ -596,27 +1060,10 @@ fn the_draw_is_fixed_by_its_entropy_and_falls_back_at_once_when_judges_are_too_f
 #[test]
 fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() {
     let (fixture, pool_id) = stage_two("duty-hold");
-    // Exactly five other payers, so every case draws all of them.
-    for seed in 52..=56 {
+    // Exactly three other payers, so every case draws all of them.
+    for seed in 52..=54 {
         fixture.register_payer(seed);
     }
-    let intent = |payer: u8, order: u8, at: u64| {
-        SignedOrderIntentV1::sign(
-            OrderIntentV1 {
-                chain_genesis_hash: CHAIN,
-                pool_id,
-                order_id: [order; 32],
-                sats_amount: 1_000,
-                refund_commitment: [5; 32],
-                wallet_nonce: [order.wrapping_add(100); 32],
-            },
-            at,
-            at + 120,
-            &secret(payer),
-        )
-        .unwrap()
-    };
-
     // Three cases open together and nobody answers any of them.
     let mut appealed_at = 0;
     for (index, order) in [61_u8, 62, 63].into_iter().enumerate() {
@@ -630,10 +1077,8 @@ fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() 
             .unwrap();
         assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
     }
-    // Two misses are not yet enough to hold anything; check after the fact
-    // that all three were needed.
-    let after = opened + WORKING_JUDGE_ANSWER_WINDOW_SECONDS + 1;
-    // No sixth payer exists for a redraw, so each case goes to the key holders.
+    let after = opened + JUDGE_ANSWER_WINDOW_SECONDS + 1;
+    // No fourth payer exists for a redraw, so each case goes to the key holders.
     assert_eq!(
         fixture.store.advance_all_due_judging(after).unwrap(),
         (3, 0)
@@ -649,20 +1094,21 @@ fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() 
             JudgeStep::KeyHolders
         );
     }
-    for seed in 52..=56 {
+    for seed in 52..=54 {
         assert_eq!(fixture.store.missed_judging_draws(key(seed)).unwrap(), 3);
         assert!(matches!(
             fixture
                 .store
-                .submit_intent(&intent(seed, 80 + seed, after), after + 5),
+                .submit_intent(&fixture.intent(pool_id, seed, 80 + seed, after), after + 5),
             Err(SequencerStoreError::JudgingDutyHold)
         ));
     }
     // The payer whose cases these were skipped nothing and is not held.
     assert_eq!(fixture.store.missed_judging_draws(key(PAYER)).unwrap(), 0);
 
-    // A fourth case draws the same five. Payer 52 answers and has served;
-    // its new orders are accepted again. Payer 53 is still held.
+    // A fourth case draws the same three. Payer 52 votes and has served: its
+    // count is back to zero and its new orders are accepted. Payer 53 is
+    // still held.
     let appealed_at = fixture.appealed_order(pool_id, 64, after + 100);
     let draw = fixture
         .store
@@ -670,17 +1116,24 @@ fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() 
         .unwrap();
     assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
     fixture
-        .store
-        .record_judge_answer(pool_id, [64; 32], key(52), draw.opened_at + 60)
+        .vote(
+            pool_id,
+            64,
+            52,
+            DisputeVoteOutcome::Dismiss,
+            draw.opened_at + 60,
+        )
         .unwrap();
     assert_eq!(fixture.store.missed_judging_draws(key(52)).unwrap(), 0);
     let now = draw.opened_at + 120;
     fixture
         .store
-        .submit_intent(&intent(52, 200, now), now + 5)
+        .submit_intent(&fixture.intent(pool_id, 52, 200, now), now + 5)
         .unwrap();
     assert!(matches!(
-        fixture.store.submit_intent(&intent(53, 201, now), now + 5),
+        fixture
+            .store
+            .submit_intent(&fixture.intent(pool_id, 53, 201, now), now + 5),
         Err(SequencerStoreError::JudgingDutyHold)
     ));
 }

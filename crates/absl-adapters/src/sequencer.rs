@@ -19,9 +19,11 @@ use absl_engine::{
 };
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1, SignedProviderAdmissionV1},
+    dispute_vote::DisputeVoteOutcome,
     errors::ProtocolError,
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
+    judge_vote::{JudgeDecisionV1, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1},
     order_intent::SignedOrderIntentV1,
     payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
@@ -47,14 +49,14 @@ pub use absl_engine::capacity::FEE_CEILING_SAT_PER_VB;
 pub use absl_engine::committee::{CommitteeRuleError, CommitteeStage, JudgeStep};
 use absl_engine::committee::{
     CommitteeSeat, SeatClass, check_committee_composition, check_network_size, first_judge_step,
-    judging_duty_holds_new_orders, next_judge_step_after_no_answer,
+    judging_duty_holds_new_orders, next_judge_step_after_no_answer, outside_judges_per_case,
+    votes_to_decide,
 };
 use sha2::Digest as _;
 
-/// Working number: outside judges drawn for one case.
-pub const WORKING_OUTSIDE_JUDGES_PER_CASE: usize = 5;
-/// Working number: how long drawn judges have to answer before the next step.
-pub const WORKING_JUDGE_ANSWER_WINDOW_SECONDS: u64 = 12 * 60 * 60;
+/// How long the judges of each round have to answer before the next step:
+/// 12 hours for every round, so a case is open through a night in any region.
+pub const JUDGE_ANSWER_WINDOW_SECONDS: u64 = 12 * 60 * 60;
 const JUDGE_DRAW_DOMAIN: &[u8] = b"ABSL/JUDGE-DRAW/1\0";
 /// A fee reading older than this is treated as unknown, and new orders stop.
 pub const FEE_OBSERVATION_MAX_AGE_SECONDS: u64 = 3_600;
@@ -162,6 +164,29 @@ CREATE TABLE IF NOT EXISTS sequencer_judging_pending (
     seen_at_height INTEGER NOT NULL CHECK(seen_at_height >= 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_judge_votes (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    round INTEGER NOT NULL CHECK(round BETWEEN 1 AND 3),
+    judge_key BLOB NOT NULL CHECK(length(judge_key) = 32),
+    outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 4),
+    vote BLOB NOT NULL,
+    PRIMARY KEY (pool_id, order_id, round, judge_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_judge_decisions (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    decision BLOB NOT NULL,
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_key_holder_holds (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    operator_key BLOB NOT NULL CHECK(length(operator_key) = 32),
+    PRIMARY KEY (pool_id, order_id, operator_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sequencer_key_holder_holds_by_operator
+    ON sequencer_key_holder_holds(operator_key);
 CREATE TABLE IF NOT EXISTS sequencer_judging_duty (
     payer_key BLOB PRIMARY KEY CHECK(length(payer_key) = 32),
     missed_since_served INTEGER NOT NULL CHECK(missed_since_served >= 0)
@@ -259,6 +284,10 @@ pub enum SequencerStoreError {
     CommitteeRule(CommitteeRuleError),
     CommitteeSeatsMissing,
     JudgingDutyHold,
+    ProviderJudgingHold,
+    InvalidJudgeVote,
+    JudgeVoteAlreadyCast,
+    CaseAlreadyDecided,
     CommitteeStageUnknown,
     OrderNotAppealed,
     JudgingAlreadyOpen,
@@ -359,6 +388,16 @@ impl std::fmt::Display for SequencerStoreError {
             Self::JudgingDutyHold => f.write_str(
                 "payer skipped too many judging draws; new orders are held until it serves on a case",
             ),
+            Self::ProviderJudgingHold => f.write_str(
+                "the pool's provider holds a key to another pool and has not answered a case there; new orders are held until it votes",
+            ),
+            Self::InvalidJudgeVote => {
+                f.write_str("judge vote does not match the open draw for this order")
+            }
+            Self::JudgeVoteAlreadyCast => {
+                f.write_str("this judge already cast a different vote in this round")
+            }
+            Self::CaseAlreadyDecided => f.write_str("the case is already decided"),
             Self::CommitteeStageUnknown => {
                 f.write_str("no committee stage is recorded for this pool")
             }
@@ -492,6 +531,9 @@ pub struct PoolStatus {
     /// The committee stage the collateral verifier recorded for this pool,
     /// or `None` if no verifier has recorded one.
     pub committee_stage: Option<CommitteeStage>,
+    /// True while the pool's provider, as a key holder of another pool, has
+    /// left a case there unanswered past its time. New orders are refused.
+    pub held_for_judging: bool,
     pub fee_gauge: FeeGauge,
     pub orders_accepted: u64,
     pub orders_open: u64,
@@ -931,7 +973,7 @@ impl SqliteSequencerStore {
         let step = first_judge_step(
             context.stage,
             eligible.len(),
-            WORKING_OUTSIDE_JUDGES_PER_CASE,
+            outside_judges_per_case(context.stage),
         );
         let draw = write_judge_draw(
             &transaction,
@@ -1046,60 +1088,223 @@ impl SqliteSequencerStore {
         Ok(latest_judge_draw(&connection, pool_id, order_id)?.map(|(draw, _, _)| draw))
     }
 
-    /// Record that a drawn judge answered in time. The caller must already
-    /// have verified the judge's own signed ballot; this method only keeps
-    /// the roll. An outside judge who answers has served, which clears its
-    /// missed-draw count.
-    pub fn record_judge_answer(
+    /// Record a judge's signed vote and decide the case if enough judges of
+    /// the round now agree. Returns the signed decision when this vote
+    /// decides it.
+    ///
+    /// Outside judges must vote before their round's time passes. Key holders
+    /// may vote late: their round stays open until the case is decided, and a
+    /// late vote lifts the hold that their silence caused. An outside judge
+    /// who votes has served, which clears its missed-draw count.
+    pub fn submit_judge_vote(
         &self,
-        pool_id: PoolId,
-        order_id: [u8; 32],
-        judge_key: [u8; 32],
+        vote: &SignedJudgeVoteV1,
         now: u64,
-    ) -> Result<(), SequencerStoreError> {
+        signing_key: &SecretKey,
+    ) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
+        vote.verify()
+            .map_err(|_| SequencerStoreError::InvalidJudgeVote)?;
+        let record = &vote.record;
+        let (pool_id, order_id) = (record.pool_id, record.order_id);
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (draw, _, closed) = latest_judge_draw(&transaction, pool_id, order_id)?
+        let (draw, _, _) = latest_judge_draw(&transaction, pool_id, order_id)?
             .ok_or(SequencerStoreError::JudgingNotOpen)?;
-        if closed
-            || now > draw.deadline
+        if judge_decision(&transaction, pool_id, order_id)?.is_some() {
+            return Err(SequencerStoreError::CaseAlreadyDecided);
+        }
+        let context = judging_context(&transaction, pool_id, order_id)?;
+        let outside = matches!(draw.step, JudgeStep::OutsideJudges { .. });
+        if record.chain_genesis_hash != context.chain
+            || record.round != draw.round
+            || record.issued_at > now.saturating_add(60)
             || now < draw.opened_at
-            || !draw.judges.iter().any(|(key, _)| *key == judge_key)
+        {
+            return Err(SequencerStoreError::InvalidJudgeVote);
+        }
+        if !draw.judges.iter().any(|(key, _)| *key == record.judge_key)
+            || (outside && now > draw.deadline)
         {
             return Err(SequencerStoreError::NotADrawnJudge);
         }
+        let encoded = vote.encode()?;
+        let existing: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT vote FROM sequencer_judge_votes WHERE pool_id=?1 AND order_id=?2 AND round=?3 AND judge_key=?4",
+                params![
+                    pool_id.as_slice(),
+                    order_id.as_slice(),
+                    i64::from(draw.round),
+                    record.judge_key.as_slice()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(stored) if stored.as_slice() == encoded => return Ok(None),
+            Some(_) => return Err(SequencerStoreError::JudgeVoteAlreadyCast),
+            None => {}
+        }
         transaction.execute(
-            "UPDATE sequencer_judge_draw_members SET answered_at=COALESCE(answered_at, ?5) WHERE pool_id=?1 AND order_id=?2 AND round=?3 AND judge_key=?4",
+            "INSERT INTO sequencer_judge_votes(pool_id, order_id, round, judge_key, outcome, vote) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 pool_id.as_slice(),
                 order_id.as_slice(),
                 i64::from(draw.round),
-                judge_key.as_slice(),
+                record.judge_key.as_slice(),
+                i64::from(record.outcome as u8),
+                encoded.as_slice()
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE sequencer_judge_draw_members SET answered_at=?5 WHERE pool_id=?1 AND order_id=?2 AND round=?3 AND judge_key=?4",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                i64::from(draw.round),
+                record.judge_key.as_slice(),
                 to_i64(now)?
             ],
         )?;
-        if matches!(draw.step, JudgeStep::OutsideJudges { .. }) {
+        if outside {
             transaction.execute(
                 "DELETE FROM sequencer_judging_duty WHERE payer_key=?1",
-                params![judge_key.as_slice()],
+                params![record.judge_key.as_slice()],
+            )?;
+        } else {
+            transaction.execute(
+                "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2 AND operator_key=?3",
+                params![
+                    pool_id.as_slice(),
+                    order_id.as_slice(),
+                    record.judge_key.as_slice()
+                ],
             )?;
         }
+
+        // Recount the round from the stored signed votes.
+        let votes = round_votes(&transaction, pool_id, order_id, draw.round)?;
+        let needed = votes_to_decide(draw.judges.len());
+        let mut decided = None;
+        for outcome in [
+            DisputeVoteOutcome::Default,
+            DisputeVoteOutcome::Dismiss,
+            DisputeVoteOutcome::Cure,
+            DisputeVoteOutcome::Frivolous,
+        ] {
+            let count = votes
+                .iter()
+                .filter(|vote| vote.record.outcome == outcome)
+                .count();
+            if count >= needed {
+                decided = Some((outcome, count));
+            }
+        }
+        let Some((outcome, votes_for)) = decided else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        let decision = SignedJudgeDecisionV1::sign(
+            JudgeDecisionV1 {
+                chain_genesis_hash: context.chain,
+                pool_id,
+                order_id,
+                round: draw.round,
+                body: if outside {
+                    JudgingBody::OutsideJudges
+                } else {
+                    JudgingBody::KeyHolders
+                },
+                outcome,
+                votes_for: u8::try_from(votes_for)
+                    .map_err(|_| SequencerStoreError::IntegerRange)?,
+                panel_size: u8::try_from(draw.judges.len())
+                    .map_err(|_| SequencerStoreError::IntegerRange)?,
+                votes_commitment: JudgeDecisionV1::votes_commitment_for(&votes)?,
+                decided_at: now,
+                sequencer_key: self.sequencer_key,
+            },
+            signing_key,
+        )
+        .map_err(|_| SequencerStoreError::WrongSequencer)?;
+        transaction.execute(
+            "INSERT INTO sequencer_judge_decisions(pool_id, order_id, decision) VALUES(?1, ?2, ?3)",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                decision.encode()?.as_slice()
+            ],
+        )?;
+        // The case is closed: nobody is left owing an answer on it.
+        transaction.execute(
+            "UPDATE sequencer_judge_draws SET closed=1 WHERE pool_id=?1 AND order_id=?2",
+            params![pool_id.as_slice(), order_id.as_slice()],
+        )?;
+        transaction.execute(
+            "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2",
+            params![pool_id.as_slice(), order_id.as_slice()],
+        )?;
         transaction.commit()?;
-        Ok(())
+        Ok(Some(decision))
     }
 
-    /// Move a draw on once its time has passed. Outside judges who did not
-    /// answer each get one missed draw counted. If nobody answered, the next
-    /// step is taken: one redraw of outside judges who were not drawn before,
-    /// then the pool's key holders. Returns the new draw if a step was taken,
-    /// and `None` if the time has not passed or someone answered.
+    /// The signed decision on an appealed order, if the judges reached one.
+    pub fn judge_decision(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        judge_decision(&connection, pool_id, order_id)
+    }
+
+    /// The signed votes of the deciding round, dissent included, so the
+    /// decision can be recounted. Empty until the case is decided: votes stay
+    /// private while judges can still be influenced by each other.
+    pub fn decided_votes(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Vec<SignedJudgeVoteV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        match judge_decision(&connection, pool_id, order_id)? {
+            Some(decision) => round_votes(&connection, pool_id, order_id, decision.record.round),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// True while this operator, as a key holder, has left a case unanswered
+    /// past its time. A provider in this state takes no new orders in its own
+    /// pool; a wallet in this state sends none.
+    pub fn has_judging_hold(&self, operator_key: [u8; 32]) -> Result<bool, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        operator_has_judging_hold(&connection, &operator_key)
+    }
+
+    /// Move a draw on once its time has passed with no decision.
     ///
-    /// If the key holders themselves did not answer, this returns
-    /// [`SequencerStoreError::JudgingStalled`] every time it is called, so the
-    /// case cannot be lost silently.
+    /// Outside judges who did not vote each get one missed draw counted, and
+    /// the next step is taken: one redraw of outside judges who were not
+    /// drawn before, then the pool's key holders. Votes of a round that did
+    /// not reach a majority are not carried over. Returns the new draw.
+    ///
+    /// When the key holders' own time passes, every key holder who has not
+    /// voted is put on hold until it votes or the case is decided, and this
+    /// returns [`SequencerStoreError::JudgingStalled`] on every call until
+    /// then, so the case cannot be lost silently. Returns `None` if the time
+    /// has not passed or the case is decided.
     pub fn advance_judging(
         &self,
         pool_id: PoolId,
@@ -1113,39 +1318,38 @@ impl SqliteSequencerStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (draw, entropy, closed) = latest_judge_draw(&transaction, pool_id, order_id)?
             .ok_or(SequencerStoreError::JudgingNotOpen)?;
-        if now <= draw.deadline {
+        if now <= draw.deadline || judge_decision(&transaction, pool_id, order_id)?.is_some() {
             return Ok(None);
         }
-        let answered = draw.judges.iter().any(|(_, at)| at.is_some());
-        if !closed {
-            if matches!(draw.step, JudgeStep::OutsideJudges { .. }) {
-                for (key, _) in draw.judges.iter().filter(|(_, at)| at.is_none()) {
+        let silent = draw.judges.iter().filter(|(_, at)| at.is_none());
+        if draw.step == JudgeStep::KeyHolders {
+            if !closed {
+                for (key, _) in silent {
                     transaction.execute(
-                        "INSERT INTO sequencer_judging_duty(payer_key, missed_since_served) VALUES(?1, 1) ON CONFLICT(payer_key) DO UPDATE SET missed_since_served = missed_since_served + 1",
-                        params![key.as_slice()],
+                        "INSERT OR IGNORE INTO sequencer_key_holder_holds(pool_id, order_id, operator_key) VALUES(?1, ?2, ?3)",
+                        params![pool_id.as_slice(), order_id.as_slice(), key.as_slice()],
                     )?;
                 }
+                transaction.execute(
+                    "UPDATE sequencer_judge_draws SET closed=1 WHERE pool_id=?1 AND order_id=?2 AND round=?3",
+                    params![pool_id.as_slice(), order_id.as_slice(), i64::from(draw.round)],
+                )?;
+                transaction.commit()?;
             }
+            return Err(SequencerStoreError::JudgingStalled);
+        }
+        for (key, _) in silent {
             transaction.execute(
-                "UPDATE sequencer_judge_draws SET closed=1 WHERE pool_id=?1 AND order_id=?2 AND round=?3",
-                params![pool_id.as_slice(), order_id.as_slice(), i64::from(draw.round)],
+                "INSERT INTO sequencer_judging_duty(payer_key, missed_since_served) VALUES(?1, 1) ON CONFLICT(payer_key) DO UPDATE SET missed_since_served = missed_since_served + 1",
+                params![key.as_slice()],
             )?;
         }
-        if answered {
-            transaction.commit()?;
-            return Ok(None);
-        }
-        let Some(next) = next_judge_step_after_no_answer(draw.step) else {
-            transaction.commit()?;
-            return Err(SequencerStoreError::JudgingStalled);
-        };
-        if closed {
-            // This round was already closed without a successor, which only
-            // happens when a later round exists; latest_judge_draw returned
-            // the latest, so there is nothing more to do here.
-            transaction.commit()?;
-            return Ok(None);
-        }
+        transaction.execute(
+            "UPDATE sequencer_judge_draws SET closed=1 WHERE pool_id=?1 AND order_id=?2 AND round=?3",
+            params![pool_id.as_slice(), order_id.as_slice(), i64::from(draw.round)],
+        )?;
+        let next = next_judge_step_after_no_answer(draw.step)
+            .ok_or(SequencerStoreError::Corrupt("judge step"))?;
         let context = judging_context(&transaction, pool_id, order_id)?;
         let mut eligible = eligible_outside_judges(
             &transaction,
@@ -1167,7 +1371,9 @@ impl SqliteSequencerStore {
         drop(earlier);
         eligible.retain(|key| !drawn_before.iter().any(|drawn| drawn.as_slice() == key));
         let step = match next {
-            JudgeStep::OutsideJudges { .. } if eligible.len() < WORKING_OUTSIDE_JUDGES_PER_CASE => {
+            JudgeStep::OutsideJudges { .. }
+                if eligible.len() < outside_judges_per_case(context.stage) =>
+            {
                 JudgeStep::KeyHolders
             }
             other => other,
@@ -1196,7 +1402,7 @@ impl SqliteSequencerStore {
                 .lock()
                 .map_err(|_| SequencerStoreError::LockPoisoned)?;
             let mut statement = connection.prepare(
-                "SELECT d.pool_id, d.order_id FROM sequencer_judge_draws d WHERE d.deadline < ?1 AND d.round = (SELECT MAX(round) FROM sequencer_judge_draws x WHERE x.pool_id=d.pool_id AND x.order_id=d.order_id) AND NOT (d.closed=1 AND EXISTS(SELECT 1 FROM sequencer_judge_draw_members m WHERE m.pool_id=d.pool_id AND m.order_id=d.order_id AND m.round=d.round AND m.answered_at IS NOT NULL))",
+                "SELECT d.pool_id, d.order_id FROM sequencer_judge_draws d WHERE d.deadline < ?1 AND d.round = (SELECT MAX(round) FROM sequencer_judge_draws x WHERE x.pool_id=d.pool_id AND x.order_id=d.order_id) AND NOT EXISTS(SELECT 1 FROM sequencer_judge_decisions j WHERE j.pool_id=d.pool_id AND j.order_id=d.order_id)",
             )?;
             statement
                 .query_map(params![to_i64(now)?], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -1600,8 +1806,14 @@ impl SqliteSequencerStore {
         if judging_duty_holds_new_orders(missed_judging_draws(
             &transaction,
             &signed_intent.wallet_key,
-        )?) {
+        )?) || operator_has_judging_hold(&transaction, &signed_intent.wallet_key)?
+        {
             return Err(SequencerStoreError::JudgingDutyHold);
+        }
+        // A provider that holds a key to someone else's pool and ignores a
+        // case there takes no new orders in its own pool until it votes.
+        if operator_has_judging_hold(&transaction, &registration.record.provider_key)? {
+            return Err(SequencerStoreError::ProviderJudgingHold);
         }
         let live_orders: Vec<OrderSummary> = pool_order_summaries(
             &transaction,
@@ -2487,6 +2699,7 @@ impl SqliteSequencerStore {
                 .optional()?
                 .and_then(|key_holders| usize::try_from(key_holders).ok())
                 .and_then(CommitteeStage::for_key_holders),
+            held_for_judging: operator_has_judging_hold(&connection, &record.provider_key)?,
             fee_gauge: FeeGauge {
                 state: FeeGaugeState::NotObserved,
                 feerate_sat_per_vb: None,
@@ -2733,6 +2946,55 @@ fn pool_order_summaries(
         .collect()
 }
 
+fn operator_has_judging_hold(
+    connection: &Connection,
+    operator_key: &[u8; 32],
+) -> Result<bool, SequencerStoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_key_holder_holds WHERE operator_key=?1)",
+        params![operator_key.as_slice()],
+        |row| row.get(0),
+    )?)
+}
+
+fn judge_decision(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
+    let stored: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT decision FROM sequencer_judge_decisions WHERE pool_id=?1 AND order_id=?2",
+            params![pool_id.as_slice(), order_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .map(|bytes| SignedJudgeDecisionV1::decode(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+/// The stored signed votes of one round, in judge-key order.
+fn round_votes(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    round: u8,
+) -> Result<Vec<SignedJudgeVoteV1>, SequencerStoreError> {
+    let mut statement = connection.prepare(
+        "SELECT vote FROM sequencer_judge_votes WHERE pool_id=?1 AND order_id=?2 AND round=?3 ORDER BY judge_key",
+    )?;
+    let rows = statement
+        .query_map(
+            params![pool_id.as_slice(), order_id.as_slice(), i64::from(round)],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.iter()
+        .map(|bytes| SignedJudgeVoteV1::decode(bytes).map_err(Into::into))
+        .collect()
+}
+
 fn missed_judging_draws(
     connection: &Connection,
     payer_key: &[u8; 32],
@@ -2941,12 +3203,12 @@ fn write_judge_draw(
                 let digest: [u8; 32] = hash.finalize().into();
                 digest
             });
-            eligible.truncate(WORKING_OUTSIDE_JUDGES_PER_CASE);
+            eligible.truncate(outside_judges_per_case(context.stage));
             eligible
         }
     };
     let deadline = now
-        .checked_add(WORKING_JUDGE_ANSWER_WINDOW_SECONDS)
+        .checked_add(JUDGE_ANSWER_WINDOW_SECONDS)
         .ok_or(SequencerStoreError::IntegerRange)?;
     transaction.execute(
         "INSERT INTO sequencer_judge_draws(pool_id, order_id, round, step, entropy, opened_at, deadline) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",

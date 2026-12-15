@@ -246,6 +246,24 @@ pub const fn first_judge_step(
     }
 }
 
+/// How many outside judges are drawn for one case: three at stage two, five
+/// at stage three. Stage one draws none; its key holders judge.
+#[must_use]
+pub const fn outside_judges_per_case(stage: CommitteeStage) -> usize {
+    match stage {
+        CommitteeStage::One => 0,
+        CommitteeStage::Two => 3,
+        CommitteeStage::Three => 5,
+    }
+}
+
+/// Votes for the same outcome that decide a case: a strict majority of the
+/// judges asked. Two of three, three of five, five of nine.
+#[must_use]
+pub const fn votes_to_decide(panel_size: usize) -> usize {
+    panel_size / 2 + 1
+}
+
 /// The next step when the judges asked did not answer in time. Outside judges
 /// are redrawn once; after that the pool's key holders judge. `None` means the
 /// key holders themselves did not answer, which is a stalled case for the

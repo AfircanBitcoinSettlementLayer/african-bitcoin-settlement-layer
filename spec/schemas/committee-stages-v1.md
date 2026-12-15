@@ -14,6 +14,7 @@
 | Collateral per pool, fee reserve included | exactly 1,000,000 sats | exactly 2,000,000 sats | at least 2,000,000 sats, no maximum |
 | Wallet seats allowed | up to 1 | up to 1 | up to 2 |
 | Who judges a dispute | the pool's key holders | outside judges first, key holders as fallback | outside judges first, key holders as fallback |
+| Outside judges per case | none | 3 (2 decide) | 5 (3 decide) |
 
 Three, five and nine are the only valid committee sizes. Each provider has its own pool; one provider's collateral never covers another's orders. The existing capacity rules apply unchanged inside each pool: all open orders at most 50% of `NetBase`, one order at most 25%, one payer at most 25%.
 
@@ -47,11 +48,13 @@ From stage 2, judges are drawn from registered payers who hold no key to the poo
 
 Each missed draw is counted against the payer that skipped it. After 3 misses since it last served (working number), that payer's new orders are held until it serves on a case. Orders it already has open are never affected.
 
-Working numbers in the code: 5 outside judges per case, 12 hours to answer. Nobody is asked twice for the same case, and a payer affiliated with the pool's provider is never drawn. If fewer than five payers are eligible, the key holders judge.
+Agreed on 2026-12-15: three outside judges at stage 2 and five at stage 3, with a majority deciding; 12 hours for every round, because judges sit in different time zones; three missed draws hold a payer's new orders and voting once clears the count. Nobody is asked twice for the same case, and a payer affiliated with the pool's provider is never drawn. If fewer payers are eligible than the stage needs, the key holders judge.
 
-**How the draw is made.** When the sequencer first sees an appealed order it only notes the chain height. Once both of its Bitcoin nodes agree on a higher tip, that block's hash orders the eligible payers (`SHA256("ABSL/JUDGE-DRAW/1\0" || block_hash || pool_id || order_id || round || payer_key)`) and the first five are drawn. The block did not exist when the payer appealed, so neither party could pick the judges by timing the appeal.
+A round moves on when its 12 hours pass without a majority, not only when nobody answers. Votes and the signed decision are specified in `judge-vote-v1.md`.
 
-If the key holders themselves do not answer, there is nobody further to ask. The sequencer reports the case as stalled on every tick. What happens next is not decided.
+**How the draw is made.** When the sequencer first sees an appealed order it only notes the chain height. Once both of its Bitcoin nodes agree on a higher tip, that block's hash orders the eligible payers (`SHA256("ABSL/JUDGE-DRAW/1\0" || block_hash || pool_id || order_id || round || payer_key)`) and the first three or five are drawn. The block did not exist when the payer appealed, so neither party could pick the judges by timing the appeal.
+
+If the key holders themselves do not answer, there is nobody further to ask, and a default ruling would be paper: the refund needs those same key holders to sign. So the rule acts on them instead. A key holder that has not voted when the 12 hours pass has its own pool closed to new orders until it votes or the case is decided. Its round stays open for late votes, and the sequencer reports the case as stalled on every tick.
 
 ## 6. What is implemented
 
@@ -63,26 +66,26 @@ If the key holders themselves do not answer, there is nobody further to ask. The
 | The stage is published on `GET /v1/pools/{pool_id}/status` | Implemented |
 | Provider admission and network size | Implemented: signed `ABSL-PROVIDER/1` records, `POST /v1/providers`, and a count checked when a pool opens. See `committee-seat-v1.md` |
 | Seat composition enforced when a pool opens | Implemented: signed `ABSL-SEAT/1` records, checked before registration by every path; the daemon reads them from the pool file. Checked at opening only |
-| Outside-judge draw, time limit, redraw, fallback and missed-draw counting | Implemented in the sequencer store with a daemon tick; public at `GET /v1/pools/{pool_id}/orders/{order_id}/judging`. Mock nodes only |
+| Outside-judge draw (3 or 5), 12-hour rounds, redraw, fallback and missed-draw counting | Implemented in the sequencer store with a daemon tick; public at `GET /v1/pools/{pool_id}/orders/{order_id}/judging`. Mock nodes only |
 | Hold on new orders after 3 missed draws | Implemented at intent admission |
-| Judges' ballots and the decision | Not connected. The store only keeps the roll of who answered; no route accepts an answer, and no decision leaves the draw. This is the unbuilt case service |
+| Judges' votes and the decision | Implemented: signed `ABSL-JVOTE/1` votes at `POST /v1/pools/{pool_id}/orders/{order_id}/judging/votes`, a majority count, and a sequencer-signed `ABSL-JDECISION/1` published with its votes |
+| Hold on a key holder that ignores a case | Implemented: its own pools refuse new orders until it votes or the case is decided; shown as `held_for_judging` on the pool status |
+| Acting on a decision | Not connected. The order stays under appeal with its capacity reserved, and no refund transaction is built or authorized from the decision |
 | The stage-up transaction (top-up plus new keys) | Builder and checker implemented and tested. No signer or broadcaster; registering the new output as the pool is a manual step |
 
 ## What it proves and what it does not
 
 The verifier check shows that an active pool's collateral sits at the address for its claimed committee size and is within that stage's limits, by two nodes' agreement. The seat check shows that each committee key and a distinct admitted or registered operator key signed for each seat. It does not show that those operators are different people or independent of the provider; that rests on the registrar, which in the prototype is the sequencer key.
 
-The draw shows who was asked and by when. It uses the first block after the appeal was seen, with one confirmation. A miner, or a reorganisation, could influence that hash; the older dispute engine waits six confirmations and this draw does not yet.
+The draw shows who was asked and by when, and the decision shows which outcome a majority of them signed for. Nothing yet acts on that decision. It uses the first block after the appeal was seen, with one confirmation. A miner, or a reorganisation, could influence that hash; the older dispute engine waits six confirmations and this draw does not yet.
 
 A stage-1 committee is weaker than a full one: two colluding key holders plus the provider can move the collateral. The 1,000,000-sat pool size is the bound on that loss, and it is the reason the stage exists.
 
 ## Open items
 
-- The time limit for judges to answer (12 hours is a working number) and the number of judges per case (5 is a working number).
-- The missed-draw number (3 is a working number).
 - Wallet seats at stages 1 and 2 (1 is a working number; stage 3 is the agreed 2).
 - How committee members are chosen from the eligible operators.
-- What happens to a case when the key holders do not answer.
+- The open items of `judge-vote-v1.md`: the hold on wallet key holders, the gap between a judging majority and the signing threshold, and a tied committee.
 - Confirmations required of the block used for the draw.
 - A stage-up changes the collateral outpoint, so the pool ID changes. Whether a pool must have no open orders to move up, or how open orders carry over, is not decided and not enforced.
 - After a refund is paid from an active stage-1 or stage-2 pool, its collateral falls below the fixed size and the verifier refuses it until it is topped up. The top-up path is part of the unbuilt payout and rollover work.

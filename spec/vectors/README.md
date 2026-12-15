@@ -30,3 +30,4 @@ reproduce them before they count as conformance evidence.
 - `relay-access-v1/`: self-generated signed relay-access request.
 - `payer-block-v1/`: self-generated provider-signed payer block.
 - `committee-seat-v1/`: self-generated provider admission and committee seat.
+- `judge-vote-v1/`: self-generated judge votes and the decision that commits to them.
