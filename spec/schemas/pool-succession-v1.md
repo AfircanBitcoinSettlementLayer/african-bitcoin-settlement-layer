@@ -56,7 +56,7 @@ A store test follows one pool through a refund, a short successor, a top-up and 
 
 Not built or not decided:
 
-- **One refund at a time per pool.** Two refunds open together both spend the same collateral output, so only one can confirm; the other must be rebuilt against the successor, and nothing does that yet. Combining refunds into one transaction per round is the next piece.
+- **A refund that becomes ready while another is out waits** for the successor, then for a new 144-block round against it (`refund-payout-v1.md`). Nothing shortens that wait.
 - **Signing the top-up.** It needs the provider and the committee. The transaction can be built and checked; collecting those signatures is manual.
 - **The order limit does not grow back** as the inherited orders close. It is recomputed only at the next succession.
 - **Stage-up** is not yet a succession reason.

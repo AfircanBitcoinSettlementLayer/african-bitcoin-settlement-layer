@@ -522,7 +522,7 @@ fn advance_judging(
     // Decided refunds: put them out for signing, and hold key holders who
     // have not signed one whose time has passed.
     let refunds_opened = store
-        .open_due_refund_signing(requests, now)
+        .open_due_refund_signing(requests, tip_height, now)
         .map_err(|_| "refund_signing_not_opened")?;
     let refunds_overdue = store
         .advance_all_due_refund_signing(now)
@@ -1167,6 +1167,11 @@ fn refund_signing_json(signing: &RefundSigning) -> serde_json::Value {
         "complete": signing.complete,
         "signed_transaction_hex": signing.signed_transaction.as_deref().map(encode_hex),
         "txid": encode_hex(&signing.txid.iter().rev().copied().collect::<Vec<_>>()),
+        "orders": signing
+            .batch_orders
+            .iter()
+            .map(|(pool, order)| json!({"pool_id": encode_hex(pool), "order_id": encode_hex(order)}))
+            .collect::<Vec<_>>(),
         "broadcast_at": signing.broadcast_at,
         "paid_at": signing.paid_at,
     })

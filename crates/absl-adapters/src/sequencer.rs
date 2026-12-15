@@ -63,6 +63,9 @@ pub const JUDGE_ANSWER_WINDOW_SECONDS: u64 = 12 * 60 * 60;
 pub const REFUND_SIGNING_WINDOW_SECONDS: u64 = 12 * 60 * 60;
 /// Working number: the smallest output a refund transaction may create.
 pub const WORKING_REFUND_MINIMUM_OUTPUT_SATS: u64 = 546;
+/// Refunds that become ready within this many blocks of the first one are
+/// paid by one transaction. It is also the quiet period before a payout.
+pub const REFUND_ROUND_BLOCKS: u32 = 144;
 const JUDGE_DRAW_DOMAIN: &[u8] = b"ABSL/JUDGE-DRAW/1\0";
 /// A fee reading older than this is treated as unknown, and new orders stop.
 pub const FEE_OBSERVATION_MAX_AGE_SECONDS: u64 = 3_600;
@@ -222,16 +225,21 @@ CREATE TABLE IF NOT EXISTS sequencer_refund_signing (
     overdue INTEGER NOT NULL DEFAULT 0 CHECK(overdue IN (0, 1)),
     complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0, 1)),
     txid BLOB NOT NULL CHECK(length(txid) = 32),
+    source_txid BLOB NOT NULL CHECK(length(source_txid) = 32),
+    source_vout INTEGER NOT NULL CHECK(source_vout >= 0),
     broadcast_at INTEGER CHECK(broadcast_at IS NULL OR broadcast_at > 0),
     paid_at INTEGER CHECK(paid_at IS NULL OR paid_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sequencer_refund_signatures (
-    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
-    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+CREATE TABLE IF NOT EXISTS sequencer_refund_tx_signatures (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
     committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
     signature BLOB NOT NULL CHECK(length(signature) = 64),
-    PRIMARY KEY (pool_id, order_id, committee_key)
+    PRIMARY KEY (txid, committee_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_refund_rounds (
+    collateral_pool_id BLOB PRIMARY KEY CHECK(length(collateral_pool_id) = 32),
+    first_seen_height INTEGER NOT NULL CHECK(first_seen_height >= 0)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_judging_duty (
     payer_key BLOB PRIMARY KEY CHECK(length(payer_key) = 32),
@@ -338,6 +346,7 @@ pub enum SequencerStoreError {
     RefundDestinationMissing,
     InvalidRefundDestination,
     RefundSigningAlreadyOpen,
+    RefundAlreadyInFlight,
     RefundSigningNotOpen,
     InvalidRefundSignature,
     CollateralRequestMismatch,
@@ -466,6 +475,9 @@ impl std::fmt::Display for SequencerStoreError {
             Self::RefundSigningAlreadyOpen => {
                 f.write_str("the refund transaction for this order is already out for signing")
             }
+            Self::RefundAlreadyInFlight => f.write_str(
+                "a refund transaction already spends this collateral output; later refunds wait for its successor",
+            ),
             Self::RefundSigningNotOpen => {
                 f.write_str("no refund transaction is out for signing for this order")
             }
@@ -707,6 +719,8 @@ pub struct RefundSigning {
     pub signed_transaction: Option<Vec<u8>>,
     /// The refund transaction's id. Signatures do not change it.
     pub txid: [u8; 32],
+    /// Every order this transaction refunds, as (pool, order).
+    pub batch_orders: Vec<(PoolId, [u8; 32])>,
     /// When this sequencer handed the transaction to its Bitcoin nodes.
     pub broadcast_at: Option<u64>,
     /// When both nodes showed it confirmed deeply enough and the order was
@@ -1555,20 +1569,43 @@ impl SqliteSequencerStore {
         Ok(())
     }
 
-    /// Build the refund transaction for a decided order and put it out for
-    /// the key holders' signatures.
-    ///
-    /// `request` must describe the registered pool's active collateral as one
-    /// output. The transaction is the committee-only spend of that output: it
-    /// pays the order's full principal to the payer's committed refund script
-    /// and returns the rest, less the miner fee, to the same collateral
-    /// script. The fee comes out of the collateral's fee reserve, never out
-    /// of the refund.
+    /// Build the refund transaction for one decided order and put it out for
+    /// the key holders' signatures. See [`Self::open_refund_batch`].
     pub fn open_refund_signing(
         &self,
         pool_id: PoolId,
         request: &crate::bitcoin::PoolCollateralRequest,
         order_id: [u8; 32],
+        miner_fee_sats: u64,
+        minimum_output_sats: u64,
+        now: u64,
+    ) -> Result<RefundSigning, SequencerStoreError> {
+        self.open_refund_batch(
+            request,
+            &[(pool_id, order_id)],
+            miner_fee_sats,
+            minimum_output_sats,
+            now,
+        )
+    }
+
+    /// Build one refund transaction for several decided orders and put it out
+    /// for the key holders' signatures.
+    ///
+    /// `request` must describe, as one output, the collateral that backs
+    /// every listed order today: the registered pool at the end of each
+    /// order's chain of successors. The transaction is the committee-only
+    /// spend of that output. It pays each order's full principal to that
+    /// payer's committed refund script, in order of order ID, and returns the
+    /// rest, less the miner fee, to the same collateral script. The fee comes
+    /// out of the collateral's fee reserve, never out of a refund.
+    ///
+    /// Only one refund transaction may be out per collateral output: a second
+    /// would spend the same coins and could never confirm.
+    pub fn open_refund_batch(
+        &self,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        orders: &[(PoolId, [u8; 32])],
         miner_fee_sats: u64,
         minimum_output_sats: u64,
         now: u64,
@@ -1581,54 +1618,76 @@ impl SqliteSequencerStore {
                 committee_spend_sighash,
             },
         };
+        use absl_engine::capacity::PAYOUT_SIZE_MODEL_V1;
         use miniscript::bitcoin::{
             OutPoint, ScriptBuf, Txid, consensus::encode::serialize, hashes::Hash,
         };
 
+        let Some(&(first_pool, first_order)) = orders.first() else {
+            return Err(SequencerStoreError::RefundNotDecided);
+        };
+        if orders.len() as u64 > PAYOUT_SIZE_MODEL_V1.max_claims_per_payout {
+            return Err(SequencerStoreError::RefundTransaction(
+                crate::bitcoin_tx::FixedPayoutError::InvalidRequest,
+            ));
+        }
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The order's pool may have been retired by an earlier refund or
-        // top-up. The refund is paid from wherever its collateral is now.
-        let collateral_pool = collateral_head(&transaction, pool_id)?;
-        if request.pool_id != collateral_pool {
-            return Err(SequencerStoreError::CollateralRequestMismatch);
-        }
-        let decision = judge_decision(&transaction, pool_id, order_id)?
-            .filter(|decision| decision.record.outcome == JudgeOutcome::Refund)
-            .ok_or(SequencerStoreError::RefundNotDecided)?;
-        let open: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2)",
-            params![pool_id.as_slice(), order_id.as_slice()],
-            |row| row.get(0),
-        )?;
-        if open {
-            return Err(SequencerStoreError::RefundSigningAlreadyOpen);
-        }
-        let destination: Vec<u8> = transaction
-            .query_row(
-                "SELECT script_pubkey FROM sequencer_refund_destinations WHERE pool_id=?1 AND order_id=?2",
+        let collateral_pool = request.pool_id;
+        let mut claims = Vec::with_capacity(orders.len());
+        let mut chain = None;
+        for &(pool_id, order_id) in orders {
+            // The order's pool may have been retired by an earlier refund or
+            // top-up. The refund is paid from wherever its collateral is now.
+            if collateral_head(&transaction, pool_id)? != collateral_pool {
+                return Err(SequencerStoreError::CollateralRequestMismatch);
+            }
+            let decision = judge_decision(&transaction, pool_id, order_id)?
+                .filter(|decision| decision.record.outcome == JudgeOutcome::Refund)
+                .ok_or(SequencerStoreError::RefundNotDecided)?;
+            chain = Some(decision.record.chain_genesis_hash);
+            let open: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2)",
                 params![pool_id.as_slice(), order_id.as_slice()],
                 |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(SequencerStoreError::RefundDestinationMissing)?;
-        let context = judging_context(&transaction, pool_id, order_id)?;
+            )?;
+            if open {
+                return Err(SequencerStoreError::RefundSigningAlreadyOpen);
+            }
+            let destination: Vec<u8> = transaction
+                .query_row(
+                    "SELECT script_pubkey FROM sequencer_refund_destinations WHERE pool_id=?1 AND order_id=?2",
+                    params![pool_id.as_slice(), order_id.as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(SequencerStoreError::RefundDestinationMissing)?;
+            let principal: i64 = transaction.query_row(
+                "SELECT sats_amount FROM sequencer_queue WHERE pool_id=?1 AND order_id=?2 AND status=1",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| row.get(0),
+            )?;
+            let refund_sats = absl_engine::dispute::refund_award_sats(positive(principal)?, 0)
+                .map_err(|_| SequencerStoreError::IntegerRange)?;
+            claims.push((
+                pool_id,
+                ClaimantPayoutV1 {
+                    order_id,
+                    script_pubkey: ScriptBuf::from_bytes(destination),
+                    principal_sats: refund_sats,
+                },
+            ));
+        }
+        let context = judging_context(&transaction, first_pool, first_order)?;
         let registration: Vec<u8> = transaction.query_row(
             "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
             params![collateral_pool.as_slice()],
             |row| row.get(0),
         )?;
         let registration = SignedPoolRegistrationV1::decode(&registration)?.record;
-        let principal: i64 = transaction.query_row(
-            "SELECT sats_amount FROM sequencer_queue WHERE pool_id=?1 AND order_id=?2 AND status=1",
-            params![pool_id.as_slice(), order_id.as_slice()],
-            |row| row.get(0),
-        )?;
-        let refund_sats = absl_engine::dispute::refund_award_sats(positive(principal)?, 0)
-            .map_err(|_| SequencerStoreError::IntegerRange)?;
 
         // Rebuild the collateral script from the key profile instead of
         // trusting a supplied one, and require it to be the registered policy.
@@ -1650,9 +1709,13 @@ impl SqliteSequencerStore {
             )
             .ok()
                 != Some(registration.outpoint_set_commitment)
-            || decision.record.chain_genesis_hash != registration.chain_genesis_hash
+            || chain != Some(registration.chain_genesis_hash)
         {
             return Err(SequencerStoreError::CollateralRequestMismatch);
+        }
+        let source = request.outpoints[0];
+        if refund_spends_output(&transaction, &source)? {
+            return Err(SequencerStoreError::RefundAlreadyInFlight);
         }
         let collateral_script = ScriptBuf::from_bytes(
             decode_hex_bytes(&descriptors.c.script_pubkey_hex)
@@ -1666,16 +1729,12 @@ impl SqliteSequencerStore {
             .ok_or(SequencerStoreError::CollateralRequestMismatch)?;
         let payout = build_p1_refund_transaction_v1(&FixedPayoutRequestV1 {
             source_outpoint: OutPoint {
-                txid: Txid::from_byte_array(request.outpoints[0].txid),
-                vout: request.outpoints[0].vout,
+                txid: Txid::from_byte_array(source.txid),
+                vout: source.vout,
             },
             source_value_sats: registration.collateral_sats,
             successor_script_pubkey: collateral_script.clone(),
-            claims: vec![ClaimantPayoutV1 {
-                order_id,
-                script_pubkey: ScriptBuf::from_bytes(destination),
-                principal_sats: refund_sats,
-            }],
+            claims: claims.iter().map(|(_, claim)| claim.clone()).collect(),
             miner_fee_sats,
             minimum_output_sats,
         })
@@ -1690,38 +1749,32 @@ impl SqliteSequencerStore {
         let deadline = now
             .checked_add(REFUND_SIGNING_WINDOW_SECONDS)
             .ok_or(SequencerStoreError::IntegerRange)?;
-        let signing = RefundSigning {
-            raw_transaction: serialize(&payout),
-            sighash,
-            refund_sats,
-            miner_fee_sats,
-            signatures_needed: context.stage.rules().threshold,
-            opened_at: now,
-            deadline,
-            signatures: Vec::new(),
-            complete: false,
-            signed_transaction: None,
-            txid: payout.compute_txid().to_byte_array(),
-            broadcast_at: None,
-            paid_at: None,
-        };
-        transaction.execute(
-            "INSERT INTO sequencer_refund_signing(pool_id, order_id, raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, leaf_script_hex, control_block_hex, txid) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                pool_id.as_slice(),
-                order_id.as_slice(),
-                signing.raw_transaction.as_slice(),
-                sighash.as_slice(),
-                to_i64(refund_sats)?,
-                to_i64(miner_fee_sats)?,
-                signing.signatures_needed as i64,
-                to_i64(now)?,
-                to_i64(deadline)?,
-                leaf.script_hex.as_str(),
-                leaf.control_block_hex.as_str(),
-                signing.txid.as_slice()
-            ],
-        )?;
+        let raw_transaction = serialize(&payout);
+        let txid = payout.compute_txid().to_byte_array();
+        let signatures_needed = context.stage.rules().threshold;
+        for (pool_id, claim) in &claims {
+            transaction.execute(
+                "INSERT INTO sequencer_refund_signing(pool_id, order_id, raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, leaf_script_hex, control_block_hex, txid, source_txid, source_vout) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    pool_id.as_slice(),
+                    claim.order_id.as_slice(),
+                    raw_transaction.as_slice(),
+                    sighash.as_slice(),
+                    to_i64(claim.principal_sats)?,
+                    to_i64(miner_fee_sats)?,
+                    signatures_needed as i64,
+                    to_i64(now)?,
+                    to_i64(deadline)?,
+                    leaf.script_hex.as_str(),
+                    leaf.control_block_hex.as_str(),
+                    txid.as_slice(),
+                    source.txid.as_slice(),
+                    i64::from(source.vout)
+                ],
+            )?;
+        }
+        let signing = refund_signing(&transaction, first_pool, first_order)?
+            .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
         transaction.commit()?;
         Ok(signing)
     }
@@ -1742,8 +1795,9 @@ impl SqliteSequencerStore {
     /// Record one key holder's signature on a refund transaction. It must be
     /// a valid BIP340 signature by one of the pool's committee keys over the
     /// transaction's signature hash, so every signature held here can go into
-    /// the Bitcoin witness as it is. Once enough are held the refund is ready
-    /// to broadcast and nobody is held for it any more. A late signature is
+    /// the Bitcoin witness as it is. One signature covers every order the
+    /// transaction refunds. Once enough are held the refund is ready to
+    /// broadcast and nobody is held for it any more. A late signature is
     /// accepted and lifts that key holder's hold.
     pub fn submit_refund_signature(
         &self,
@@ -1783,32 +1837,43 @@ impl SqliteSequencerStore {
             return Err(SequencerStoreError::InvalidRefundSignature);
         }
         transaction.execute(
-            "INSERT INTO sequencer_refund_signatures(pool_id, order_id, committee_key, signature) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(pool_id, order_id, committee_key) DO NOTHING",
+            "INSERT INTO sequencer_refund_tx_signatures(txid, committee_key, signature) VALUES(?1, ?2, ?3) ON CONFLICT(txid, committee_key) DO NOTHING",
             params![
-                pool_id.as_slice(),
-                order_id.as_slice(),
+                signing.txid.as_slice(),
                 committee_key.as_slice(),
                 signature.as_slice()
             ],
         )?;
-        transaction.execute(
-            "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2 AND operator_key=?3",
-            params![pool_id.as_slice(), order_id.as_slice(), operator.as_slice()],
-        )?;
         let held: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM sequencer_refund_signatures WHERE pool_id=?1 AND order_id=?2",
-            params![pool_id.as_slice(), order_id.as_slice()],
+            "SELECT COUNT(*) FROM sequencer_refund_tx_signatures WHERE txid=?1",
+            params![signing.txid.as_slice()],
             |row| row.get(0),
         )?;
-        if usize::try_from(held).unwrap_or(0) >= signing.signatures_needed {
+        let complete = usize::try_from(held).unwrap_or(0) >= signing.signatures_needed;
+        if complete {
             transaction.execute(
-                "UPDATE sequencer_refund_signing SET complete=1 WHERE pool_id=?1 AND order_id=?2",
-                params![pool_id.as_slice(), order_id.as_slice()],
+                "UPDATE sequencer_refund_signing SET complete=1 WHERE txid=?1",
+                params![signing.txid.as_slice()],
             )?;
-            transaction.execute(
-                "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2",
-                params![pool_id.as_slice(), order_id.as_slice()],
-            )?;
+        }
+        // This key holder is no longer held for any order in the transaction;
+        // once it is fully signed, nobody is.
+        for (batch_pool, batch_order) in &signing.batch_orders {
+            if complete {
+                transaction.execute(
+                    "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2",
+                    params![batch_pool.as_slice(), batch_order.as_slice()],
+                )?;
+            } else {
+                transaction.execute(
+                    "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2 AND operator_key=?3",
+                    params![
+                        batch_pool.as_slice(),
+                        batch_order.as_slice(),
+                        operator.as_slice()
+                    ],
+                )?;
+            }
         }
         let updated = refund_signing(&transaction, pool_id, order_id)?
             .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
@@ -2103,7 +2168,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let updated = connection.execute(
-            "UPDATE sequencer_refund_signing SET broadcast_at=COALESCE(broadcast_at, ?3) WHERE pool_id=?1 AND order_id=?2 AND complete=1",
+            "UPDATE sequencer_refund_signing SET broadcast_at=COALESCE(broadcast_at, ?3) WHERE complete=1 AND txid=(SELECT txid FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2)",
             params![pool_id.as_slice(), order_id.as_slice(), to_i64(now)?],
         )?;
         if updated == 0 {
@@ -2182,33 +2247,33 @@ impl SqliteSequencerStore {
         Ok(true)
     }
 
-    /// Put on hold every key holder that has not signed a refund whose
-    /// signing time has passed without enough signatures. This is the binding
-    /// part of a ruling: it applies to a key holder whichever way it voted.
-    /// Returns how many refunds are overdue.
+    /// Put on hold every key holder that has not signed a refund transaction
+    /// whose signing time has passed without enough signatures. This is the
+    /// binding part of a ruling: it applies to a key holder whichever way it
+    /// voted. Returns how many orders are waiting on an overdue transaction.
     pub fn advance_all_due_refund_signing(&self, now: u64) -> Result<usize, SequencerStoreError> {
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let due: Vec<(Vec<u8>, Vec<u8>, i64)> = {
+        let due: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, i64)> = {
             let mut statement = transaction.prepare(
-                "SELECT pool_id, order_id, overdue FROM sequencer_refund_signing WHERE complete=0 AND deadline < ?1",
+                "SELECT pool_id, order_id, txid, overdue FROM sequencer_refund_signing WHERE complete=0 AND deadline < ?1",
             )?;
             statement
                 .query_map(params![to_i64(now)?], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for (pool, order, overdue) in &due {
+        for (pool, order, txid, overdue) in &due {
             if *overdue != 0 {
                 continue;
             }
             transaction.execute(
-                "INSERT OR IGNORE INTO sequencer_key_holder_holds(pool_id, order_id, operator_key) SELECT s.pool_id, ?2, s.operator_key FROM sequencer_committee_seats s WHERE s.pool_id=?1 AND NOT EXISTS(SELECT 1 FROM sequencer_refund_signatures g WHERE g.pool_id=s.pool_id AND g.order_id=?2 AND g.committee_key=s.committee_key)",
-                params![pool.as_slice(), order.as_slice()],
+                "INSERT OR IGNORE INTO sequencer_key_holder_holds(pool_id, order_id, operator_key) SELECT s.pool_id, ?2, s.operator_key FROM sequencer_committee_seats s WHERE s.pool_id=?1 AND NOT EXISTS(SELECT 1 FROM sequencer_refund_tx_signatures g WHERE g.txid=?3 AND g.committee_key=s.committee_key)",
+                params![pool.as_slice(), order.as_slice(), txid.as_slice()],
             )?;
             transaction.execute(
                 "UPDATE sequencer_refund_signing SET overdue=1 WHERE pool_id=?1 AND order_id=?2",
@@ -2219,23 +2284,40 @@ impl SqliteSequencerStore {
         Ok(due.len())
     }
 
-    /// Put every decided refund that has a destination, and whose pool is in
-    /// `requests`, out for signing. The fee is the refund transaction's size
-    /// at twice the last observed feerate, at most the 100 sat/vB ceiling the
-    /// fee reserve is sized for; with no reading, the ceiling is used.
-    /// Returns how many were opened.
+    /// Put decided refunds out for signing, one transaction per collateral
+    /// output per round.
+    ///
+    /// A refund is ready when its order has a refund decision and the payer
+    /// has revealed the destination. When the first ready refund for a
+    /// collateral output is seen, the chain height is noted and a round of
+    /// [`REFUND_ROUND_BLOCKS`] begins. Every refund that becomes ready during
+    /// the round joins it. When the round ends they are all paid by one
+    /// transaction. This is also the quiet period before a payout.
+    ///
+    /// Nothing is opened for a collateral output that a refund transaction
+    /// already spends; later refunds wait for its successor pool. Pools not
+    /// in `requests` are skipped. The fee is the transaction's size at twice
+    /// the last observed feerate, at most the 100 sat/vB ceiling the fee
+    /// reserve is sized for; with no reading, the ceiling is used. Returns
+    /// how many transactions were opened.
     pub fn open_due_refund_signing(
         &self,
         requests: &[crate::bitcoin::PoolCollateralRequest],
+        tip_height: u32,
         now: u64,
     ) -> Result<usize, SequencerStoreError> {
-        let due: Vec<(PoolId, [u8; 32], usize, Option<u64>)> = {
+        use absl_engine::capacity::PAYOUT_SIZE_MODEL_V1;
+        // Ready refunds grouped by the pool that holds their collateral now.
+        let mut ready: std::collections::BTreeMap<PoolId, Vec<(PoolId, [u8; 32], usize)>> =
+            std::collections::BTreeMap::new();
+        let mut rounds_ended: Vec<(PoolId, Option<u64>)> = Vec::new();
+        {
             let connection = self
                 .connection
                 .lock()
                 .map_err(|_| SequencerStoreError::LockPoisoned)?;
             let mut statement = connection.prepare(
-                "SELECT d.pool_id, d.order_id, d.decision, length(r.script_pubkey) FROM sequencer_judge_decisions d JOIN sequencer_refund_destinations r ON r.pool_id=d.pool_id AND r.order_id=d.order_id WHERE NOT EXISTS(SELECT 1 FROM sequencer_refund_signing s WHERE s.pool_id=d.pool_id AND s.order_id=d.order_id)",
+                "SELECT d.pool_id, d.order_id, d.decision, length(r.script_pubkey) FROM sequencer_judge_decisions d JOIN sequencer_refund_destinations r ON r.pool_id=d.pool_id AND r.order_id=d.order_id WHERE NOT EXISTS(SELECT 1 FROM sequencer_refund_signing s WHERE s.pool_id=d.pool_id AND s.order_id=d.order_id) ORDER BY d.pool_id, d.order_id",
             )?;
             let rows = statement
                 .query_map([], |row| {
@@ -2248,37 +2330,79 @@ impl SqliteSequencerStore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(statement);
-            let mut due = Vec::new();
             for (pool, order, decision, script_len) in rows {
-                let decision = SignedJudgeDecisionV1::decode(&decision)?.record;
-                if decision.outcome != JudgeOutcome::Refund {
+                if SignedJudgeDecisionV1::decode(&decision)?.record.outcome != JudgeOutcome::Refund
+                {
                     continue;
                 }
-                let feerate: Option<i64> = connection
+                let pool_id = fixed::<32>(&pool, "pool id")?;
+                ready
+                    .entry(collateral_head(&connection, pool_id)?)
+                    .or_default()
+                    .push((
+                        pool_id,
+                        fixed::<32>(&order, "order id")?,
+                        usize::try_from(script_len)
+                            .map_err(|_| SequencerStoreError::IntegerRange)?,
+                    ));
+            }
+            for collateral_pool in ready.keys() {
+                let Some(request) = requests
+                    .iter()
+                    .find(|request| request.pool_id == *collateral_pool)
+                else {
+                    continue;
+                };
+                let [source] = request.outpoints.as_slice() else {
+                    continue;
+                };
+                if refund_spends_output(&connection, source)? {
+                    continue;
+                }
+                let started: Option<i64> = connection
                     .query_row(
-                        "SELECT feerate_sat_per_vb FROM chain_fee_observations WHERE genesis_hash = ?1",
-                        params![decision.chain_genesis_hash.as_slice()],
+                        "SELECT first_seen_height FROM sequencer_refund_rounds WHERE collateral_pool_id=?1",
+                        params![collateral_pool.as_slice()],
                         |row| row.get(0),
                     )
                     .optional()?;
-                due.push((
-                    fixed::<32>(&pool, "pool id")?,
-                    fixed::<32>(&order, "order id")?,
-                    usize::try_from(script_len).map_err(|_| SequencerStoreError::IntegerRange)?,
-                    feerate.map(positive).transpose()?,
-                ));
+                match started {
+                    None => {
+                        connection.execute(
+                            "INSERT INTO sequencer_refund_rounds(collateral_pool_id, first_seen_height) VALUES(?1, ?2)",
+                            params![collateral_pool.as_slice(), i64::from(tip_height)],
+                        )?;
+                    }
+                    Some(height)
+                        if i64::from(tip_height) >= height + i64::from(REFUND_ROUND_BLOCKS) =>
+                    {
+                        let feerate: Option<i64> = connection
+                            .query_row(
+                                "SELECT feerate_sat_per_vb FROM chain_fee_observations WHERE genesis_hash = ?1",
+                                params![request.chain_genesis_hash.as_slice()],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        rounds_ended.push((*collateral_pool, feerate.map(positive).transpose()?));
+                    }
+                    Some(_) => {}
+                }
             }
-            due
-        };
+        }
         let mut opened = 0;
-        for (pool_id, order_id, script_len, observed) in due {
-            let collateral_pool = self.collateral_pool(pool_id)?;
+        for (collateral_pool, observed) in rounds_ended {
             let Some(request) = requests
                 .iter()
                 .find(|request| request.pool_id == collateral_pool)
             else {
                 continue;
             };
+            let batch: Vec<_> = ready[&collateral_pool]
+                .iter()
+                .take(usize::try_from(PAYOUT_SIZE_MODEL_V1.max_claims_per_payout).unwrap_or(1))
+                .copied()
+                .collect();
+            let script_lens: Vec<usize> = batch.iter().map(|(_, _, length)| *length).collect();
             let Some(vbytes) = request
                 .key_profile
                 .clone()
@@ -2294,7 +2418,7 @@ impl SqliteSequencerStore {
                 .and_then(|descriptors| {
                     crate::bitcoin_tx::committee_payout_vbytes(
                         descriptors.c.leaves.first()?,
-                        &[script_len],
+                        &script_lens,
                     )
                 })
             else {
@@ -2303,17 +2427,33 @@ impl SqliteSequencerStore {
             let feerate = observed
                 .map_or(FEE_CEILING_SAT_PER_VB, |rate| rate.saturating_mul(2))
                 .clamp(1, FEE_CEILING_SAT_PER_VB);
-            match self.open_refund_signing(
-                pool_id,
+            let orders: Vec<(PoolId, [u8; 32])> = batch
+                .iter()
+                .map(|(pool, order, _)| (*pool, *order))
+                .collect();
+            match self.open_refund_batch(
                 request,
-                order_id,
+                &orders,
                 vbytes.saturating_mul(feerate),
                 WORKING_REFUND_MINIMUM_OUTPUT_SATS,
                 now,
             ) {
-                Ok(_) => opened += 1,
+                Ok(_) => {
+                    opened += 1;
+                    // The round is over. Refunds that become ready later
+                    // start a new one against the successor collateral.
+                    let connection = self
+                        .connection
+                        .lock()
+                        .map_err(|_| SequencerStoreError::LockPoisoned)?;
+                    connection.execute(
+                        "DELETE FROM sequencer_refund_rounds WHERE collateral_pool_id=?1",
+                        params![collateral_pool.as_slice()],
+                    )?;
+                }
                 Err(
                     SequencerStoreError::RefundSigningAlreadyOpen
+                    | SequencerStoreError::RefundAlreadyInFlight
                     | SequencerStoreError::CollateralRequestMismatch
                     | SequencerStoreError::RefundTransaction(_),
                 ) => {}
@@ -4152,11 +4292,28 @@ fn refund_signing(
     else {
         return Ok(None);
     };
+    let mut members = connection.prepare(
+        "SELECT pool_id, order_id FROM sequencer_refund_signing WHERE txid=?1 ORDER BY order_id, pool_id",
+    )?;
+    let batch_orders = members
+        .query_map(params![txid.as_slice()], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .map(|(pool, order)| {
+            Ok((
+                fixed::<32>(pool, "pool id")?,
+                fixed::<32>(order, "order id")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, SequencerStoreError>>()?;
+    drop(members);
     let mut statement = connection.prepare(
-        "SELECT committee_key, signature FROM sequencer_refund_signatures WHERE pool_id=?1 AND order_id=?2 ORDER BY committee_key",
+        "SELECT committee_key, signature FROM sequencer_refund_tx_signatures WHERE txid=?1 ORDER BY committee_key",
     )?;
     let signatures = statement
-        .query_map(params![pool_id.as_slice(), order_id.as_slice()], |row| {
+        .query_map(params![txid.as_slice()], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?
@@ -4199,6 +4356,7 @@ fn refund_signing(
         complete: complete != 0,
         signed_transaction,
         txid: fixed::<32>(&txid, "refund txid")?,
+        batch_orders,
         broadcast_at: broadcast_at.map(positive).transpose()?,
         paid_at: paid_at.map(positive).transpose()?,
     }))
@@ -4272,6 +4430,18 @@ fn pool_below_stage_size(
         .and_then(|key_holders| usize::try_from(key_holders).ok())
         .and_then(CommitteeStage::for_key_holders)
         .is_some_and(|stage| record.collateral_sats < stage.rules().min_collateral_sats))
+}
+
+/// True when a refund transaction, paid or not, already spends this output.
+fn refund_spends_output(
+    connection: &Connection,
+    outpoint: &absl_protocol::pool_registration::PoolOutPointV1,
+) -> Result<bool, SequencerStoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_refund_signing WHERE source_txid=?1 AND source_vout=?2)",
+        params![outpoint.txid.as_slice(), i64::from(outpoint.vout)],
+        |row| row.get(0),
+    )?)
 }
 
 fn operator_has_judging_hold(

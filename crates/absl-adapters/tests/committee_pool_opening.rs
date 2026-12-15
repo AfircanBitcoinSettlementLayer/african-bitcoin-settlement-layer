@@ -380,6 +380,38 @@ impl Fixture {
         .unwrap()
     }
 
+    /// Order 61 is ruled a refund and put out for signing by the round rule
+    /// with no fee reading. Returns the miner fee of that one-refund
+    /// transaction.
+    fn pay_refund_at_ceiling(&self, pool_id: [u8; 32], now: u64) -> u64 {
+        self.store
+            .open_judging(pool_id, [61; 32], [61; 32], now)
+            .unwrap();
+        for judge in [31, 32, 33, 34] {
+            self.vote(pool_id, 61, judge, JudgeOutcome::Refund, now + 10)
+                .unwrap();
+        }
+        self.store
+            .record_refund_destination(
+                &self.intent(pool_id, PAYER, 61, 100),
+                REFUND_SALT,
+                &refund_script(),
+            )
+            .unwrap();
+        let requests = [request(5).0];
+        self.store
+            .open_due_refund_signing(&requests, 1_000, now + 20)
+            .unwrap();
+        self.store
+            .open_due_refund_signing(&requests, 1_144, now + 20)
+            .unwrap();
+        self.store
+            .refund_signing(pool_id, [61; 32])
+            .unwrap()
+            .unwrap()
+            .miner_fee_sats
+    }
+
     /// Judge order `order` for a refund with four of the five key holders,
     /// then build, fully sign and mark as paid its refund transaction, taken
     /// from the collateral described by `collateral`. Returns the signed
@@ -1814,11 +1846,11 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
     );
 
     let requests = [request(5).0];
-    // No destination yet: nothing to open.
+    // No destination yet: nothing is ready, so no round begins.
     assert_eq!(
         fixture
             .store
-            .open_due_refund_signing(&requests, opened + 30)
+            .open_due_refund_signing(&requests, 1_000, opened + 30)
             .unwrap(),
         0
     );
@@ -1834,7 +1866,7 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
     assert_eq!(
         fixture
             .store
-            .open_due_refund_signing(&[], opened + 30)
+            .open_due_refund_signing(&[], 1_000, opened + 30)
             .unwrap(),
         0
     );
@@ -1843,10 +1875,28 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
         .store
         .record_feerate(CHAIN, 10, 1_000, opened + 25)
         .unwrap();
+    // The refund is ready at height 1,000: a round of 144 blocks begins, and
+    // nothing is signed before it ends.
+    for tip in [1_000, 1_001, 1_143] {
+        assert_eq!(
+            fixture
+                .store
+                .open_due_refund_signing(&requests, tip, opened + 30)
+                .unwrap(),
+            0
+        );
+    }
+    assert!(
+        fixture
+            .store
+            .refund_signing(pool_id, [61; 32])
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         fixture
             .store
-            .open_due_refund_signing(&requests, opened + 30)
+            .open_due_refund_signing(&requests, 1_144, opened + 30)
             .unwrap(),
         1
     );
@@ -1859,11 +1909,12 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
     let vbytes = signing.miner_fee_sats / 20;
     assert!((150..400).contains(&vbytes), "{vbytes} vbytes");
     assert_eq!(signing.refund_sats, 1_000);
+    assert_eq!(signing.batch_orders, vec![(pool_id, [61; 32])]);
     // Opened once only.
     assert_eq!(
         fixture
             .store
-            .open_due_refund_signing(&requests, opened + 40)
+            .open_due_refund_signing(&requests, 1_300, opened + 40)
             .unwrap(),
         0
     );
@@ -2455,4 +2506,201 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     );
     assert_eq!(second_refund.output[0].value.to_sat(), 1_000);
     assert_eq!(second_refund.output[1].value.to_sat(), 2_000_000 - 21_000);
+}
+
+#[test]
+fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
+    use JudgeOutcome::Refund;
+    use absl_adapters::sequencer::{REFUND_ROUND_BLOCKS, SuccessionReason};
+    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+
+    assert_eq!(REFUND_ROUND_BLOCKS, 144);
+    // Three disputed orders in one stage-two pool, each ruled a refund.
+    let (fixture, pool_id) = stage_two("refund-round");
+    let mut appealed_at = 0;
+    for (index, order) in [61_u8, 62, 63].into_iter().enumerate() {
+        appealed_at = fixture.appealed_order(pool_id, order, 100 + 200 * index as u64);
+    }
+    let now = appealed_at + 100;
+    for order in [61_u8, 62, 63] {
+        fixture
+            .store
+            .open_judging(pool_id, [order; 32], [order; 32], now)
+            .unwrap();
+        for judge in [31, 32, 33, 34] {
+            fixture
+                .vote(pool_id, order, judge, Refund, now + 10)
+                .unwrap();
+        }
+    }
+    let reveal = |order: u8, index: u64| {
+        fixture
+            .store
+            .record_refund_destination(
+                &fixture.intent(pool_id, PAYER, order, 100 + 200 * index),
+                REFUND_SALT,
+                &refund_script(),
+            )
+            .unwrap();
+    };
+    let (collateral, script) = request(5);
+    let requests = [collateral.clone()];
+    let open_due = |requests: &[PoolCollateralRequest], tip: u32| {
+        fixture
+            .store
+            .open_due_refund_signing(requests, tip, now + 100)
+            .unwrap()
+    };
+
+    // Order 61 is ready first: the round begins at height 1,000. Order 62
+    // becomes ready during the round and joins it. Order 63 is not ready.
+    reveal(61, 0);
+    assert_eq!(open_due(&requests, 1_000), 0);
+    reveal(62, 1);
+    assert_eq!(open_due(&requests, 1_100), 0);
+    assert_eq!(open_due(&requests, 1_144), 1);
+
+    // One transaction pays both, in order of order ID, and returns the rest
+    // to the collateral. With no fee reading the 100 sat/vB ceiling is used.
+    let first = fixture
+        .store
+        .refund_signing(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    let second = fixture
+        .store
+        .refund_signing(pool_id, [62; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.txid, second.txid);
+    assert_eq!(first.sighash, second.sighash);
+    assert_eq!(
+        first.batch_orders,
+        vec![(pool_id, [61; 32]), (pool_id, [62; 32])]
+    );
+    let payout: Transaction = deserialize(&first.raw_transaction).unwrap();
+    assert_eq!(payout.input.len(), 1);
+    assert_eq!(payout.output.len(), 3);
+    assert_eq!(payout.output[0].value.to_sat(), 1_000);
+    assert_eq!(payout.output[1].value.to_sat(), 1_000);
+    assert_eq!(
+        payout.output[2].value.to_sat(),
+        2_000_000 - 2_000 - first.miner_fee_sats
+    );
+    assert_eq!(first.miner_fee_sats % 100, 0);
+    // Two refunds in one transaction cost less than two transactions would.
+    let alone = {
+        let (other, other_pool) = stage_two("refund-round-alone");
+        let appealed = other.appealed_order(other_pool, 61, 100);
+        other.pay_refund_at_ceiling(other_pool, appealed + 100)
+    };
+    assert!(first.miner_fee_sats < 2 * alone);
+
+    // Order 63 becomes ready while that transaction is out. It cannot get a
+    // transaction of its own: it would spend the same coins.
+    reveal(63, 2);
+    assert_eq!(open_due(&requests, 1_400), 0);
+    assert!(matches!(
+        fixture
+            .store
+            .open_refund_signing(pool_id, &collateral, [63; 32], 20_000, 546, now + 100),
+        Err(SequencerStoreError::RefundAlreadyInFlight)
+    ));
+
+    // One set of signatures covers both orders.
+    for seed in [1, 2, 3, 4] {
+        fixture
+            .store
+            .submit_refund_signature(
+                pool_id,
+                [61; 32],
+                key(seed),
+                sign_refund(seed, first.sighash),
+            )
+            .unwrap();
+    }
+    let signed = fixture
+        .store
+        .refund_signing(pool_id, [62; 32])
+        .unwrap()
+        .unwrap();
+    assert!(signed.complete);
+    assert_eq!(signed.signatures.len(), 4);
+    assert_eq!(fixture.store.refunds_in_flight().unwrap().len(), 2);
+    fixture
+        .store
+        .record_refund_broadcast(pool_id, [61; 32], now + 200)
+        .unwrap();
+    // When it confirms, both orders close.
+    for order in [61_u8, 62] {
+        assert!(
+            fixture
+                .store
+                .record_refund_confirmed(
+                    pool_id,
+                    [order; 32],
+                    first.txid,
+                    6,
+                    6,
+                    now + 300,
+                    &secret(SEQUENCER),
+                )
+                .unwrap()
+        );
+    }
+    let status = fixture
+        .store
+        .pool_status(pool_id, now + 310)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (status.orders_refunded, status.open_exposure_sats),
+        (2, 1_000)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .refund_signing(pool_id, [62; 32])
+            .unwrap()
+            .unwrap()
+            .broadcast_at,
+        Some(now + 200)
+    );
+
+    // Order 63 still waits: the collateral output is spent and its successor
+    // is not registered yet.
+    assert_eq!(open_due(&requests, 1_600), 0);
+    let signed_tx = signed.signed_transaction.unwrap();
+    let leftover = successor_of(&collateral, &signed_tx, 2);
+    fixture
+        .store
+        .register_successor_pool(
+            pool_id,
+            &leftover,
+            &signed_tx,
+            SuccessionReason::RefundPaid,
+            0,
+            now + 320,
+            &fixture.verifier(payout.output[2].value.to_sat(), script),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    // Its own round starts against the successor, and after 144 blocks it is
+    // paid from the successor's output.
+    let successors = [leftover.clone()];
+    assert_eq!(open_due(&successors, 1_600), 0);
+    assert_eq!(open_due(&successors, 1_743), 0);
+    assert_eq!(open_due(&successors, 1_744), 1);
+    let third = fixture
+        .store
+        .refund_signing(pool_id, [63; 32])
+        .unwrap()
+        .unwrap();
+    let third_tx: Transaction = deserialize(&third.raw_transaction).unwrap();
+    assert_eq!(
+        third_tx.input[0].previous_output.txid.to_byte_array(),
+        first.txid
+    );
+    assert_eq!(third_tx.input[0].previous_output.vout, 2);
+    assert_eq!(third.batch_orders, vec![(pool_id, [63; 32])]);
 }
