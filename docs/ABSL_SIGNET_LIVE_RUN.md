@@ -89,8 +89,50 @@ Bitcoin. The refund paid 50,000 sats, the miner fee was 554 sats, and the
 successor pool held 949,446 sats. Both nodes were run by one person on one
 machine, so this says nothing about independent operators.
 
+## Daemon run
+
+`apps/absl-sequencerd/examples/signet_daemon_run.rs` is the same order with
+the real daemon. It starts `absl-sequencerd` against the two nodes and acts
+only as a payer, a provider and the key holders would, over HTTP. The daemon's
+own timers commit the block, draw the judges, run the refund round, broadcast
+the refund, close the order and register the successor pool. No time is
+simulated: the dispute is a provider reporting the fiat as paid and the payer
+appealing inside the 30-minute window.
+
+```
+cargo build --release -p absl-sequencerd
+cargo run --release -p absl-sequencerd --example signet_daemon_run
+```
+
+Two things are still done outside the daemon, as an operator would do them:
+funding and mining with `bitcoin-cli`, and signing the pool registration with
+the sequencer key after both nodes verify the collateral. The second is a
+store call made while the daemon is stopped; there is no operator command for
+it yet. The daemon's log and ledger database are written beside the node
+directories.
+
+## Result of the daemon run
+
+2026-12-16, same two nodes: all fourteen steps passed. Getting there took
+three fixes to the collateral monitor, all found by this run and none by the
+mock-node tests, whose chain never moved:
+
+1. A check that could not be completed (a block arrived mid-check, a node did
+   not answer, the nodes briefly disagreed) halted the pool for good. It now
+   pauses the pool, and the next clean check lifts the pause. Only a finding
+   (collateral spent, wrong script, wrong amount, too few confirmations)
+   halts.
+2. Every clean recheck on a new block replaced the verification reference the
+   pool's signed registration commits to, so the pool looked unverified after
+   the next block. A recheck now keeps the reference.
+3. An output read twice, with a block arriving between the reads, was reported
+   as missing because its depth differed. That is now a check to repeat.
+
+One pass does not prove the third is gone, since it depends on when a block
+lands; the run can be repeated.
+
 ## Not covered
 
 Outside judges (stages two and three), a second vote, combined refunds, a
-top-up, fee bumping, a reorganization, and the daemon's own timers and HTTP
-routes.
+top-up, fee bumping, a reorganization, a silent provider (the 46-minute path
+has only run with a simulated clock), and independently run nodes.

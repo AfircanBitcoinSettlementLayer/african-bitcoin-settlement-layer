@@ -120,6 +120,10 @@ pub enum RefundChainState {
     SpentByAnotherTransaction { txid: [u8; 32] },
 }
 
+/// How many times a recheck is tried when it cannot be completed, before the
+/// pool is paused until the next timer run.
+const REVALIDATION_ATTEMPTS: u32 = 3;
+
 /// How many recent blocks the fee gauge reads.
 pub const FEE_GAUGE_BLOCKS: u32 = 6;
 
@@ -574,9 +578,12 @@ impl BitcoinCoreQuorumVerifier {
         Ok(RefundChainState::Seen { confirmations: 0 })
     }
 
-    /// Recheck a registered pool and persist a fail-closed halt on any
-    /// verification failure. This is the operation an external monitor should
-    /// call periodically and immediately after a reorg or mempool alert.
+    /// Recheck a registered pool. A finding (collateral spent, wrong script,
+    /// wrong amount, too few confirmations) persists a halt. A check that
+    /// could not be completed pauses the pool until the next clean check.
+    /// Either way new orders are refused while there is doubt. This is the
+    /// operation a monitor calls periodically and after a reorg or mempool
+    /// alert.
     pub fn revalidate_active_pool(
         &self,
         request: &PoolCollateralRequest,
@@ -599,8 +606,36 @@ impl BitcoinCoreQuorumVerifier {
         // The amount in a fixed output cannot change, so the stage minimum was
         // already decided when the pool was registered. Rechecking it here
         // would halt a pool that is legitimately short after paying a refund.
-        match self.verify_collateral(request, false) {
-            Ok(verified) => Ok(verified),
+        //
+        // A check that could not be completed is tried again at once, since a
+        // block arriving mid-check is ordinary. If it still cannot complete,
+        // the pool is paused, not halted: nothing wrong was seen.
+        let mut result = self.verify_collateral(request, false, true);
+        for _ in 1..REVALIDATION_ATTEMPTS {
+            match result {
+                Err(error) if error.is_inconclusive() => {
+                    result = self.verify_collateral(request, false, true);
+                }
+                _ => break,
+            }
+        }
+        match result {
+            Ok(verified) => {
+                self.registry
+                    .clear_pool_pause(request.chain_genesis_hash, request.pool_id)
+                    .map_err(map_registry_error)?;
+                Ok(verified)
+            }
+            Err(error) if error.is_inconclusive() => {
+                self.registry
+                    .pause_pool(
+                        request.chain_genesis_hash,
+                        request.pool_id,
+                        error.reason_code(),
+                    )
+                    .map_err(map_registry_error)?;
+                Err(error)
+            }
             Err(error) => {
                 self.registry
                     .halt_pool(
@@ -752,14 +787,14 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
         &self,
         request: &PoolCollateralRequest,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
-        self.verify_collateral(request, true)
+        self.verify_collateral(request, true, false)
     }
 
     fn verify_successor_collateral(
         &self,
         request: &PoolCollateralRequest,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
-        self.verify_collateral(request, false)
+        self.verify_collateral(request, false, false)
     }
 }
 
@@ -767,10 +802,15 @@ impl BitcoinCoreQuorumVerifier {
     /// Verify a pool's collateral on both nodes and reserve its outputs.
     /// `enforce_stage_minimum` is false only for collateral left after a
     /// refund, which may be below a fixed stage size but never above it.
+    ///
+    /// `recheck` is true when the pool is already verified and this is a
+    /// periodic recheck: the stored verification reference is then kept,
+    /// since the pool's signed registration commits to it.
     fn verify_collateral(
         &self,
         request: &PoolCollateralRequest,
         enforce_stage_minimum: bool,
+        recheck: bool,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
         validate_request(request)?;
         let profile = request
@@ -845,14 +885,21 @@ impl BitcoinCoreQuorumVerifier {
             tip_hash: first.snapshot.tip_hash,
             verification_reference: hash.finalize().into(),
         };
-        self.registry
-            .reserve_verified_for_pool(
-                request.chain_genesis_hash,
-                request.pool_id,
-                &request.outpoints,
-                &verified,
-            )
-            .map_err(map_registry_error)?;
+        let noted = recheck
+            && self
+                .registry
+                .note_revalidation(request.chain_genesis_hash, request.pool_id, &verified)
+                .map_err(map_registry_error)?;
+        if !noted {
+            self.registry
+                .reserve_verified_for_pool(
+                    request.chain_genesis_hash,
+                    request.pool_id,
+                    &request.outpoints,
+                    &verified,
+                )
+                .map_err(map_registry_error)?;
+        }
         self.registry
             .record_committee_size(
                 request.chain_genesis_hash,
@@ -956,8 +1003,19 @@ fn verify_node(
         return Err(BitcoinVerificationError::ChainChangedDuringVerification);
     }
     for (outpoint, expected) in &checked_utxos {
-        if node.get_txout(*outpoint)?.as_ref() != Some(expected) {
-            return Err(BitcoinVerificationError::MissingOrSpentOutpoint);
+        match node.get_txout(*outpoint)? {
+            Some(again) if again == *expected => {}
+            // The same output, only deeper or shallower: a block arrived or
+            // left between the two reads. Nothing is wrong with the output;
+            // the check just has to be made again.
+            Some(again)
+                if again.value_sats == expected.value_sats
+                    && again.script_pubkey == expected.script_pubkey
+                    && again.coinbase == expected.coinbase =>
+            {
+                return Err(BitcoinVerificationError::ChainChangedDuringVerification);
+            }
+            _ => return Err(BitcoinVerificationError::MissingOrSpentOutpoint),
         }
     }
     if before != node.chain_snapshot()? {

@@ -100,6 +100,13 @@ impl SqliteOutpointRegistry {
                      halted_at_unix INTEGER NOT NULL CHECK(halted_at_unix >= 0),
                      PRIMARY KEY (genesis_hash, pool_id)
                  ) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS collateral_pool_pauses (
+                     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
+                     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+                     reason_code TEXT NOT NULL CHECK(length(reason_code) BETWEEN 1 AND 64),
+                     paused_at_unix INTEGER NOT NULL CHECK(paused_at_unix >= 0),
+                     PRIMARY KEY (genesis_hash, pool_id)
+                 ) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS collateral_pool_verifications (
                      genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
                      pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -190,6 +197,66 @@ impl SqliteOutpointRegistry {
         transaction
             .commit()
             .map_err(|_| OutpointRegistryError::Database)
+    }
+
+    /// Record a clean recheck of a pool that is already verified. Only the
+    /// tip the check was made at is updated. The verification reference is
+    /// left as it was, because the pool's signed registration commits to it:
+    /// replacing it would make every registered pool look unverified after
+    /// the next block. Returns false if the pool has no verification record
+    /// yet, in which case the caller records a first verification instead.
+    pub fn note_revalidation(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+        verified: &VerifiedPoolCollateral,
+    ) -> Result<bool, OutpointRegistryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        let halted: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM collateral_pool_halts WHERE genesis_hash = ?1 AND pool_id = ?2)",
+                params![genesis_hash.as_slice(), pool_id.as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(|_| OutpointRegistryError::Database)?;
+        if halted {
+            return Err(OutpointRegistryError::PoolHalted);
+        }
+        let stored: Option<(Vec<u8>, i64)> = connection
+            .query_row(
+                "SELECT outpoint_set_commitment, collateral_sats FROM collateral_pool_verifications
+                 WHERE genesis_hash = ?1 AND pool_id = ?2",
+                params![genesis_hash.as_slice(), pool_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| OutpointRegistryError::Database)?;
+        let Some((commitment, collateral_sats)) = stored else {
+            return Ok(false);
+        };
+        // The same outputs cannot hold a different amount. If they seem to,
+        // the request does not describe the registered pool.
+        if commitment.as_slice() != verified.outpoint_set_commitment
+            || u64::try_from(collateral_sats).ok() != Some(verified.collateral_sats)
+        {
+            return Err(OutpointRegistryError::InvalidRequest);
+        }
+        connection
+            .execute(
+                "UPDATE collateral_pool_verifications SET tip_height = ?3, tip_hash = ?4
+                 WHERE genesis_hash = ?1 AND pool_id = ?2",
+                params![
+                    genesis_hash.as_slice(),
+                    pool_id.as_slice(),
+                    i64::from(verified.tip_height),
+                    verified.tip_hash.as_slice()
+                ],
+            )
+            .map_err(|_| OutpointRegistryError::Database)?;
+        Ok(true)
     }
 
     /// Atomically reserve the verified outpoints and persist the exact
@@ -368,6 +435,96 @@ impl SqliteOutpointRegistry {
             )
             .map_err(|_| OutpointRegistryError::Database)?;
         Ok(())
+    }
+
+    /// Pause a pool because a collateral check could not be completed. A
+    /// pause is not a finding: new orders wait, and the next clean check
+    /// lifts it with [`Self::clear_pool_pause`]. The first reason and time
+    /// are kept until then.
+    pub fn pause_pool(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+        reason_code: &str,
+    ) -> Result<(), OutpointRegistryError> {
+        if genesis_hash == [0; 32]
+            || pool_id == [0; 32]
+            || reason_code.is_empty()
+            || reason_code.len() > 64
+        {
+            return Err(OutpointRegistryError::InvalidHaltRecord);
+        }
+        let paused_at_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| OutpointRegistryError::InvalidHaltRecord)?
+            .as_secs();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO collateral_pool_pauses
+                 (genesis_hash, pool_id, reason_code, paused_at_unix)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    genesis_hash.as_slice(),
+                    pool_id.as_slice(),
+                    reason_code,
+                    i64::try_from(paused_at_unix)
+                        .map_err(|_| OutpointRegistryError::InvalidHaltRecord)?,
+                ],
+            )
+            .map_err(|_| OutpointRegistryError::Database)?;
+        Ok(())
+    }
+
+    /// Lift a pool's pause after a clean collateral check. A halt is never
+    /// lifted this way.
+    pub fn clear_pool_pause(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+    ) -> Result<(), OutpointRegistryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        connection
+            .execute(
+                "DELETE FROM collateral_pool_pauses WHERE genesis_hash = ?1 AND pool_id = ?2",
+                params![genesis_hash.as_slice(), pool_id.as_slice()],
+            )
+            .map_err(|_| OutpointRegistryError::Database)?;
+        Ok(())
+    }
+
+    /// Why and since when a pool is paused, if it is.
+    pub fn pool_pause(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+    ) -> Result<Option<(String, u64)>, OutpointRegistryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        connection
+            .query_row(
+                "SELECT reason_code, paused_at_unix FROM collateral_pool_pauses
+                 WHERE genesis_hash = ?1 AND pool_id = ?2",
+                params![genesis_hash.as_slice(), pool_id.as_slice()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|_| OutpointRegistryError::Database)?
+            .map(|(reason, at)| {
+                Ok((
+                    reason,
+                    u64::try_from(at).map_err(|_| OutpointRegistryError::Database)?,
+                ))
+            })
+            .transpose()
     }
 
     /// Store the raw transaction and confirmation facts observed for a spend.
@@ -659,6 +816,18 @@ pub enum BitcoinVerificationError {
 }
 
 impl BitcoinVerificationError {
+    /// True when the check could not be completed, as opposed to finding
+    /// something wrong: a node did not answer, the two nodes did not agree
+    /// at that moment, or a block arrived while the check was running. Such
+    /// a result pauses a pool until the next clean check; it never halts it.
+    #[must_use]
+    pub const fn is_inconclusive(self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable | Self::NodeDisagreement | Self::ChainChangedDuringVerification
+        )
+    }
+
     #[must_use]
     pub const fn reason_code(self) -> &'static str {
         match self {

@@ -428,6 +428,15 @@ fn monitor_or_revalidate(
 ) -> Result<(), BitcoinVerificationError> {
     let observations = match verifier.observe_pool_spends(request) {
         Ok(observations) => observations,
+        // Not being able to look is not a finding: pause, do not halt.
+        Err(error) if error.is_inconclusive() => {
+            let _ = registry.pause_pool(
+                request.chain_genesis_hash,
+                request.pool_id,
+                "spend_monitor_unavailable",
+            );
+            return Err(error);
+        }
         Err(error) => {
             let _ = registry.halt_pool(
                 request.chain_genesis_hash,
@@ -868,6 +877,14 @@ async fn revalidation_worker(
             }
         }
         for request in &requests {
+            // A pool whose collateral has moved on is retired: its output is
+            // spent for good and its successor is watched instead.
+            if store
+                .collateral_pool(request.pool_id)
+                .is_ok_and(|head| head != request.pool_id)
+            {
+                continue;
+            }
             let verifier = verifier.clone();
             let registry_for_task = registry.clone();
             let request_to_check = request.clone();
@@ -879,6 +896,11 @@ async fn revalidation_worker(
                 Ok(Ok(())) => eprintln!(
                     "periodic Signet collateral revalidation passed for pool {}",
                     encode_hex(&request.pool_id)
+                ),
+                Ok(Err(error)) if error.is_inconclusive() => eprintln!(
+                    "periodic Signet collateral check could not be completed for pool {}: {}; new orders are paused until the next clean check",
+                    encode_hex(&request.pool_id),
+                    error.reason_code()
                 ),
                 Ok(Err(error)) => eprintln!(
                     "periodic Signet collateral revalidation failed for pool {}: {}; pool remains fail-closed",
@@ -1526,6 +1548,7 @@ async fn pool_status(
         "covered": status.covered,
         "collateral_verified": status.collateral_verified,
         "halted": status.halted,
+        "paused": status.paused,
         "collateral_sats": status.collateral_sats,
         "fee_reserve_sats": status.fee_reserve_sats,
         "net_base_sats": status.net_base_sats,
@@ -1681,6 +1704,10 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::PoolHalted => ApiError {
             code: StatusCode::SERVICE_UNAVAILABLE,
             message: "pool halted",
+        },
+        SequencerStoreError::PoolPaused => ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "pool is paused until its collateral is checked again; try again shortly",
         },
         SequencerStoreError::CollateralNotVerified => ApiError {
             code: StatusCode::SERVICE_UNAVAILABLE,

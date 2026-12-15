@@ -279,6 +279,13 @@ CREATE TABLE IF NOT EXISTS collateral_pool_halts (
     halted_at_unix INTEGER NOT NULL CHECK(halted_at_unix >= 0),
     PRIMARY KEY (genesis_hash, pool_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS collateral_pool_pauses (
+    genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    reason_code TEXT NOT NULL CHECK(length(reason_code) BETWEEN 1 AND 64),
+    paused_at_unix INTEGER NOT NULL CHECK(paused_at_unix >= 0),
+    PRIMARY KEY (genesis_hash, pool_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS collateral_pool_committees (
     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -308,6 +315,9 @@ pub enum SequencerStoreError {
     CollateralNotVerified,
     BitcoinVerification(crate::bitcoin::BitcoinVerificationError),
     PoolHalted,
+    /// The last collateral check could not be completed. New orders and
+    /// blocks wait until a clean check lifts the pause.
+    PoolPaused,
     WrongSequencer,
     InvalidIntent,
     PayerNotRegistered,
@@ -383,6 +393,9 @@ impl std::fmt::Display for SequencerStoreError {
                 write!(f, "Bitcoin collateral verification failed: {error:?}")
             }
             Self::PoolHalted => f.write_str("pool is halted"),
+            Self::PoolPaused => {
+                f.write_str("pool is paused until its collateral is checked again")
+            }
             Self::WrongSequencer => f.write_str("record uses a different sequencer key"),
             Self::InvalidIntent => f.write_str("invalid order intent"),
             Self::PayerNotRegistered => {
@@ -636,6 +649,9 @@ pub struct PoolStatus {
     pub open_exposure_sats: u64,
     pub collateral_verified: bool,
     pub halted: bool,
+    /// True while the last collateral check could not be completed. New
+    /// orders wait; the next clean check lifts it.
+    pub paused: bool,
     pub covered: bool,
     /// The committee stage the collateral verifier recorded for this pool,
     /// or `None` if no verifier has recorded one.
@@ -3900,13 +3916,14 @@ impl SqliteSequencerStore {
         };
         let registration = SignedPoolRegistrationV1::decode(&registration)?;
         let record = &registration.record;
-        let (collateral_verified, gate_halted) = match require_collateral_gate(&connection, record)
-        {
-            Ok(()) => (true, false),
-            Err(SequencerStoreError::PoolHalted) => (false, true),
-            Err(SequencerStoreError::CollateralNotVerified) => (false, false),
-            Err(error) => return Err(error),
-        };
+        let (collateral_verified, gate_halted, paused) =
+            match require_collateral_gate(&connection, record) {
+                Ok(()) => (true, false, false),
+                Err(SequencerStoreError::PoolPaused) => (true, false, true),
+                Err(SequencerStoreError::PoolHalted) => (false, true, false),
+                Err(SequencerStoreError::CollateralNotVerified) => (false, false, false),
+                Err(error) => return Err(error),
+            };
         let halted = halted_flag != 0 || gate_halted;
         let mut status = PoolStatus {
             collateral_sats: record.collateral_sats,
@@ -3918,6 +3935,7 @@ impl SqliteSequencerStore {
             open_exposure_sats: 0,
             collateral_verified,
             halted,
+            paused,
             covered: false,
             committee_stage: connection
                 .query_row(
@@ -3988,6 +4006,7 @@ impl SqliteSequencerStore {
         status.fee_gauge = fee_gauge(&connection, record, live_orders, now)?;
         status.covered = collateral_verified
             && !halted
+            && !paused
             && add(status.open_exposure_sats, status.queued_sats)? <= status.net_base_sats
             && matches!(
                 status.fee_gauge.state,
@@ -4024,6 +4043,7 @@ impl SqliteSequencerStore {
             match require_collateral_gate(&connection, &registration.record) {
                 Ok(()) => pools.push(pool_id),
                 Err(SequencerStoreError::PoolHalted)
+                | Err(SequencerStoreError::PoolPaused)
                 | Err(SequencerStoreError::CollateralNotVerified) => {}
                 Err(error) => return Err(error),
             }
@@ -4885,6 +4905,16 @@ fn require_collateral_gate(
         || verification_reference.as_slice() != registration.collateral_verification_ref
     {
         return Err(SequencerStoreError::CollateralNotVerified);
+    }
+    // Checked last: a pause says only that the latest recheck could not be
+    // completed. The pool is otherwise sound.
+    let paused: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM collateral_pool_pauses WHERE genesis_hash = ?1 AND pool_id = ?2)",
+        params![registration.chain_genesis_hash.as_slice(), registration.pool_id.as_slice()],
+        |row| row.get(0),
+    )?;
+    if paused {
+        return Err(SequencerStoreError::PoolPaused);
     }
     Ok(())
 }

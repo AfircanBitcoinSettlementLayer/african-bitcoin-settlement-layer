@@ -84,6 +84,7 @@ name = "absl-sequencerd"
 version = "0.1.0"
 dependencies = [
  "absl-adapters",
+ "absl-engine",
  "absl-protocol",
  "absl-wallet-sdk",
  "axum",
@@ -91,6 +92,7 @@ dependencies = [
  "secp256k1",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
 ]

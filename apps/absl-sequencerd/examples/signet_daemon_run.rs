@@ -1,0 +1,1379 @@
+//! Daemon run against two Bitcoin Core nodes on a private Signet.
+//!
+//! This starts the real `absl-sequencerd` and drives it only the way a payer,
+//! a provider and the key holders would: over its HTTP routes. The daemon's
+//! own timers do the rest: the one-minute block, the judging draw, the refund
+//! round, the broadcast, closing the order and registering the successor
+//! pool. Nothing is simulated in time; the run waits for the daemon.
+//!
+//! The dispute is the common one: the provider reports the fiat as paid and
+//! the payer appeals inside the 30-minute window.
+//!
+//! Done outside the daemon, as an operator would: funding the collateral and
+//! mining blocks (`bitcoin-cli`), and signing the pool registration with the
+//! sequencer key after both nodes verify the collateral (the store call
+//! `verify_and_register_pool`, made while the daemon is stopped). One program
+//! holds every key.
+//!
+//! Run from the repository root with both nodes up and a wallet named `test`
+//! holding mature coins on node 1:
+//!
+//! ```text
+//! cargo build --release -p absl-sequencerd
+//! cargo run --release -p absl-sequencerd --example signet_daemon_run
+//! ```
+//!
+//! Settings, all optional: the `ABSL_LIVE_*` settings of the
+//! `signet_live_run` example, and
+//!
+//! - `ABSL_LIVE_DAEMON`       default: `absl-sequencerd` beside this example
+//! - `ABSL_LIVE_DAEMON_BIND`  default `127.0.0.1:18090`
+
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use absl_adapters::{
+    bitcoin::{CollateralState, PoolCollateralRequest, SqliteOutpointRegistry},
+    bitcoin_core::{
+        BitcoinCoreClient, BitcoinCoreQuorumVerifier, BitcoinCoreRpc, REFUND_CONFIRMATIONS,
+    },
+    bitcoin_descriptor::build_block7_state_descriptors_v1,
+    bitcoin_script::{BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1},
+    sequencer::{REFUND_ROUND_BLOCKS, SqliteSequencerStore},
+};
+use absl_engine::capacity::{
+    FEE_CEILING_SAT_PER_VB, PAYOUT_SIZE_MODEL_V1, required_fee_reserve_sats,
+};
+use absl_protocol::{
+    committee_seat::{
+        CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
+        SignedProviderAdmissionV1,
+    },
+    fiat_offer::{
+        DeliveryClass, DeliveryKind, FiatOfferV1, SignedFiatOfferV1, rail_id, recipient_commitment,
+    },
+    invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
+    judge_vote::{JudgeOutcome, JudgeVoteV1, SignedJudgeVoteV1},
+    order_intent::{OrderIntentV1, SignedOrderIntentV1},
+    payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
+    pool_block::SignedPoolBlockV1,
+    pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1},
+    pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    refund::refund_commitment,
+    relay_access::{RelayAccessV1, SignedRelayAccessV1},
+    terms::TermsV2,
+};
+use absl_sequencerd::RELAY_ACCESS_HEADER;
+use miniscript::bitcoin::{
+    Address, Network, ScriptBuf, Transaction, Txid, consensus::deserialize, hashes::Hash,
+};
+use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// Stage one: a pool of exactly this size, three key holders, two sign.
+const POOL_SATS: u64 = 1_000_000;
+const KEY_HOLDERS: usize = 3;
+/// Tries per mining call. Signet blocks need real proof of work.
+const MINING_TRIES: &str = "2000000000";
+/// How often the daemon's collateral, judging and refund timer runs.
+const DAEMON_TICK_SECONDS: u64 = 5;
+
+type Step<T> = Result<T, String>;
+
+fn main() {
+    match run() {
+        Ok(()) => println!("\nDAEMON RUN PASSED: every step held."),
+        Err(error) => {
+            println!("\nDAEMON RUN FAILED: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn fail<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> String {
+    move |error| format!("{what}: {error:?}")
+}
+
+fn setting(name: &str, default: String) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(default)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode_hex(text: &str) -> Step<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return Err("odd-length hex".to_owned());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| {
+            text.get(at..at + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| "invalid hex".to_owned())
+        })
+        .collect()
+}
+
+/// Every key in the run comes from the run's own number, so each run uses a
+/// new pool and never collides with an earlier one.
+struct Keys {
+    run: u64,
+}
+
+impl Keys {
+    fn secret(&self, label: &str) -> SecretKey {
+        let mut counter = 0_u32;
+        loop {
+            let mut hash = Sha256::new();
+            hash.update(b"ABSL/SIGNET-LIVE-RUN/1\0");
+            hash.update(self.run.to_be_bytes());
+            hash.update(label.as_bytes());
+            hash.update(counter.to_be_bytes());
+            if let Ok(secret) = SecretKey::from_slice(&hash.finalize()) {
+                return secret;
+            }
+            counter += 1;
+        }
+    }
+
+    fn public(&self, label: &str) -> [u8; 32] {
+        XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(
+            &Secp256k1::new(),
+            &self.secret(label),
+        ))
+        .0
+        .serialize()
+    }
+
+    fn bytes(&self, label: &str) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"ABSL/SIGNET-LIVE-RUN/VALUE/1\0");
+        hash.update(self.run.to_be_bytes());
+        hash.update(label.as_bytes());
+        hash.finalize().into()
+    }
+}
+
+/// The wallet and miner side: plain `bitcoin-cli` calls to node 1. ABSL
+/// itself never uses these; it only reads the two nodes over RPC.
+struct Wallet {
+    cli: PathBuf,
+    node_dir: PathBuf,
+    wallet: String,
+}
+
+impl Wallet {
+    fn call(&self, wallet_call: bool, arguments: &[&str]) -> Step<String> {
+        let mut command = Command::new(&self.cli);
+        command
+            .arg(format!("-datadir={}", self.node_dir.display()))
+            .arg("-rpcclienttimeout=0");
+        if wallet_call {
+            command.arg(format!("-rpcwallet={}", self.wallet));
+        }
+        let output = command
+            .args(arguments)
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", self.cli.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "bitcoin-cli {} failed: {}",
+                arguments.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Load the wallet if the node was restarted since it was created.
+    fn ensure_loaded(&self) -> Step<()> {
+        if self.call(true, &["getwalletinfo"]).is_ok() {
+            return Ok(());
+        }
+        self.call(false, &["loadwallet", &self.wallet])?;
+        self.call(true, &["getwalletinfo"]).map(|_| ())
+    }
+
+    fn new_address(&self) -> Step<String> {
+        self.call(true, &["getnewaddress", "", "bech32"])
+    }
+
+    fn raw_transaction(&self, txid: &str) -> Step<Vec<u8>> {
+        decode_hex(&self.call(false, &["getrawtransaction", txid])?)
+    }
+}
+
+struct Chain {
+    wallet: Wallet,
+    verifier: BitcoinCoreQuorumVerifier,
+    mining_address: String,
+}
+
+impl Chain {
+    /// Mine `blocks` blocks on node 1 and wait until both nodes show them.
+    fn mine(&self, blocks: u32) -> Step<(u32, [u8; 32])> {
+        let (start, _) = self.verifier.agreed_tip().map_err(fail("chain tip"))?;
+        let target = start + blocks;
+        let mut left = blocks;
+        while left > 0 {
+            let batch = left.min(12);
+            self.wallet.call(
+                false,
+                &[
+                    "generatetoaddress",
+                    &batch.to_string(),
+                    &self.mining_address,
+                    MINING_TRIES,
+                ],
+            )?;
+            left -= batch;
+            if blocks > 12 {
+                println!("        mined {} of {blocks} blocks", blocks - left);
+            }
+        }
+        for _ in 0..600 {
+            if let Ok((height, hash)) = self.verifier.agreed_tip() {
+                if height >= target {
+                    return Ok((height, hash));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(format!(
+            "the two nodes did not both reach block {target} within two minutes"
+        ))
+    }
+
+    /// Wait until both nodes report the same thing for a mempool fact.
+    fn settle<T>(&self, mut read: impl FnMut() -> Option<T>) -> Option<T> {
+        for _ in 0..150 {
+            if let Some(value) = read() {
+                return Some(value);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        None
+    }
+}
+
+fn check(condition: bool, what: &str) -> Step<()> {
+    if condition {
+        println!("        ok: {what}");
+        Ok(())
+    } else {
+        Err(format!("check failed: {what}"))
+    }
+}
+
+fn step(number: u32, title: &str) {
+    println!("\n[{number:>2}/14] {title}");
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The running `absl-sequencerd`. It is stopped when this value is dropped.
+struct Daemon {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Daemon {
+    fn start(binary: &Path, log: &Path, settings: &[(&str, String)], api: &Api) -> Step<Self> {
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .map_err(fail("daemon log"))?;
+        let errors = output.try_clone().map_err(fail("daemon log"))?;
+        let mut command = Command::new(binary);
+        for (name, value) in settings {
+            command.env(name, value);
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(errors)
+            .spawn()
+            .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+        let mut daemon = Self {
+            child,
+            log: log.to_owned(),
+        };
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            if let Ok(Some(status)) = daemon.child.try_wait() {
+                return Err(format!(
+                    "the daemon stopped at once ({status}); its log says:\n{}",
+                    daemon.log_tail()
+                ));
+            }
+            if api.get("/healthz").is_ok_and(|(status, _)| status == 200) {
+                return Ok(daemon);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(format!(
+            "the daemon did not answer within 30 seconds; its log says:\n{}",
+            daemon.log_tail()
+        ))
+    }
+
+    fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(25)..].join("\n")
+    }
+
+    fn log_has(&self, needle: &str) -> bool {
+        std::fs::read_to_string(&self.log).is_ok_and(|text| text.contains(needle))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A plain HTTP client for the daemon's routes.
+struct Api {
+    address: SocketAddr,
+}
+
+impl Api {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        header: Option<(&str, &str)>,
+        body: Option<&Value>,
+    ) -> Step<(u16, Value)> {
+        let body = body.map(Value::to_string).unwrap_or_default();
+        let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
+            .map_err(fail("connect to daemon"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .map_err(fail("daemon socket"))?;
+        let extra = header.map_or(String::new(), |(name, value)| {
+            format!("{name}: {value}\r\n")
+        });
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.address,
+            body.len()
+        )
+        .map_err(fail("send to daemon"))?;
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .map_err(fail("read from daemon"))?;
+        let text = String::from_utf8_lossy(&response);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or("the daemon sent no HTTP status")?;
+        let payload = text
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, payload)| payload);
+        Ok((status, serde_json::from_str(payload).unwrap_or(Value::Null)))
+    }
+
+    fn get(&self, path: &str) -> Step<(u16, Value)> {
+        self.request("GET", path, None, None)
+    }
+
+    /// POST and require this status; otherwise report what the daemon said.
+    fn post(&self, path: &str, body: &Value, expected: u16) -> Step<Value> {
+        let (status, answer) = self.request("POST", path, None, Some(body))?;
+        if status == expected {
+            Ok(answer)
+        } else {
+            Err(format!(
+                "POST {path} answered {status} {answer}, expected {expected}"
+            ))
+        }
+    }
+
+    /// Ask until `wanted` accepts the answer or `seconds` have passed.
+    fn wait_for(
+        &self,
+        path: &str,
+        seconds: u64,
+        wanted: impl Fn(u16, &Value) -> bool,
+    ) -> Option<Value> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(seconds) {
+            if let Ok((status, answer)) = self.get(path) {
+                if wanted(status, &answer) {
+                    return Some(answer);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        None
+    }
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Step<&'a str> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the daemon's answer has no `{name}`: {value}"))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run() -> Step<()> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_owned())?;
+    let cli = PathBuf::from(setting(
+        "ABSL_LIVE_BITCOIN_CLI",
+        format!("{home}/bitcoin/bin/bitcoin-cli"),
+    ));
+    let node1_dir = PathBuf::from(setting(
+        "ABSL_LIVE_NODE1_DIR",
+        format!("{home}/absl-signet/node1"),
+    ));
+    let node2_dir = PathBuf::from(setting(
+        "ABSL_LIVE_NODE2_DIR",
+        format!("{home}/absl-signet/node2"),
+    ));
+    let node1_rpc = setting("ABSL_LIVE_NODE1_RPC", "127.0.0.1:38332".to_owned());
+    let node2_rpc = setting("ABSL_LIVE_NODE2_RPC", "127.0.0.1:38342".to_owned());
+    let wallet_name = setting("ABSL_LIVE_WALLET", "test".to_owned());
+    let order_sats: u64 = setting("ABSL_LIVE_ORDER_SATS", "50000".to_owned())
+        .parse()
+        .map_err(|_| "ABSL_LIVE_ORDER_SATS is not a number".to_owned())?;
+    let daemon_binary = match std::env::var("ABSL_LIVE_DAEMON") {
+        Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
+        _ => std::env::current_exe()
+            .ok()
+            .and_then(|path| Some(path.parent()?.parent()?.join("absl-sequencerd")))
+            .ok_or("cannot work out where absl-sequencerd is")?,
+    };
+    if !daemon_binary.is_file() {
+        return Err(format!(
+            "{} is missing; run `cargo build --release -p absl-sequencerd` first",
+            daemon_binary.display()
+        ));
+    }
+    let bind = setting("ABSL_LIVE_DAEMON_BIND", "127.0.0.1:18090".to_owned());
+    let api = Api {
+        address: SocketAddr::from_str(&bind).map_err(fail("daemon address"))?,
+    };
+    if api.get("/healthz").is_ok() {
+        return Err(format!("something is already listening on {bind}"));
+    }
+
+    let started = unix_now();
+    let keys = Keys { run: started };
+    let secp = Secp256k1::new();
+    let work_dir = node1_dir.parent().unwrap_or(Path::new(".")).to_owned();
+    let database = work_dir.join(format!("absl-daemon-run-{started}.sqlite3"));
+    let pools_file = work_dir.join(format!("absl-daemon-run-{started}-pools.json"));
+    let daemon_log = work_dir.join(format!("absl-daemon-run-{started}.log"));
+
+    // ------------------------------------------------------------------
+    step(1, "Connect to both nodes");
+    let cookie1 = node1_dir.join("signet").join(".cookie");
+    let cookie2 = node2_dir.join("signet").join(".cookie");
+    let client = |address: &str, cookie: &Path| -> Step<Arc<BitcoinCoreClient>> {
+        let address = SocketAddr::from_str(address).map_err(fail("RPC address"))?;
+        BitcoinCoreClient::from_cookie_file(address, "/", cookie)
+            .map(Arc::new)
+            .map_err(|error| format!("cannot read {}: {error:?}", cookie.display()))
+    };
+    let node1 = client(&node1_rpc, &cookie1)?;
+    let node2 = client(&node2_rpc, &cookie2)?;
+    let chain_id = node1.genesis_hash().map_err(fail("node 1 genesis"))?;
+    check(
+        node2.genesis_hash().map_err(fail("node 2 genesis"))? == chain_id
+            && node1.chain_snapshot().map_err(fail("node 1 tip"))?.chain == "signet",
+        "both nodes are on the same Signet",
+    )?;
+    // This verifier is the run's own view of the two nodes, used for mining
+    // and for the operator's registration step. It keeps its notes in a
+    // scratch file until the daemon is stopped for that step.
+    let scratch_registry = work_dir.join(format!("absl-daemon-run-{started}-scratch.sqlite3"));
+    let wallet = Wallet {
+        cli,
+        node_dir: node1_dir,
+        wallet: wallet_name,
+    };
+    wallet.ensure_loaded()?;
+    let chain = Chain {
+        mining_address: wallet.new_address()?,
+        wallet,
+        verifier: BitcoinCoreQuorumVerifier::new(
+            node1.clone(),
+            [1; 32],
+            node2.clone(),
+            [2; 32],
+            Arc::new(SqliteOutpointRegistry::open(&scratch_registry).map_err(fail("registry"))?),
+        )
+        .map_err(fail("verifier"))?,
+    };
+    let (height, _) = chain.verifier.agreed_tip().map_err(fail("agreed tip"))?;
+    check(
+        true,
+        &format!("both nodes agree on the tip, block {height}"),
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        2,
+        "Fund the collateral: exactly 1,000,000 sats to the pool's Taproot script",
+    );
+    let committee: Vec<String> = (1..=KEY_HOLDERS)
+        .map(|n| format!("committee-{n}"))
+        .collect();
+    let operators: Vec<String> = (1..=KEY_HOLDERS).map(|n| format!("operator-{n}")).collect();
+    let provider_key = keys.public("provider");
+    let payer_key = keys.public("payer");
+    let profile = Block7KeyProfileV1 {
+        policy_version: BLOCK7_POLICY_VERSION_V1,
+        network: Network::Signet,
+        provider_key,
+        backup_key: keys.public("provider-backup"),
+        committee_keys: committee.iter().map(|label| keys.public(label)).collect(),
+    };
+    let tweaks = [
+        keys.bytes("nums-c"),
+        keys.bytes("nums-e"),
+        keys.bytes("nums-f"),
+    ];
+    let descriptors = build_block7_state_descriptors_v1(
+        &profile.clone().validate().map_err(fail("key profile"))?,
+        tweaks,
+    )
+    .map_err(fail("collateral descriptors"))?;
+    let policy_hash = descriptors.c.descriptor_hash;
+    let collateral_script = ScriptBuf::from_bytes(decode_hex(&descriptors.c.script_pubkey_hex)?);
+    let collateral_address = Address::from_script(&collateral_script, Network::Signet)
+        .map_err(fail("collateral address"))?;
+    let funding_txid = chain.wallet.call(
+        true,
+        &[
+            "sendtoaddress",
+            &collateral_address.to_string(),
+            "0.01000000",
+        ],
+    )?;
+    let funding: Transaction =
+        deserialize(&chain.wallet.raw_transaction(&funding_txid)?).map_err(fail("funding tx"))?;
+    let funding_vout = funding
+        .output
+        .iter()
+        .position(|output| {
+            output.script_pubkey == collateral_script && output.value.to_sat() == POOL_SATS
+        })
+        .ok_or("the funding transaction has no 1,000,000 sat collateral output")?;
+    println!("        funding transaction: {funding_txid}:{funding_vout}");
+    chain.mine(REFUND_CONFIRMATIONS)?;
+    check(true, "the funding transaction is six blocks deep")?;
+    let outpoints = vec![PoolOutPointV1 {
+        txid: Txid::from_str(&funding_txid)
+            .map_err(fail("funding txid"))?
+            .to_byte_array(),
+        vout: u32::try_from(funding_vout).map_err(fail("funding vout"))?,
+    }];
+    let request = PoolCollateralRequest {
+        chain_genesis_hash: chain_id,
+        pool_id: PoolRegistrationV1::derive_pool_id(
+            &chain_id,
+            &provider_key,
+            &policy_hash,
+            &PoolRegistrationV1::outpoint_set_commitment(&outpoints)
+                .map_err(fail("outpoint commitment"))?,
+        ),
+        provider_key,
+        collateral_policy_hash: policy_hash,
+        key_profile: profile.clone(),
+        nums_tweaks: tweaks,
+        state: CollateralState::C,
+        outpoints: outpoints.clone(),
+        minimum_confirmations: REFUND_CONFIRMATIONS,
+    };
+    let pool_id = request.pool_id;
+    let pool_hex = hex(&pool_id);
+    println!("        pool id: {pool_hex}");
+
+    // ------------------------------------------------------------------
+    step(
+        3,
+        "Start the daemon with no pools; admit providers and the payer over HTTP",
+    );
+    let sequencer = keys.secret("sequencer");
+    let sequencer_key = keys.public("sequencer");
+    let daemon_settings = |pools: &Path| -> Vec<(&'static str, String)> {
+        vec![
+            ("ABSL_SEQUENCER_DB", database.display().to_string()),
+            ("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes())),
+            ("ABSL_SEQUENCER_BIND", bind.clone()),
+            ("ABSL_BITCOIN_PRIMARY_RPC_ADDR", node1_rpc.clone()),
+            ("ABSL_BITCOIN_PRIMARY_COOKIE", cookie1.display().to_string()),
+            ("ABSL_BITCOIN_PRIMARY_OPERATOR_ID_HEX", hex(&[1; 32])),
+            ("ABSL_BITCOIN_SECONDARY_RPC_ADDR", node2_rpc.clone()),
+            (
+                "ABSL_BITCOIN_SECONDARY_COOKIE",
+                cookie2.display().to_string(),
+            ),
+            ("ABSL_BITCOIN_SECONDARY_OPERATOR_ID_HEX", hex(&[2; 32])),
+            ("ABSL_COLLATERAL_POOLS_FILE", pools.display().to_string()),
+            (
+                "ABSL_COLLATERAL_RECHECK_SECS",
+                DAEMON_TICK_SECONDS.to_string(),
+            ),
+        ]
+    };
+    std::fs::write(&pools_file, json!({"pools": []}).to_string()).map_err(fail("pools file"))?;
+    let first = Daemon::start(
+        &daemon_binary,
+        &daemon_log,
+        &daemon_settings(&pools_file),
+        &api,
+    )?;
+    println!("        daemon log: {}", daemon_log.display());
+    let admission = |label: &str| -> Step<Value> {
+        let record = SignedProviderAdmissionV1::sign(
+            ProviderAdmissionV1 {
+                chain_genesis_hash: chain_id,
+                provider_key: keys.public(label),
+                registrar_key: sequencer_key,
+                identity_commitment: keys.bytes(&format!("identity-{label}")),
+                registered_at: started - 60,
+                valid_until: started + 30 * 86_400,
+            },
+            &keys.secret(label),
+            &sequencer,
+        )
+        .map_err(fail("provider admission"))?;
+        Ok(json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}))
+    };
+    api.post("/v1/providers", &admission("provider")?, 201)?;
+    for label in &operators {
+        api.post("/v1/providers", &admission(label)?, 201)?;
+    }
+    let payer_registration = SignedPayerRegistrationV1::sign(
+        PayerRegistrationV1 {
+            chain_genesis_hash: chain_id,
+            payer_key,
+            registrar_key: sequencer_key,
+            identity_commitment: keys.bytes("identity-payer"),
+            affiliated_provider_key: [0; 32],
+            registered_at: started - 60,
+            valid_until: started + 30 * 86_400,
+        },
+        &keys.secret("payer"),
+        &sequencer,
+    )
+    .map_err(fail("payer registration"))?;
+    api.post(
+        "/v1/payers",
+        &json!({"record_hex": hex(&payer_registration.encode().map_err(fail("encode payer"))?)}),
+        201,
+    )?;
+    let (status, payer) = api.get(&format!("/v1/payers/{}", hex(&payer_key)))?;
+    check(
+        status == 200 && payer["standing"] == "active",
+        "four providers admitted and the payer active, all over HTTP",
+    )?;
+    drop(first);
+
+    // ------------------------------------------------------------------
+    step(
+        4,
+        "Operator step, daemon stopped: verify the collateral and sign the registration",
+    );
+    let seats: Vec<SignedCommitteeSeatV1> = operators
+        .iter()
+        .zip(&committee)
+        .map(|(operator, committee_key)| {
+            SignedCommitteeSeatV1::sign(
+                CommitteeSeatV1 {
+                    chain_genesis_hash: chain_id,
+                    pool_provider_key: provider_key,
+                    operator_key: keys.public(operator),
+                    committee_key: keys.public(committee_key),
+                    class: SeatHolderClass::Provider,
+                    issued_at: started - 30,
+                },
+                &keys.secret(operator),
+                &keys.secret(committee_key),
+            )
+            .map_err(fail("committee seat"))
+        })
+        .collect::<Step<_>>()?;
+    let fee_reserve = required_fee_reserve_sats(PAYOUT_SIZE_MODEL_V1, FEE_CEILING_SAT_PER_VB, 4)
+        .ok_or("fee reserve")?;
+    {
+        let store =
+            SqliteSequencerStore::open(&database, sequencer_key).map_err(fail("database"))?;
+        let verifier = BitcoinCoreQuorumVerifier::new(
+            node1.clone(),
+            [1; 32],
+            node2.clone(),
+            [2; 32],
+            Arc::new(SqliteOutpointRegistry::open(&database).map_err(fail("registry"))?),
+        )
+        .map_err(fail("verifier"))?;
+        let registration: SignedPoolRegistrationV1 = store
+            .verify_and_register_pool(
+                &request,
+                fee_reserve,
+                (POOL_SATS - fee_reserve) / 2,
+                1,
+                [0; 32],
+                &seats,
+                unix_now(),
+                &verifier,
+                &sequencer,
+            )
+            .map_err(fail("register pool"))?;
+        check(
+            registration.record.collateral_sats == POOL_SATS,
+            "both nodes show the collateral; the registration records 1,000,000 sats",
+        )?;
+    }
+    let seat_hex: Vec<String> = seats
+        .iter()
+        .map(|seat| seat.encode().map(|bytes| hex(&bytes)))
+        .collect::<Result<_, _>>()
+        .map_err(fail("encode seat"))?;
+    std::fs::write(
+        &pools_file,
+        json!({"pools": [{
+            "chain_genesis_hash": hex(&chain_id),
+            "pool_id": pool_hex,
+            "provider_key": hex(&provider_key),
+            "collateral_policy_hash": hex(&policy_hash),
+            "nums_tweaks": [hex(&tweaks[0]), hex(&tweaks[1]), hex(&tweaks[2])],
+            "state": "C",
+            "minimum_confirmations": REFUND_CONFIRMATIONS,
+            "key_profile": {
+                "policy_version": BLOCK7_POLICY_VERSION_V1,
+                "backup_key": hex(&profile.backup_key),
+                "committee_keys": profile.committee_keys.iter().map(|key| hex(key)).collect::<Vec<_>>(),
+            },
+            "outpoints": [{"txid": hex(&outpoints[0].txid), "vout": outpoints[0].vout}],
+            "committee_seats": seat_hex,
+        }]})
+        .to_string(),
+    )
+    .map_err(fail("pools file"))?;
+
+    // ------------------------------------------------------------------
+    step(
+        5,
+        "Start the daemon again with the pool; it watches the collateral itself",
+    );
+    let daemon = Daemon::start(
+        &daemon_binary,
+        &daemon_log,
+        &daemon_settings(&pools_file),
+        &api,
+    )?;
+    let pool_path = format!("/v1/pools/{pool_hex}");
+    let status = api
+        .wait_for(&format!("{pool_path}/status"), 30, |code, status| {
+            code == 200 && status["fee_gauge"]["state"] == "sufficient"
+        })
+        .ok_or_else(|| {
+            format!(
+                "the pool did not come up with a fee reading; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    check(
+        status["covered"] == true
+            && status["collateral_verified"] == true
+            && status["halted"] == false
+            && status["committee"]["stage"] == 1,
+        "the pool is open at stage one and the daemon has read the fee rate from both nodes",
+    )?;
+    let (_, committee_view) = api.get(&format!("{pool_path}/committee"))?;
+    check(
+        committee_view["seats"].as_array().map(Vec::len) == Some(KEY_HOLDERS),
+        "the public committee route lists the three key holders",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        6,
+        &format!("The payer sends an order of {order_sats} sats; the daemon's block accepts it"),
+    );
+    let refund_address = chain.wallet.new_address()?;
+    let refund_script = Address::from_str(&refund_address)
+        .map_err(fail("refund address"))?
+        .require_network(Network::Signet)
+        .map_err(fail("refund address network"))?
+        .script_pubkey();
+    let refund_salt = keys.bytes("refund-salt");
+    let order_id = keys.bytes("order");
+    let order_path = format!("{pool_path}/orders/{}", hex(&order_id));
+    let intent_at = unix_now();
+    let intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: chain_id,
+            pool_id,
+            order_id,
+            sats_amount: order_sats,
+            refund_commitment: refund_commitment(&chain_id, &refund_salt, refund_script.as_bytes())
+                .map_err(fail("refund commitment"))?,
+            wallet_nonce: keys.bytes("wallet-nonce"),
+        },
+        intent_at - 1,
+        intent_at + 150,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("order intent"))?;
+    let intent_hex = hex(&intent.encode().map_err(fail("encode intent"))?);
+    api.post("/v1/intents", &json!({"record_hex": intent_hex}), 202)?;
+    println!("        queued; waiting for the daemon's one-minute block...");
+    api.wait_for(&format!("{order_path}/block"), 90, |code, answer| {
+        code == 200 && answer["status"] == "accepted"
+    })
+    .ok_or_else(|| {
+        format!(
+            "no block accepted the order within 90 seconds; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    check(true, "the daemon committed a block that accepts the order")?;
+
+    // ------------------------------------------------------------------
+    step(
+        7,
+        "Provider and payer exchange the offer through the private relay",
+    );
+    let relay = |party: &str| -> Step<Value> {
+        let access = SignedRelayAccessV1::sign(
+            RelayAccessV1 {
+                pool_id,
+                order_id,
+                party_key: keys.public(party),
+                issued_at: unix_now(),
+            },
+            &keys.secret(party),
+        )
+        .map_err(fail("relay access"))?;
+        let header = hex(&access.encode().map_err(fail("encode relay access"))?);
+        let (status, answer) = api.request(
+            "GET",
+            &format!("{order_path}/relay"),
+            Some((RELAY_ACCESS_HEADER, &header)),
+            None,
+        )?;
+        if status == 200 {
+            Ok(answer)
+        } else {
+            Err(format!("the relay answered {status} to the {party}"))
+        }
+    };
+    let for_provider = relay("provider")?;
+    let relayed_intent =
+        SignedOrderIntentV1::decode(&decode_hex(field(&for_provider, "intent_hex")?)?)
+            .map_err(fail("relayed intent"))?;
+    let block =
+        SignedPoolBlockV1::decode(&decode_hex(field(&for_provider, "signed_pool_block_hex")?)?)
+            .map_err(fail("relayed block"))?;
+    let entry = block
+        .block
+        .entries
+        .iter()
+        .find(|entry| entry.order_id == order_id)
+        .ok_or("the relayed block does not list the order")?;
+    let request_commitment = relayed_intent
+        .request_commitment()
+        .map_err(fail("request commitment"))?;
+    let created = unix_now();
+    let terms = TermsV2 {
+        chain_genesis_hash: chain_id,
+        order_id,
+        invoice_payment_hash: keys.bytes("payment-hash"),
+        sats_amount: order_sats,
+        invoice_created_at: created,
+        invoice_expiry: created + 60,
+        window_seconds: 900,
+        refund_onchain_commit: relayed_intent.intent.refund_commitment,
+        collateral_set_hash: pool_id,
+        collateral_policy_hash: policy_hash,
+        provider_key_epoch: 1,
+        log_key_ref: provider_key,
+        ln_payee_node_id: PublicKey::from_secret_key(&secp, &keys.secret("lightning-node"))
+            .serialize(),
+        parameter_set_hash: keys.bytes("parameters"),
+    };
+    let terms_digest = terms.digest().map_err(fail("terms digest"))?;
+    let binding = SignedInvoiceBindingV1::sign(
+        InvoiceBindingV1 {
+            chain_genesis_hash: chain_id,
+            pool_id,
+            accepted_block_hash: block.block.block_hash().map_err(fail("block hash"))?,
+            block_sequence: block.block.sequence,
+            queue_sequence: entry.queue_sequence,
+            order_id,
+            sats_amount: order_sats,
+            request_commitment,
+            terms_digest,
+            provider_key,
+        },
+        &keys.secret("provider"),
+    )
+    .map_err(fail("invoice binding"))?;
+    let rail = rail_id("mpesa-tz").map_err(fail("rail"))?;
+    let wanted_recipient =
+        recipient_commitment(&rail, &keys.bytes("recipient-salt"), b"+255700000001")
+            .map_err(fail("recipient commitment"))?;
+    let offer = SignedFiatOfferV1::sign(
+        FiatOfferV1 {
+            chain_genesis_hash: chain_id,
+            pool_id,
+            order_id,
+            sats_amount: order_sats,
+            request_commitment,
+            terms_digest,
+            provider_key,
+            payer_key,
+            currency: *b"TZS",
+            local_amount_minor: 7_500_000,
+            rail_id: rail,
+            delivery_kind: DeliveryKind::Money,
+            delivery_class: DeliveryClass::Fast,
+            delivery_window_seconds: 900,
+            recipient_commitment: wanted_recipient,
+            issued_at: created,
+            expires_at: created + 120,
+        },
+        &keys.secret("provider"),
+    )
+    .map_err(fail("fiat offer"))?;
+    api.post(
+        &format!("{order_path}/package"),
+        &json!({
+            "invoice_bolt11": "lntbs-absl-daemon-run",
+            "terms_hex": hex(&terms.encode().map_err(fail("encode terms"))?),
+            "signed_invoice_binding_hex": hex(&binding.encode().map_err(fail("encode binding"))?),
+            "signed_fiat_offer_hex": hex(&offer.encode().map_err(fail("encode offer"))?),
+        }),
+        201,
+    )?;
+    let fiat_paid = PoolOrderActionV1::sign(
+        chain_id,
+        pool_id,
+        block.block.sequence,
+        entry.queue_sequence,
+        order_id,
+        order_sats,
+        request_commitment,
+        PoolOrderActionKind::FiatPaid,
+        &keys.secret("provider"),
+    )
+    .map_err(fail("fiat paid"))?;
+    let fiat_paid = json!({"record_hex": hex(&fiat_paid.encode().map_err(fail("encode action"))?)});
+    let (early, _) = api.request(
+        "POST",
+        &format!("{order_path}/actions"),
+        None,
+        Some(&fiat_paid),
+    )?;
+    check(
+        early == 409,
+        "the provider cannot report the fiat as paid before the payer accepts the offer",
+    )?;
+    let for_payer = relay("payer")?;
+    let package = &for_payer["package"];
+    let payer_terms = TermsV2::decode(&decode_hex(field(package, "terms_hex")?)?)
+        .map_err(fail("package terms"))?;
+    let payer_binding =
+        SignedInvoiceBindingV1::decode(&decode_hex(field(package, "signed_invoice_binding_hex")?)?)
+            .map_err(fail("package binding"))?;
+    let payer_offer =
+        SignedFiatOfferV1::decode(&decode_hex(field(package, "signed_fiat_offer_hex")?)?)
+            .map_err(fail("package offer"))?;
+    absl_wallet_sdk::verify_pool_order_package(
+        &SignedPoolRegistrationV1::decode(&decode_hex(field(
+            &for_payer,
+            "signed_pool_registration_hex",
+        )?)?)
+        .map_err(fail("relayed registration"))?,
+        &SignedPoolBlockV1::decode(&decode_hex(field(&for_payer, "signed_pool_block_hex")?)?)
+            .map_err(fail("relayed block"))?,
+        &intent,
+        &payer_terms,
+        &payer_binding,
+        &sequencer_key,
+        &provider_key,
+    )
+    .map_err(fail("wallet check of the package"))?;
+    absl_wallet_sdk::verify_fiat_offer_before_accepting(
+        &payer_offer,
+        &intent,
+        &payer_terms,
+        &payer_binding,
+        &provider_key,
+        &wanted_recipient,
+        unix_now(),
+    )
+    .map_err(fail("wallet check of the offer"))?;
+    check(
+        true,
+        "the payer's wallet checks pass on what the relay returned",
+    )?;
+    let accepted = payer_offer
+        .accept(&keys.secret("payer"), unix_now())
+        .map_err(fail("accept offer"))?;
+    api.post(
+        &format!("{order_path}/offer-acceptance"),
+        &json!({"record_hex": hex(&accepted.encode().map_err(fail("encode acceptance"))?)}),
+        201,
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        8,
+        "The provider reports the fiat as paid; the payer says it never arrived and appeals",
+    );
+    api.post(&format!("{order_path}/actions"), &fiat_paid, 201)?;
+    let appeal = PoolOrderActionV1::sign(
+        chain_id,
+        pool_id,
+        block.block.sequence,
+        entry.queue_sequence,
+        order_id,
+        order_sats,
+        request_commitment,
+        PoolOrderActionKind::Appeal,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("appeal"))?;
+    api.post(
+        &format!("{order_path}/actions"),
+        &json!({"record_hex": hex(&appeal.encode().map_err(fail("encode action"))?)}),
+        201,
+    )?;
+    let (_, status) = api.get(&format!("{pool_path}/status"))?;
+    check(
+        status["orders_appealed"] == 1 && status["open_exposure_sats"] == order_sats,
+        "the appeal is on the ledger and the order's sats stay reserved",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        9,
+        "The daemon draws the judges from a block mined after it saw the appeal",
+    );
+    // Let the daemon's timer see the appeal before the draw block exists.
+    std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 3));
+    let (early, _) = api.get(&format!("{order_path}/judging"))?;
+    check(early == 404, "no draw from a block that already existed")?;
+    let mut draw = None;
+    for _ in 0..4 {
+        chain.mine(1)?;
+        draw = api.wait_for(
+            &format!("{order_path}/judging"),
+            3 * DAEMON_TICK_SECONDS,
+            |code, _| code == 200,
+        );
+        if draw.is_some() {
+            break;
+        }
+    }
+    let draw = draw.ok_or_else(|| {
+        format!(
+            "the daemon opened no draw; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    check(
+        draw["judged_by"] == "key_holders"
+            && draw["judges"].as_array().map(Vec::len) == Some(KEY_HOLDERS),
+        "the daemon drew the three key holders, as stage one requires",
+    )?;
+    let round = draw["round"]
+        .as_u64()
+        .and_then(|round| u8::try_from(round).ok())
+        .ok_or("the draw has no round")?;
+
+    // ------------------------------------------------------------------
+    step(10, "Votes over HTTP: refund, no refund, refund");
+    let vote = |operator: &str, outcome: JudgeOutcome| -> Step<Value> {
+        let at = unix_now();
+        let signed = SignedJudgeVoteV1::sign(
+            JudgeVoteV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                round,
+                judge_key: keys.public(operator),
+                outcome,
+                reasons_commitment: keys.bytes(&format!("reasons-{operator}")),
+                issued_at: at,
+            },
+            &keys.secret(operator),
+        )
+        .map_err(fail("sign vote"))?;
+        api.post(
+            &format!("{order_path}/judging/votes"),
+            &json!({"record_hex": hex(&signed.encode().map_err(fail("encode vote"))?)}),
+            202,
+        )
+    };
+    check(
+        vote(&operators[0], JudgeOutcome::Refund)?["decision_hex"].is_null()
+            && vote(&operators[1], JudgeOutcome::NoRefund)?["decision_hex"].is_null(),
+        "one vote each way decides nothing",
+    )?;
+    check(
+        vote(&operators[2], JudgeOutcome::Refund)?["decision_hex"].is_string(),
+        "the third vote returns the sequencer-signed decision",
+    )?;
+    let (_, judged) = api.get(&format!("{order_path}/judging"))?;
+    check(
+        judged["decision"]["outcome"] == "refund"
+            && judged["decision"]["votes_for"] == 2
+            && judged["decision"]["votes_hex"].as_array().map(Vec::len) == Some(3),
+        "the public route shows a full refund, two of three, with all three votes",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        11,
+        &format!(
+            "The payer reveals its address; the daemon waits {REFUND_ROUND_BLOCKS} blocks and builds the refund"
+        ),
+    );
+    api.post(
+        &format!("{order_path}/refund-destination"),
+        &json!({
+            "intent_hex": intent_hex,
+            "salt_hex": hex(&refund_salt),
+            "script_pubkey_hex": hex(refund_script.as_bytes()),
+        }),
+        201,
+    )?;
+    // Let the daemon's timer start the round before the blocks are mined.
+    std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 3));
+    let (early, _) = api.get(&format!("{order_path}/refund"))?;
+    check(
+        early == 404,
+        "nothing is out for signing while the round runs",
+    )?;
+    println!("        mining {REFUND_ROUND_BLOCKS} blocks, a few minutes...");
+    chain.mine(REFUND_ROUND_BLOCKS)?;
+    let mut signing = None;
+    for _ in 0..4 {
+        signing = api.wait_for(
+            &format!("{order_path}/refund"),
+            3 * DAEMON_TICK_SECONDS,
+            |code, _| code == 200,
+        );
+        if signing.is_some() {
+            break;
+        }
+        chain.mine(1)?;
+    }
+    let signing = signing.ok_or_else(|| {
+        format!(
+            "the daemon put no refund out for signing; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    let miner_fee = signing["miner_fee_sats"].as_u64().ok_or("no miner fee")?;
+    println!(
+        "        refund {} sats, miner fee {miner_fee} sats, {} signatures needed",
+        signing["refund_sats"], signing["signatures_needed"]
+    );
+    check(
+        signing["refund_sats"] == order_sats && signing["signatures_needed"] == 2,
+        "the daemon built a refund of the full amount that needs two of the three keys",
+    )?;
+    // Blocks arriving mid-check may have paused the pool. It must come back
+    // by itself and must not have been halted.
+    let recovered = api
+        .wait_for(
+            &format!("{pool_path}/status"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, status| status["paused"] == false,
+        )
+        .ok_or_else(|| format!("the pool stayed paused; daemon log:\n{}", daemon.log_tail()))?;
+    if recovered["halted"] != false || recovered["collateral_verified"] != true {
+        return Err(format!("the pool did not come back: {recovered}"));
+    }
+    check(
+        true,
+        "after 144 fast blocks the pool is open again: checks that could not finish only paused it",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        12,
+        "Two key holders send signatures; the daemon broadcasts by itself",
+    );
+    let sighash: [u8; 32] = decode_hex(field(&signing, "sighash")?)?
+        .try_into()
+        .map_err(|_| "the sighash is not 32 bytes".to_owned())?;
+    let mut complete = Value::Null;
+    for label in [&committee[0], &committee[2]] {
+        let signature = secp
+            .sign_schnorr_no_aux_rand(
+                &secp256k1::Message::from_digest(sighash),
+                &Keypair::from_secret_key(&secp, &keys.secret(label)),
+            )
+            .serialize();
+        complete = api.post(
+            &format!("{order_path}/refund/signatures"),
+            &json!({
+                "committee_key_hex": hex(&keys.public(label)),
+                "signature_hex": hex(&signature),
+            }),
+            202,
+        )?;
+    }
+    let refund_txid_shown = field(&complete, "txid")?.to_owned();
+    println!("        refund transaction: {refund_txid_shown}");
+    check(
+        complete["complete"] == true && complete["signed_transaction_hex"].is_string(),
+        "two signatures complete the transaction",
+    )?;
+    let refund_txid = Txid::from_str(&refund_txid_shown)
+        .map_err(fail("refund txid"))?
+        .to_byte_array();
+    api.wait_for(
+        &format!("{order_path}/refund"),
+        6 * DAEMON_TICK_SECONDS,
+        |_, refund| refund["broadcast_at"].is_u64(),
+    )
+    .ok_or_else(|| {
+        format!(
+            "the daemon did not broadcast the refund; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    let in_both = chain.settle(|| {
+        let first = node1.get_spending_transaction(outpoints[0]).ok()??;
+        let second = node2.get_spending_transaction(outpoints[0]).ok()??;
+        (first.txid == refund_txid && second.txid == refund_txid).then_some(())
+    });
+    check(
+        in_both.is_some(),
+        "both nodes accepted the daemon's broadcast: script, signatures and fee are valid",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        13,
+        "Six confirmations: the daemon closes the order by itself",
+    );
+    chain.mine(REFUND_CONFIRMATIONS)?;
+    let status = api
+        .wait_for(
+            &format!("{pool_path}/status"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, status| status["orders_refunded"] == 1,
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon did not close the order; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    check(
+        status["open_exposure_sats"] == 0,
+        "the pool shows one refunded order and nothing left open",
+    )?;
+    let payer_output = PoolOutPointV1 {
+        txid: refund_txid,
+        vout: 0,
+    };
+    for (name, node) in [("node 1", &node1), ("node 2", &node2)] {
+        let output = node
+            .get_txout(payer_output)
+            .map_err(fail("payer output"))?
+            .ok_or("the payer's output is not in the chain")?;
+        check(
+            output.value_sats == order_sats && output.script_pubkey == refund_script.as_bytes(),
+            &format!("{name}: {order_sats} sats sit at the payer's address"),
+        )?;
+    }
+
+    // ------------------------------------------------------------------
+    step(
+        14,
+        "The daemon registers the leftover collateral as the successor pool",
+    );
+    let old = api
+        .wait_for(
+            &format!("{pool_path}/status"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, status| status["successor_pool_id"].is_string(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon registered no successor pool; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    let successor_hex = field(&old, "successor_pool_id")?.to_owned();
+    println!("        successor pool id: {successor_hex}");
+    let leftover = POOL_SATS - order_sats - miner_fee;
+    let new = api
+        .wait_for(
+            &format!("/v1/pools/{successor_hex}/status"),
+            4 * DAEMON_TICK_SECONDS,
+            |code, _| code == 200,
+        )
+        .ok_or("the successor pool has no status")?;
+    check(
+        new["collateral_sats"] == leftover,
+        &format!("its collateral is 1,000,000 less the refund and the fee: {leftover} sats"),
+    )?;
+    check(
+        new["collateral_verified"] == true && new["below_stage_size"] == true,
+        "it is verified but below 1,000,000, so it waits for a top-up",
+    )?;
+    // Give the timer two more turns, then make sure it is still content.
+    std::thread::sleep(Duration::from_secs(2 * DAEMON_TICK_SECONDS + 2));
+    let (_, settled) = api.get(&format!("/v1/pools/{successor_hex}/status"))?;
+    check(
+        settled["halted"] == false,
+        "the daemon keeps watching the successor without halting it",
+    )?;
+    // A skipped timer run is fine (the nodes differ for a moment while a
+    // block spreads); a crashed one is not.
+    check(
+        !daemon.log_has("task failed"),
+        "none of the daemon's timer runs crashed",
+    )?;
+    drop(daemon);
+    let _ = std::fs::remove_file(&scratch_registry);
+
+    println!("\nSummary");
+    println!("  funding transaction   {funding_txid}");
+    println!("  refund transaction    {refund_txid_shown}");
+    println!("  refund paid           {order_sats} sats to {refund_address}");
+    println!("  miner fee             {miner_fee} sats");
+    println!("  successor collateral  {leftover} sats");
+    println!("  ledger database       {}", database.display());
+    println!("  daemon log            {}", daemon_log.display());
+    Ok(())
+}

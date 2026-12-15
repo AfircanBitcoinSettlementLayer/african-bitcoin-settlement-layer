@@ -450,6 +450,85 @@ fn a_chain_tip_change_during_the_check_fails_closed() {
     );
 }
 
+/// A node on which a block arrives between the verifier's two reads of an
+/// output: the tip it reports stays the same, but the second read shows the
+/// output one block deeper.
+struct BlockBetweenReadsCore {
+    inner: MockCore,
+    reads: Mutex<u32>,
+}
+
+impl BitcoinCoreRpc for BlockBetweenReadsCore {
+    fn genesis_hash(&self) -> Result<[u8; 32], BitcoinVerificationError> {
+        self.inner.genesis_hash()
+    }
+
+    fn chain_snapshot(&self) -> Result<CoreChainSnapshot, BitcoinVerificationError> {
+        self.inner.chain_snapshot()
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: PoolOutPointV1,
+    ) -> Result<Option<CoreUtxo>, BitcoinVerificationError> {
+        let mut reads = self.reads.lock().unwrap();
+        *reads += 1;
+        Ok(self.inner.get_txout(outpoint)?.map(|mut utxo| {
+            if *reads % 2 == 0 {
+                utxo.confirmations += 1;
+            }
+            utxo
+        }))
+    }
+}
+
+#[test]
+fn an_output_seen_one_block_deeper_on_the_second_read_is_not_a_missing_output() {
+    let request = request();
+    let good = mock_core(&request);
+    let registry = Arc::new(SqliteOutpointRegistry::in_memory().unwrap());
+    verifier(good.clone(), good.clone(), registry.clone())
+        .verify_pool_collateral(&request)
+        .unwrap();
+    let interrupted = BitcoinCoreQuorumVerifier::new(
+        Arc::new(BlockBetweenReadsCore {
+            inner: good.clone(),
+            reads: Mutex::new(0),
+        }),
+        [1; 32],
+        Arc::new(good.clone()),
+        [2; 32],
+        registry.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        interrupted.revalidate_active_pool(&request),
+        Err(BitcoinVerificationError::ChainChangedDuringVerification)
+    );
+    // The pool is paused, not halted, and the next clean check reopens it.
+    assert!(
+        registry
+            .pool_halt(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        registry
+            .pool_pause(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .is_some()
+    );
+    verifier(good.clone(), good, registry.clone())
+        .revalidate_active_pool(&request)
+        .unwrap();
+    assert!(
+        registry
+            .pool_pause(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn failed_active_pool_revalidation_persists_halt_and_blocks_reuse() {
     let request = request();
@@ -579,6 +658,68 @@ fn bitcoin_verifier_halt_is_seen_by_sequencer_when_they_share_the_database() {
     };
     store.submit_intent(&intent(61, 62), 110).unwrap();
 
+    // A block arrives during every attempt of one recheck. Nothing wrong was
+    // seen, so the pool is paused, not halted: orders and blocks wait.
+    let interrupted = BitcoinCoreQuorumVerifier::new(
+        Arc::new(MovingTipCore {
+            inner: good.clone(),
+            snapshot_calls: Mutex::new(0),
+        }),
+        [1; 32],
+        Arc::new(good.clone()),
+        [2; 32],
+        registry.clone(),
+    )
+    .unwrap();
+    // The first attempt sees the tip move; on the retries this node is a
+    // block ahead of the other. Both are "could not tell".
+    let refused = interrupted.revalidate_active_pool(&request).unwrap_err();
+    assert!(refused.is_inconclusive());
+    assert!(
+        registry
+            .pool_halt(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        registry
+            .pool_pause(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .unwrap()
+            .0,
+        refused.reason_code()
+    );
+    assert!(matches!(
+        store.submit_intent(&intent(65, 66), 111),
+        Err(SequencerStoreError::PoolPaused)
+    ));
+    assert!(matches!(
+        store.commit_next_block(request.pool_id, 112, 112, &sequencer_secret),
+        Err(SequencerStoreError::PoolPaused)
+    ));
+    let paused = store.pool_status(request.pool_id, 112).unwrap().unwrap();
+    assert!(paused.paused && !paused.halted && !paused.covered && paused.collateral_verified);
+    // The next clean check lifts the pause by itself. It is made a block
+    // later, and the pool must still count as verified: the registration
+    // commits to the reference recorded when the pool was opened.
+    let mut a_block_later = good.clone();
+    a_block_later.snapshot.tip_height = 1_001;
+    a_block_later.snapshot.tip_hash = [10; 32];
+    a_block_later.entries[0].1.as_mut().unwrap().confirmations = 7;
+    verifier(a_block_later.clone(), a_block_later, registry.clone())
+        .revalidate_active_pool(&request)
+        .unwrap();
+    assert!(
+        registry
+            .pool_pause(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+            .is_none()
+    );
+    let open = store.pool_status(request.pool_id, 112).unwrap().unwrap();
+    assert!(!open.paused && open.covered);
+    store.submit_intent(&intent(65, 66), 112).unwrap();
+
+    // A finding is different: the collateral is gone, and the halt stays.
     let mut spent = good.clone();
     spent.entries[0].1 = None;
     let monitor = verifier(spent, good, registry.clone());
@@ -594,6 +735,11 @@ fn bitcoin_verifier_halt_is_seen_by_sequencer_when_they_share_the_database() {
         store.commit_next_block(request.pool_id, 120, 120, &sequencer_secret),
         Err(SequencerStoreError::PoolHalted)
     ));
+    // A clean answer afterwards does not reopen a halted pool.
+    assert_eq!(
+        core_verifier.revalidate_active_pool(&request),
+        Err(BitcoinVerificationError::PoolHalted)
+    );
     drop(store);
     drop(registry);
     let _ = std::fs::remove_file(&path);

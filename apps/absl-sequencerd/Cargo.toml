@@ -18,6 +18,9 @@ miniscript = { version = "=13.1.0", default-features = false, features = ["std"]
 [dev-dependencies]
 absl-wallet-sdk = { path = "../../clients/absl-wallet-sdk" }
 tower = { version = "0.5", features = ["util"] }
+# Used by examples/signet_daemon_run.rs only.
+absl-engine = { version = "0.1.0", path = "../../crates/absl-engine" }
+sha2 = "0.10.9"
 
 [lints]
 workspace = true
