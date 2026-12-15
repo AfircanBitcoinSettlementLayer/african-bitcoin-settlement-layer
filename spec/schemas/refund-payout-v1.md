@@ -1,6 +1,6 @@
 # Acting on a decision: closing the order and paying the refund (working draft)
 
-**Status:** implemented in Rust on 2026-12-15 against mock nodes. Not ratified, not independently reviewed, never broadcast on any network, not for real funds.
+**Status:** implemented in Rust on 2026-12-15 against mock nodes. Not ratified, not independently reviewed, never broadcast on any real network, not for real funds.
 
 **Why it exists.** `judge-vote-v1.md` ends with a signed decision. This document says what the sequencer does with it. There are two outcomes and nothing in between: no refund, or a refund of the order's full sats principal.
 
@@ -47,17 +47,28 @@ When the needed number is held, the sequencer attaches the witness and publishes
 
 Key holders have 12 hours. If the time passes without enough signatures, every key holder that has not signed is held until it signs or the refund is fully signed: a provider's own pools refuse new orders, and a wallet's own new orders are refused. Open orders are never touched. A key holder that signed is not held, even while others are.
 
+## 6. Broadcast and confirmation
+
+Once a refund is fully signed, the sequencer's daemon hands the finished transaction to both of its Bitcoin nodes. It sends it only if neither node already knows a transaction spending the collateral, so it is broadcast once. The first node must accept it; the second may already have it by relay.
+
+On every tick the daemon asks both nodes what spends the collateral. They must agree on the chain tip and on the spender, and a confirmation count must match the block height they report. If they disagree there is no answer and the daemon asks again on the next tick.
+
+When both nodes show the refund transaction **six blocks deep**, the sequencer appends a signed release for the order. The order is closed as refunded, its capacity is free, and the pool's public status counts it under `orders_refunded` as well as `orders_appealed`. A release of an appealed order is accepted only when a no-refund decision exists or the order's refund is recorded as paid; replaying the ledger applies the same rule.
+
+If the nodes report the collateral spent by a different transaction, the refund can never confirm. Nothing is sent, the daemon logs it, and a person must act.
+
 ## What is proven and what is not
 
 Tests run the finished transaction through a Script interpreter for all three committee sizes: it is a valid spend with exactly the needed signatures, invalid with one fewer, and the signatures stop being valid if the payer is paid one sat less or the collateral is sent elsewhere.
 
 Not built or not checked:
 
-- **Broadcast and confirmation.** The finished transaction is published, not broadcast. Nothing watches for it to confirm, so the order stays under appeal with its capacity reserved after the refund is signed.
-- **The successor collateral.** Output 1 is a new outpoint, so the pool ID changes. Registering it as the pool, and carrying open orders over, is manual and unspecified. At stages 1 and 2 the pool is then below its fixed size until topped up.
+- **The successor collateral.** Output 1 is a new outpoint, so the pool ID changes. Once the refund confirms, the registered collateral output is spent, and the collateral monitor halts the pool for new orders. Registering the successor as the pool, and carrying open orders over, is manual and unspecified. At stages 1 and 2 the pool is then below its fixed size until topped up.
+- **Reorganisations after six confirmations** are not handled: a closed order is not reopened.
+- **Fee bumping.** A refund that is stuck in the mempool is not replaced with a higher fee.
 - **The 144-block quiet period** the Rulebook sets before this kind of payout is not enforced.
 - **One refund per transaction.** Combining refunds that become final in the same 144-block round, as agreed on 2026-12-14, is not built.
 - The source value is the registered collateral amount and the collateral is assumed to be a single output.
 - The smallest output allowed is a working 546 sats.
 - A decision and its release event are two database writes, not one.
-- The refund routes are covered by store tests, not HTTP tests. No real node has been used.
+- The refund routes and the daemon's broadcast tick are covered by store and verifier tests with node doubles, not by HTTP tests or a real node.

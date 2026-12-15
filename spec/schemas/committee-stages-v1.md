@@ -71,14 +71,15 @@ If the key holders themselves do not answer, there is nobody further to ask, and
 | Judges' votes and the decision | Implemented: signed `ABSL-JVOTE/1` votes at `POST /v1/pools/{pool_id}/orders/{order_id}/judging/votes`, a majority count, and a sequencer-signed `ABSL-JDECISION/1` published with its votes |
 | Hold on a key holder that ignores a case | Implemented: its own pools refuse new orders until it votes or the case is decided; shown as `held_for_judging` on the pool status |
 | Acting on a decision | Implemented: no refund closes the order with a signed release; a refund is built as a real transaction from the collateral, signed by the key holders and assembled. A split refund ruling goes to a second vote and then binds. See `refund-payout-v1.md` |
-| Broadcasting the refund and seeing it confirm | Not built. The order stays under appeal with its capacity reserved after the refund is signed |
+| Broadcasting the refund and seeing it confirm | Implemented: the daemon sends the finished transaction to both nodes once, and closes the order when both show it six blocks deep. Node doubles only; no real node |
+| The pool after a refund | Not built. The registered collateral is spent, so the monitor halts the pool until the successor output is registered by hand |
 | The stage-up transaction (top-up plus new keys) | Builder and checker implemented and tested. No signer or broadcaster; registering the new output as the pool is a manual step |
 
 ## What it proves and what it does not
 
 The verifier check shows that an active pool's collateral sits at the address for its claimed committee size and is within that stage's limits, by two nodes' agreement. The seat check shows that each committee key and a distinct admitted or registered operator key signed for each seat. It does not show that those operators are different people or independent of the provider; that rests on the registrar, which in the prototype is the sequencer key.
 
-The draw shows who was asked and by when, and the decision shows which outcome a majority of them signed for. A no-refund decision closes the order. A refund decision produces a signed Bitcoin transaction that tests show is a valid spend; nothing broadcasts it yet. It uses the first block after the appeal was seen, with one confirmation. A miner, or a reorganisation, could influence that hash; the older dispute engine waits six confirmations and this draw does not yet.
+The draw shows who was asked and by when, and the decision shows which outcome a majority of them signed for. A no-refund decision closes the order. A refund decision produces a signed Bitcoin transaction that tests show is a valid spend; the daemon broadcasts it and closes the order after six confirmations, tested against node doubles only. It uses the first block after the appeal was seen, with one confirmation. A miner, or a reorganisation, could influence that hash; the older dispute engine waits six confirmations and this draw does not yet.
 
 A stage-1 committee is weaker than a full one: two colluding key holders plus the provider can move the collateral. The 1,000,000-sat pool size is the bound on that loss, and it is the reason the stage exists.
 

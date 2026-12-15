@@ -1728,3 +1728,324 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
         0
     );
 }
+
+/// A Bitcoin node double for refunds: it remembers what it was sent and
+/// reports what spends the collateral. Two handles made with `clone` share
+/// one view, like two nodes that agree.
+#[derive(Clone)]
+struct RefundCore {
+    tip_height: Arc<std::sync::Mutex<u32>>,
+    /// The transaction spending the collateral and the height it confirmed at.
+    spender: Arc<std::sync::Mutex<Option<(Vec<u8>, Option<u32>)>>>,
+    sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl RefundCore {
+    fn new() -> Self {
+        Self {
+            tip_height: Arc::new(std::sync::Mutex::new(1_000)),
+            spender: Arc::new(std::sync::Mutex::new(None)),
+            sent: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The spender is mined at `height` and the chain grows to `tip`.
+    fn confirm(&self, height: u32, tip: u32) {
+        self.spender.lock().unwrap().as_mut().unwrap().1 = Some(height);
+        *self.tip_height.lock().unwrap() = tip;
+    }
+}
+
+impl BitcoinCoreRpc for RefundCore {
+    fn genesis_hash(&self) -> Result<[u8; 32], BitcoinVerificationError> {
+        Ok(CHAIN)
+    }
+
+    fn chain_snapshot(&self) -> Result<CoreChainSnapshot, BitcoinVerificationError> {
+        Ok(CoreChainSnapshot {
+            chain: "signet".to_owned(),
+            tip_height: *self.tip_height.lock().unwrap(),
+            tip_hash: [9; 32],
+        })
+    }
+
+    fn get_txout(
+        &self,
+        _outpoint: PoolOutPointV1,
+    ) -> Result<Option<CoreUtxo>, BitcoinVerificationError> {
+        Ok(None)
+    }
+
+    fn get_spending_transaction(
+        &self,
+        _outpoint: PoolOutPointV1,
+    ) -> Result<
+        Option<absl_adapters::bitcoin_core::CoreSpendingTransaction>,
+        BitcoinVerificationError,
+    > {
+        use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+        let tip = *self.tip_height.lock().unwrap();
+        Ok(self.spender.lock().unwrap().clone().map(|(raw, height)| {
+            let transaction: Transaction = deserialize(&raw).unwrap();
+            absl_adapters::bitcoin_core::CoreSpendingTransaction {
+                txid: transaction.compute_txid().to_byte_array(),
+                raw_transaction: raw,
+                block_hash: height.map(|_| [8; 32]),
+                block_height: height,
+                confirmations: height.map_or(0, |height| tip - height + 1),
+            }
+        }))
+    }
+
+    fn send_raw_transaction(
+        &self,
+        raw_transaction: &[u8],
+    ) -> Result<[u8; 32], BitcoinVerificationError> {
+        use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+        let transaction: Transaction =
+            deserialize(raw_transaction).map_err(|_| BitcoinVerificationError::InvalidRequest)?;
+        self.sent.lock().unwrap().push(raw_transaction.to_vec());
+        self.spender
+            .lock()
+            .unwrap()
+            .get_or_insert((raw_transaction.to_vec(), None));
+        Ok(transaction.compute_txid().to_byte_array())
+    }
+}
+
+#[test]
+fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmations() {
+    use JudgeOutcome::Refund;
+    use absl_adapters::bitcoin_core::{REFUND_CONFIRMATIONS, RefundChainState};
+    use miniscript::bitcoin::{
+        Transaction,
+        consensus::{deserialize, encode::serialize},
+    };
+
+    let (fixture, pool_id, opened) = stage_two_key_holders_judge("refund-broadcast");
+    for judge in [31, 32, 33] {
+        assert_eq!(
+            fixture
+                .vote(pool_id, 61, judge, Refund, opened + 10)
+                .unwrap(),
+            None
+        );
+    }
+    fixture
+        .vote(pool_id, 61, 34, Refund, opened + 20)
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .record_refund_destination(
+            &fixture.intent(pool_id, PAYER, 61, 100),
+            REFUND_SALT,
+            &refund_script(),
+        )
+        .unwrap();
+    let collateral = request(5).0;
+    let signing = fixture
+        .store
+        .open_refund_signing(&collateral, [61; 32], 20_000, 546, opened + 30)
+        .unwrap();
+    // Nothing is in flight until the refund is fully signed.
+    assert!(fixture.store.refunds_in_flight().unwrap().is_empty());
+    assert!(matches!(
+        fixture
+            .store
+            .record_refund_broadcast(pool_id, [61; 32], opened + 35),
+        Err(SequencerStoreError::RefundSigningNotOpen)
+    ));
+    let mut done = None;
+    for seed in [1, 2, 3, 4] {
+        done = Some(
+            fixture
+                .store
+                .submit_refund_signature(
+                    pool_id,
+                    [61; 32],
+                    key(seed),
+                    sign_refund(seed, signing.sighash),
+                )
+                .unwrap(),
+        );
+    }
+    let done = done.unwrap();
+    let signed = done.signed_transaction.clone().unwrap();
+    assert_eq!(done.txid, signing.txid);
+    assert_eq!((done.broadcast_at, done.paid_at), (None, None));
+    assert_eq!(
+        fixture.store.refunds_in_flight().unwrap(),
+        vec![(pool_id, [61; 32])]
+    );
+
+    let node = RefundCore::new();
+    let verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(node.clone()),
+        [1; 32],
+        Arc::new(node.clone()),
+        [2; 32],
+        fixture.registry.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        verifier.refund_chain_state(&collateral, done.txid),
+        Ok(RefundChainState::NotSeen)
+    );
+    // The unsigned transaction is never sent, nor one for other collateral.
+    assert_eq!(
+        verifier.broadcast_refund(&collateral, &signing.raw_transaction),
+        Err(BitcoinVerificationError::InvalidRequest)
+    );
+    assert_eq!(
+        verifier.broadcast_refund(&request_for(10, &[1, 2, 3, 4, 5], 43).0, &signed),
+        Err(BitcoinVerificationError::InvalidRequest)
+    );
+    assert!(node.sent.lock().unwrap().is_empty());
+
+    // Broadcast: both nodes are handed the signed transaction, once.
+    assert_eq!(
+        verifier.broadcast_refund(&collateral, &signed),
+        Ok(RefundChainState::Seen { confirmations: 0 })
+    );
+    assert_eq!(
+        *node.sent.lock().unwrap(),
+        vec![signed.clone(), signed.clone()]
+    );
+    assert_eq!(
+        verifier.broadcast_refund(&collateral, &signed),
+        Ok(RefundChainState::Seen { confirmations: 0 })
+    );
+    assert_eq!(node.sent.lock().unwrap().len(), 2);
+    fixture
+        .store
+        .record_refund_broadcast(pool_id, [61; 32], opened + 100)
+        .unwrap();
+
+    let confirm = |confirmations: u32, now: u64| {
+        fixture.store.record_refund_confirmed(
+            pool_id,
+            [61; 32],
+            done.txid,
+            confirmations,
+            REFUND_CONFIRMATIONS,
+            now,
+            &secret(SEQUENCER),
+        )
+    };
+    let exposure = |now: u64| {
+        fixture
+            .store
+            .pool_status(pool_id, now)
+            .unwrap()
+            .unwrap()
+            .open_exposure_sats
+    };
+    // In the mempool, and then five blocks deep, the order stays open and
+    // its capacity stays reserved.
+    assert_eq!(confirm(0, opened + 110).unwrap(), false);
+    node.confirm(1_001, 1_005);
+    assert_eq!(
+        verifier.refund_chain_state(&collateral, done.txid),
+        Ok(RefundChainState::Seen { confirmations: 5 })
+    );
+    assert_eq!(confirm(5, opened + 120).unwrap(), false);
+    assert_eq!(exposure(opened + 120), 1_000);
+    // Another transaction's confirmations do not count for this refund.
+    assert!(matches!(
+        fixture.store.record_refund_confirmed(
+            pool_id,
+            [61; 32],
+            [7; 32],
+            6,
+            REFUND_CONFIRMATIONS,
+            opened + 125,
+            &secret(SEQUENCER),
+        ),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+
+    // The sixth confirmation closes the order with a signed ledger event.
+    node.confirm(1_001, 1_006);
+    assert_eq!(
+        verifier.refund_chain_state(&collateral, done.txid),
+        Ok(RefundChainState::Seen { confirmations: 6 })
+    );
+    assert_eq!(confirm(6, opened + 130).unwrap(), true);
+    let status = fixture
+        .store
+        .pool_status(pool_id, opened + 140)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.open_exposure_sats, 0);
+    assert_eq!((status.orders_appealed, status.orders_refunded), (1, 1));
+    assert_eq!(status.orders_closed_without_appeal, 0);
+    assert_eq!(
+        fixture
+            .store
+            .order_events(pool_id, 0)
+            .unwrap()
+            .last()
+            .unwrap()
+            .record
+            .action
+            .kind,
+        PoolOrderActionKind::Release
+    );
+    let paid = fixture
+        .store
+        .refund_signing(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (paid.broadcast_at, paid.paid_at),
+        (Some(opened + 100), Some(opened + 130))
+    );
+    // Closing is done once; asking again changes nothing.
+    assert_eq!(confirm(7, opened + 150).unwrap(), true);
+    assert_eq!(fixture.store.order_events(pool_id, 0).unwrap().len(), 2);
+    assert!(fixture.store.refunds_in_flight().unwrap().is_empty());
+    // Reopening the database replays the ledger to the same state.
+    let reopened = SqliteSequencerStore::open(&fixture.path, key(SEQUENCER)).unwrap();
+    let replayed = reopened
+        .pool_status(pool_id, opened + 160)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (replayed.open_exposure_sats, replayed.orders_refunded),
+        (0, 1)
+    );
+
+    // If the collateral is spent by some other transaction, the refund can
+    // never confirm: the nodes say so and nothing is sent.
+    let mut other: Transaction = deserialize(&signed).unwrap();
+    other.output[0].value = miniscript::bitcoin::Amount::from_sat(999);
+    let taken = RefundCore::new();
+    *taken.spender.lock().unwrap() = Some((serialize(&other), Some(1_000)));
+    let taken_verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(taken.clone()),
+        [1; 32],
+        Arc::new(taken.clone()),
+        [2; 32],
+        fixture.registry.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        taken_verifier.broadcast_refund(&collateral, &signed),
+        Ok(RefundChainState::SpentByAnotherTransaction { .. })
+    ));
+    assert!(taken.sent.lock().unwrap().is_empty());
+    // Two nodes that do not agree give no answer at all.
+    let split_verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(node.clone()),
+        [1; 32],
+        Arc::new(RefundCore::new()),
+        [2; 32],
+        fixture.registry.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        split_verifier.refund_chain_state(&collateral, done.txid),
+        Err(BitcoinVerificationError::NodeDisagreement)
+    );
+}

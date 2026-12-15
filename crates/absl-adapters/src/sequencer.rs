@@ -213,6 +213,9 @@ CREATE TABLE IF NOT EXISTS sequencer_refund_signing (
     deadline INTEGER NOT NULL CHECK(deadline > opened_at),
     overdue INTEGER NOT NULL DEFAULT 0 CHECK(overdue IN (0, 1)),
     complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0, 1)),
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    broadcast_at INTEGER CHECK(broadcast_at IS NULL OR broadcast_at > 0),
+    paid_at INTEGER CHECK(paid_at IS NULL OR paid_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_refund_signatures (
@@ -531,6 +534,9 @@ pub enum OrderPhase {
     Released,
     /// Appealed, and the judges ruled no refund. Closed; capacity released.
     Dismissed,
+    /// Appealed, the judges ruled a refund, and the refund confirmed on
+    /// Bitcoin. Closed; capacity released.
+    Refunded,
 }
 
 impl OrderPhase {
@@ -606,6 +612,9 @@ pub struct PoolStatus {
     pub orders_open: u64,
     pub orders_closed_without_appeal: u64,
     pub orders_appealed: u64,
+    /// Appealed orders the judges ruled for the payer and whose refund has
+    /// confirmed on Bitcoin. Also counted in `orders_appealed`.
+    pub orders_refunded: u64,
     /// Share of finished orders that closed with no appeal, in basis points.
     /// `None` until at least one order has finished.
     pub no_appeal_rate_bps: Option<u32>,
@@ -643,6 +652,13 @@ pub struct RefundSigning {
     /// Once complete: the refund transaction with its witness attached,
     /// consensus-serialized and ready to broadcast.
     pub signed_transaction: Option<Vec<u8>>,
+    /// The refund transaction's id. Signatures do not change it.
+    pub txid: [u8; 32],
+    /// When this sequencer handed the transaction to its Bitcoin nodes.
+    pub broadcast_at: Option<u64>,
+    /// When both nodes showed it confirmed deeply enough and the order was
+    /// closed.
+    pub paid_at: Option<u64>,
 }
 
 /// Which party a verified relay-access request came from.
@@ -1621,9 +1637,12 @@ impl SqliteSequencerStore {
             signatures: Vec::new(),
             complete: false,
             signed_transaction: None,
+            txid: payout.compute_txid().to_byte_array(),
+            broadcast_at: None,
+            paid_at: None,
         };
         transaction.execute(
-            "INSERT INTO sequencer_refund_signing(pool_id, order_id, raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, leaf_script_hex, control_block_hex) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO sequencer_refund_signing(pool_id, order_id, raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, leaf_script_hex, control_block_hex, txid) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 pool_id.as_slice(),
                 order_id.as_slice(),
@@ -1635,7 +1654,8 @@ impl SqliteSequencerStore {
                 to_i64(now)?,
                 to_i64(deadline)?,
                 leaf.script_hex.as_str(),
-                leaf.control_block_hex.as_str()
+                leaf.control_block_hex.as_str(),
+                signing.txid.as_slice()
             ],
         )?;
         transaction.commit()?;
@@ -1730,6 +1750,122 @@ impl SqliteSequencerStore {
             .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
         transaction.commit()?;
         Ok(updated)
+    }
+
+    /// Fully signed refunds that are not yet paid, as (pool, order). The
+    /// daemon broadcasts these and watches them confirm.
+    pub fn refunds_in_flight(&self) -> Result<Vec<(PoolId, [u8; 32])>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare(
+            "SELECT pool_id, order_id FROM sequencer_refund_signing WHERE complete=1 AND paid_at IS NULL ORDER BY pool_id, order_id",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|(pool, order)| {
+                Ok((
+                    fixed::<32>(pool, "pool id")?,
+                    fixed::<32>(order, "order id")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Note that a fully signed refund was handed to the Bitcoin nodes.
+    pub fn record_refund_broadcast(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        now: u64,
+    ) -> Result<(), SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let updated = connection.execute(
+            "UPDATE sequencer_refund_signing SET broadcast_at=COALESCE(broadcast_at, ?3) WHERE pool_id=?1 AND order_id=?2 AND complete=1",
+            params![pool_id.as_slice(), order_id.as_slice(), to_i64(now)?],
+        )?;
+        if updated == 0 {
+            return Err(SequencerStoreError::RefundSigningNotOpen);
+        }
+        Ok(())
+    }
+
+    /// Close a refunded order. `confirmations` is what both Bitcoin nodes
+    /// agreed for the transaction `txid`; it must be this order's refund
+    /// transaction and at least `required_confirmations` deep. The order is
+    /// closed with a signed ledger event and its capacity is released.
+    /// Returns `false`, changing nothing, while the refund is too shallow.
+    pub fn record_refund_confirmed(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        txid: [u8; 32],
+        confirmations: u32,
+        required_confirmations: u32,
+        now: u64,
+        signing_key: &SecretKey,
+    ) -> Result<bool, SequencerStoreError> {
+        let action = {
+            let mut connection = self
+                .connection
+                .lock()
+                .map_err(|_| SequencerStoreError::LockPoisoned)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let signing = refund_signing(&transaction, pool_id, order_id)?
+                .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
+            if !signing.complete || signing.txid != txid || required_confirmations == 0 {
+                return Err(SequencerStoreError::InvalidRefundSignature);
+            }
+            // If an earlier call recorded the payment but could not append
+            // the release, finish the job now instead of leaving it half done.
+            if signing.paid_at.is_some()
+                && lifecycle_state_tx(&transaction, pool_id, order_id, &self.sequencer_key)?
+                    .is_some_and(|(_, _, released)| released)
+            {
+                return Ok(true);
+            }
+            if signing.paid_at.is_none() && confirmations < required_confirmations {
+                return Ok(false);
+            }
+            let chain: Vec<u8> = transaction.query_row(
+                "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
+                params![pool_id.as_slice()],
+                |row| row.get(0),
+            )?;
+            let chain = SignedPoolRegistrationV1::decode(&chain)?
+                .record
+                .chain_genesis_hash;
+            let row: (i64, i64, Vec<u8>, i64) = transaction.query_row(
+                "SELECT queue_sequence, sats_amount, request_commitment, block_sequence FROM sequencer_queue WHERE pool_id=?1 AND order_id=?2 AND status=1",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            transaction.execute(
+                "UPDATE sequencer_refund_signing SET paid_at=COALESCE(paid_at, ?3), broadcast_at=COALESCE(broadcast_at, ?3) WHERE pool_id=?1 AND order_id=?2",
+                params![pool_id.as_slice(), order_id.as_slice(), to_i64(now)?],
+            )?;
+            transaction.commit()?;
+            PoolOrderActionV1::release_for(
+                chain,
+                pool_id,
+                positive(row.3)?,
+                positive(row.0)?,
+                order_id,
+                positive(row.1)?,
+                fixed::<32>(&row.2, "request commitment")?,
+            )
+        };
+        self.append_lifecycle_event(action, now, signing_key)?;
+        Ok(true)
     }
 
     /// Put on hold every key holder that has not signed a refund whose
@@ -2861,9 +2997,10 @@ impl SqliteSequencerStore {
             action.order_id,
             &self.sequencer_key,
         )?;
-        let dismissed = no_refund_decided(&transaction, action.pool_id, action.order_id)?;
+        let dismissed = appeal_may_close(&transaction, action.pool_id, action.order_id)?;
         match action.kind {
-            // The judges ruled no refund on an appealed order: it closes.
+            // The judges ruled no refund on an appealed order, or its refund
+            // confirmed: it closes.
             PoolOrderActionKind::Release
                 if dismissed
                     && state.is_some_and(|(_, appealed, released)| appealed && !released) => {}
@@ -3335,6 +3472,7 @@ impl SqliteSequencerStore {
             orders_open: 0,
             orders_closed_without_appeal: 0,
             orders_appealed: 0,
+            orders_refunded: 0,
             no_appeal_rate_bps: None,
         };
         let add = |total: u64, sats: u64| {
@@ -3369,6 +3507,11 @@ impl SqliteSequencerStore {
                 OrderPhase::Dismissed => {
                     status.orders_accepted += 1;
                     status.orders_appealed += 1;
+                }
+                OrderPhase::Refunded => {
+                    status.orders_accepted += 1;
+                    status.orders_appealed += 1;
+                    status.orders_refunded += 1;
                 }
             }
         }
@@ -3540,6 +3683,16 @@ fn pool_order_summaries(
             }
         }
     }
+    let refunded: std::collections::HashSet<[u8; 32]> = {
+        let mut paid = connection.prepare(
+            "SELECT order_id FROM sequencer_refund_signing WHERE pool_id=?1 AND paid_at IS NOT NULL",
+        )?;
+        paid.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|order| fixed::<32>(order, "order id"))
+            .collect::<Result<_, _>>()?
+    };
     let mut statement = connection.prepare(
         "SELECT q.order_id, q.sats_amount, q.status, a.wallet_key FROM sequencer_queue q JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.pool_id = ?1 ORDER BY q.queue_sequence",
     )?;
@@ -3562,6 +3715,7 @@ fn pool_order_summaries(
                 OrderPhase::Rejected
             } else {
                 match events.get(&order_id).copied().unwrap_or_default() {
+                    (_, true, true) if refunded.contains(&order_id) => OrderPhase::Refunded,
                     (_, true, true) => OrderPhase::Dismissed,
                     (_, false, true) => OrderPhase::Released,
                     (_, true, false) => OrderPhase::Appealed,
@@ -3578,13 +3732,24 @@ fn pool_order_summaries(
         .collect()
 }
 
-fn no_refund_decided(
+/// An appealed order may be closed once the judges ruled no refund, or once
+/// the refund they ruled has confirmed on Bitcoin.
+fn appeal_may_close(
     connection: &Connection,
     pool_id: PoolId,
     order_id: [u8; 32],
 ) -> Result<bool, SequencerStoreError> {
-    Ok(judge_decision(connection, pool_id, order_id)?
-        .is_some_and(|decision| decision.record.outcome == JudgeOutcome::NoRefund))
+    let Some(decision) = judge_decision(connection, pool_id, order_id)? else {
+        return Ok(false);
+    };
+    if decision.record.outcome == JudgeOutcome::NoRefund {
+        return Ok(true);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2 AND paid_at IS NOT NULL)",
+        params![pool_id.as_slice(), order_id.as_slice()],
+        |row| row.get(0),
+    )?)
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -3602,9 +3767,23 @@ fn refund_signing(
     order_id: [u8; 32],
 ) -> Result<Option<RefundSigning>, SequencerStoreError> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, i64, i64, i64, i64, i64, i64, String, String)> = connection
+    let row: Option<(
+        Vec<u8>,
+        Vec<u8>,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        Vec<u8>,
+        Option<i64>,
+        Option<i64>,
+    )> = connection
         .query_row(
-            "SELECT raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, complete, leaf_script_hex, control_block_hex FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2",
+            "SELECT raw_transaction, sighash, refund_sats, miner_fee_sats, signatures_needed, opened_at, deadline, complete, leaf_script_hex, control_block_hex, txid, broadcast_at, paid_at FROM sequencer_refund_signing WHERE pool_id=?1 AND order_id=?2",
             params![pool_id.as_slice(), order_id.as_slice()],
             |row| {
                 Ok((
@@ -3618,6 +3797,9 @@ fn refund_signing(
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )
@@ -3633,6 +3815,9 @@ fn refund_signing(
         complete,
         leaf_script_hex,
         control_block_hex,
+        txid,
+        broadcast_at,
+        paid_at,
     )) = row
     else {
         return Ok(None);
@@ -3683,6 +3868,9 @@ fn refund_signing(
         signatures,
         complete: complete != 0,
         signed_transaction,
+        txid: fixed::<32>(&txid, "refund txid")?,
+        broadcast_at: broadcast_at.map(positive).transpose()?,
+        paid_at: paid_at.map(positive).transpose()?,
     }))
 }
 
@@ -4333,7 +4521,7 @@ fn lifecycle_state_conn(
     let mut sequence = 1_u64;
     let mut previous_hash = [0_u8; 32];
     let mut state: Option<(u64, bool, bool)> = None;
-    let dismissed = no_refund_decided(connection, pool_id, order_id)?;
+    let dismissed = appeal_may_close(connection, pool_id, order_id)?;
     for row in rows {
         let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
         if event.record.event_sequence != sequence
@@ -4416,7 +4604,7 @@ fn lifecycle_state_tx(
     let mut sequence = 1_u64;
     let mut previous_hash = [0_u8; 32];
     let mut state: Option<(u64, bool, bool)> = None;
-    let dismissed = no_refund_decided(transaction, pool_id, order_id)?;
+    let dismissed = appeal_may_close(transaction, pool_id, order_id)?;
     for row in rows {
         let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
         if event.record.event_sequence != sequence

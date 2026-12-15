@@ -15,7 +15,9 @@ use absl_adapters::{
         BitcoinCollateralVerifier, BitcoinVerificationError, CollateralState,
         PoolCollateralRequest, SqliteOutpointRegistry,
     },
-    bitcoin_core::{BitcoinCoreClient, BitcoinCoreQuorumVerifier},
+    bitcoin_core::{
+        BitcoinCoreClient, BitcoinCoreQuorumVerifier, REFUND_CONFIRMATIONS, RefundChainState,
+    },
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
         FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RefundSigning,
@@ -211,6 +213,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         signing_key: Arc::new(secret),
     };
     let worker_key = state.signing_key.clone();
+    let monitor_key = state.signing_key.clone();
 
     let bind: SocketAddr = env::var("ABSL_SEQUENCER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8090".into())
@@ -235,6 +238,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             monitor_store,
             monitor_requests,
             recheck_interval,
+            monitor_key,
         )
         .await;
     });
@@ -534,12 +538,89 @@ fn advance_judging(
     Ok((opened, stepped, stalled))
 }
 
+/// Broadcast every fully signed refund, and close each order whose refund
+/// both nodes show at least [`REFUND_CONFIRMATIONS`] deep. Returns (refunds
+/// newly broadcast, orders closed as refunded).
+///
+/// Once a refund confirms, the pool's registered collateral output is spent.
+/// The collateral monitor then halts the pool until its successor output is
+/// registered; that is deliberate and is not undone here.
+fn advance_refunds(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+    signing_key: &SecretKey,
+) -> Result<(usize, usize), &'static str> {
+    let now = unix_time();
+    let (mut broadcast, mut paid) = (0, 0);
+    for (pool_id, order_id) in store
+        .refunds_in_flight()
+        .map_err(|_| "refunds_not_listed")?
+    {
+        let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
+            continue;
+        };
+        let Some(signing) = store
+            .refund_signing(pool_id, order_id)
+            .map_err(|_| "refund_not_read")?
+        else {
+            continue;
+        };
+        let Some(signed) = signing.signed_transaction.as_deref() else {
+            continue;
+        };
+        let state = match verifier.broadcast_refund(request, signed) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!(
+                    "refund for order {} not broadcast: {}",
+                    encode_hex(&order_id),
+                    error.reason_code()
+                );
+                continue;
+            }
+        };
+        match state {
+            RefundChainState::NotSeen => {}
+            RefundChainState::SpentByAnotherTransaction { txid } => eprintln!(
+                "refund for order {} cannot confirm: the collateral was spent by another transaction {}; this needs a person",
+                encode_hex(&order_id),
+                encode_hex(&txid.iter().rev().copied().collect::<Vec<_>>())
+            ),
+            RefundChainState::Seen { confirmations } => {
+                if signing.broadcast_at.is_none() {
+                    store
+                        .record_refund_broadcast(pool_id, order_id, now)
+                        .map_err(|_| "refund_broadcast_not_recorded")?;
+                    broadcast += 1;
+                }
+                if store
+                    .record_refund_confirmed(
+                        pool_id,
+                        order_id,
+                        signing.txid,
+                        confirmations,
+                        REFUND_CONFIRMATIONS,
+                        now,
+                        signing_key,
+                    )
+                    .map_err(|_| "refund_confirmation_not_recorded")?
+                {
+                    paid += 1;
+                }
+            }
+        }
+    }
+    Ok((broadcast, paid))
+}
+
 async fn revalidation_worker(
     verifier: Arc<BitcoinCoreQuorumVerifier>,
     registry: Arc<SqliteOutpointRegistry>,
     store: Arc<SqliteSequencerStore>,
     requests: Vec<PoolCollateralRequest>,
     interval: Duration,
+    signing_key: Arc<SecretKey>,
 ) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -586,6 +667,33 @@ async fn revalidation_worker(
                 }
                 Ok(Err(reason)) => eprintln!("judging tick failed: {reason}"),
                 Err(_) => eprintln!("judging tick task failed"),
+            }
+        }
+        if !requests.is_empty() {
+            let verifier_for_refunds = verifier.clone();
+            let store_for_refunds = store.clone();
+            let requests_for_refunds = requests.clone();
+            let key_for_refunds = signing_key.clone();
+            match tokio::task::spawn_blocking(move || {
+                advance_refunds(
+                    &verifier_for_refunds,
+                    &store_for_refunds,
+                    &requests_for_refunds,
+                    &key_for_refunds,
+                )
+            })
+            .await
+            {
+                Ok(Ok((broadcast, paid))) => {
+                    if broadcast > 0 {
+                        eprintln!("refunds: {broadcast} refund transactions broadcast");
+                    }
+                    if paid > 0 {
+                        eprintln!("refunds: {paid} orders closed after their refund confirmed");
+                    }
+                }
+                Ok(Err(reason)) => eprintln!("refund tick failed: {reason}"),
+                Err(_) => eprintln!("refund tick task failed"),
             }
         }
         for request in &requests {
@@ -887,6 +995,9 @@ fn refund_signing_json(signing: &RefundSigning) -> serde_json::Value {
         "signatures": signatures,
         "complete": signing.complete,
         "signed_transaction_hex": signing.signed_transaction.as_deref().map(encode_hex),
+        "txid": encode_hex(&signing.txid.iter().rev().copied().collect::<Vec<_>>()),
+        "broadcast_at": signing.broadcast_at,
+        "paid_at": signing.paid_at,
     })
 }
 
@@ -1250,6 +1361,7 @@ async fn pool_status(
         "orders_open": status.orders_open,
         "orders_closed_without_appeal": status.orders_closed_without_appeal,
         "orders_appealed": status.orders_appealed,
+        "orders_refunded": status.orders_refunded,
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
         "held_for_judging": status.held_for_judging,
         "committee": status.committee_stage.map(|stage| {

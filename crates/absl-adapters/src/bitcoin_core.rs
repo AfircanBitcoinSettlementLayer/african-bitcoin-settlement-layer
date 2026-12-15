@@ -93,6 +93,31 @@ pub trait BitcoinCoreRpc: Send + Sync {
     ) -> Result<(u32, Vec<u64>), BitcoinVerificationError> {
         Err(BitcoinVerificationError::Unavailable)
     }
+
+    /// Hand a signed transaction to the node for relay and return its txid.
+    /// Implementations that cannot broadcast must return an error.
+    fn send_raw_transaction(
+        &self,
+        _raw_transaction: &[u8],
+    ) -> Result<[u8; 32], BitcoinVerificationError> {
+        Err(BitcoinVerificationError::Unavailable)
+    }
+}
+
+/// Confirmations a refund needs, by both nodes' agreement, before the order
+/// it pays is closed. The same depth collateral needs before it is accepted.
+pub const REFUND_CONFIRMATIONS: u32 = 6;
+
+/// Where a refund transaction stands on Bitcoin, by both nodes' agreement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefundChainState {
+    /// Neither node knows a transaction spending the collateral.
+    NotSeen,
+    /// Both nodes have the refund, in the mempool (0) or in a block.
+    Seen { confirmations: u32 },
+    /// Both nodes report the collateral spent by a different transaction.
+    /// The refund can never confirm; this needs a person.
+    SpentByAnotherTransaction { txid: [u8; 32] },
 }
 
 /// How many recent blocks the fee gauge reads.
@@ -255,6 +280,27 @@ impl BitcoinCoreRpc for BitcoinCoreClient {
             medians.push(median);
         }
         Ok((tip, medians))
+    }
+
+    fn send_raw_transaction(
+        &self,
+        raw_transaction: &[u8],
+    ) -> Result<[u8; 32], BitcoinVerificationError> {
+        let transaction: Transaction = consensus::deserialize(raw_transaction)
+            .map_err(|_| BitcoinVerificationError::InvalidRequest)?;
+        let hex: String = raw_transaction
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let value = self.call("sendrawtransaction", json!([hex]))?;
+        let reported = value
+            .as_str()
+            .and_then(|text| Txid::from_str(text).ok())
+            .ok_or(BitcoinVerificationError::Unavailable)?;
+        if reported != transaction.compute_txid() {
+            return Err(BitcoinVerificationError::Unavailable);
+        }
+        Ok(reported.to_byte_array())
     }
 
     fn get_txout(
@@ -435,6 +481,97 @@ impl BitcoinCoreQuorumVerifier {
             return Err(BitcoinVerificationError::Unavailable);
         }
         Ok((primary.tip_height, primary.tip_hash))
+    }
+
+    /// Where the refund that spends `request`'s single collateral output
+    /// stands. Both nodes must agree on the chain tip and on what, if
+    /// anything, spends the collateral; otherwise there is no answer and the
+    /// caller tries again later.
+    pub fn refund_chain_state(
+        &self,
+        request: &PoolCollateralRequest,
+        refund_txid: [u8; 32],
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
+        let [outpoint] = request.outpoints.as_slice() else {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        };
+        let before = self.primary.chain_snapshot()?;
+        if before.chain != "signet"
+            || self.secondary.chain_snapshot()? != before
+            || self.primary.genesis_hash()? != request.chain_genesis_hash
+            || self.secondary.genesis_hash()? != request.chain_genesis_hash
+        {
+            return Err(BitcoinVerificationError::NodeDisagreement);
+        }
+        let first = self.primary.get_spending_transaction(*outpoint)?;
+        let second = self.secondary.get_spending_transaction(*outpoint)?;
+        if first != second {
+            return Err(BitcoinVerificationError::NodeDisagreement);
+        }
+        let state = match first {
+            None => RefundChainState::NotSeen,
+            Some(spender) if spender.txid != refund_txid => {
+                RefundChainState::SpentByAnotherTransaction { txid: spender.txid }
+            }
+            Some(spender) => {
+                // A confirmation count must match the height the node gives.
+                let confirmations = match spender.block_height {
+                    Some(height) => before
+                        .tip_height
+                        .checked_sub(height)
+                        .and_then(|depth| depth.checked_add(1))
+                        .filter(|expected| {
+                            spender.block_hash.is_some() && *expected == spender.confirmations
+                        })
+                        .ok_or(BitcoinVerificationError::NodeDisagreement)?,
+                    None if spender.block_hash.is_none() && spender.confirmations == 0 => 0,
+                    None => return Err(BitcoinVerificationError::NodeDisagreement),
+                };
+                RefundChainState::Seen { confirmations }
+            }
+        };
+        if self.primary.chain_snapshot()? != before || self.secondary.chain_snapshot()? != before {
+            return Err(BitcoinVerificationError::ChainChangedDuringVerification);
+        }
+        Ok(state)
+    }
+
+    /// Broadcast a signed refund transaction, unless the nodes already have
+    /// it. It must spend exactly `request`'s single collateral output. If the
+    /// collateral is already spent by another transaction nothing is sent.
+    /// Returns where the refund stands after the attempt.
+    ///
+    /// The transaction is handed to both nodes. The first node must accept
+    /// it; the second may refuse because it already received it by relay.
+    pub fn broadcast_refund(
+        &self,
+        request: &PoolCollateralRequest,
+        signed_transaction: &[u8],
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
+        let transaction: Transaction = consensus::deserialize(signed_transaction)
+            .map_err(|_| BitcoinVerificationError::InvalidRequest)?;
+        let [outpoint] = request.outpoints.as_slice() else {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        };
+        let [input] = transaction.input.as_slice() else {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        };
+        if input.previous_output.txid.to_byte_array() != outpoint.txid
+            || input.previous_output.vout != outpoint.vout
+            || input.witness.is_empty()
+        {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        }
+        let txid = transaction.compute_txid().to_byte_array();
+        let state = self.refund_chain_state(request, txid)?;
+        if state != RefundChainState::NotSeen {
+            return Ok(state);
+        }
+        if self.primary.send_raw_transaction(signed_transaction)? != txid {
+            return Err(BitcoinVerificationError::Unavailable);
+        }
+        let _ = self.secondary.send_raw_transaction(signed_transaction);
+        Ok(RefundChainState::Seen { confirmations: 0 })
     }
 
     /// Recheck a registered pool and persist a fail-closed halt on any
