@@ -263,3 +263,43 @@ fn panels_are_three_then_five_and_a_strict_majority_decides() {
         JudgeStep::KeyHolders
     );
 }
+
+#[test]
+fn a_refund_needs_the_signers_and_a_split_goes_to_a_second_vote_before_it_binds() {
+    use KeyHolderRuling::{BindingRefund, NoRefund, Refund, SecondVote, Undecided};
+    use absl_engine::committee::{KeyHolderRuling, key_holder_ruling};
+    // Stage one: three key holders, two sign. Two votes settle either way,
+    // so there is never a second vote.
+    assert_eq!(key_holder_ruling(3, 2, 2, 0, false), Refund);
+    assert_eq!(key_holder_ruling(3, 2, 2, 1, false), Refund);
+    assert_eq!(key_holder_ruling(3, 2, 1, 2, false), NoRefund);
+    assert_eq!(key_holder_ruling(3, 2, 1, 1, false), Undecided);
+
+    // Stage two: five key holders, four sign.
+    // No refund needs only the majority: nothing has to be signed.
+    assert_eq!(key_holder_ruling(5, 4, 0, 3, false), NoRefund);
+    assert_eq!(key_holder_ruling(5, 4, 2, 3, false), NoRefund);
+    // Four for a refund: the four who voted for it can sign it.
+    assert_eq!(key_holder_ruling(5, 4, 4, 0, false), Refund);
+    assert_eq!(key_holder_ruling(5, 4, 4, 1, false), Refund);
+    // Three for a refund with two still to vote: wait, it can still reach four.
+    assert_eq!(key_holder_ruling(5, 4, 3, 0, false), Undecided);
+    assert_eq!(key_holder_ruling(5, 4, 3, 1, false), Undecided);
+    // Three against two: a majority, but four cannot be reached. Vote again.
+    assert_eq!(key_holder_ruling(5, 4, 3, 2, false), SecondVote);
+    // The same split after the second vote binds the other two to sign.
+    assert_eq!(key_holder_ruling(5, 4, 3, 2, true), BindingRefund);
+    // A second vote can also settle it outright, either way.
+    assert_eq!(key_holder_ruling(5, 4, 4, 1, true), Refund);
+    assert_eq!(key_holder_ruling(5, 4, 2, 3, true), NoRefund);
+    assert_eq!(key_holder_ruling(5, 4, 3, 0, true), Undecided);
+
+    // Stage three: nine key holders, six sign.
+    assert_eq!(key_holder_ruling(9, 6, 6, 0, false), Refund);
+    assert_eq!(key_holder_ruling(9, 6, 5, 4, false), SecondVote);
+    assert_eq!(key_holder_ruling(9, 6, 5, 3, false), Undecided);
+    assert_eq!(key_holder_ruling(9, 6, 5, 4, true), BindingRefund);
+    assert_eq!(key_holder_ruling(9, 6, 4, 5, false), NoRefund);
+    // Impossible counts settle nothing.
+    assert_eq!(key_holder_ruling(3, 2, 3, 3, false), Undecided);
+}

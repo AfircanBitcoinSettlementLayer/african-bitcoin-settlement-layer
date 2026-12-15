@@ -12,7 +12,7 @@ The normal order remains fully reserved while disputed. The special pro-rata cla
 
 There is one appeal rule. After the provider reports `FIAT_PAID`, the payer has 30 minutes from the sequencer’s recorded time to appeal. If the provider reports nothing, the payer may appeal once 46 minutes have passed since the order was accepted, and that path stays open. An earlier draft allowed a 72-hour filing period with a five-day cap; it was removed in December 2026 because it conflicted with the appeal window. For a default, the working exact-sats formula is based on the undelivered local value as a proportion of the agreed local amount, multiplied by the original sats principal, rounded up and capped at the original principal; confirmed sats refunds are deducted. No BTC price or fiat conversion changes the principal after the trade.
 
-For example, if a 10,000-sat order covered 100 units of local value and the panel finds that 25 units were undelivered, the working formula gives 2,500 sats before subtracting any confirmed sats refund. The panel decides the factual inputs; the engine only calculates from them.
+A case has two possible endings: the payer is refunded, or is not. A refund is always the full amount the payer sent. For example, a ruling for the payer on a 10,000-sat order refunds 10,000 sats. There is no partial refund.
 
 ## Who votes and how
 

@@ -52,6 +52,31 @@ pub enum FixedPayoutError {
 pub fn build_f1_payout_transaction_v1(
     request: &FixedPayoutRequestV1,
 ) -> Result<Transaction, FixedPayoutError> {
+    build_fixed_payout(
+        request,
+        Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
+    )
+}
+
+/// Build a P1 refund transaction: the committee-only spend of active
+/// collateral `C` that pays decided refunds. It has one C input, pays every
+/// listed principal exactly, and returns the rest to the successor collateral
+/// output, which is placed last. The fee is subtracted only from the
+/// successor, never from a refund. There is no relative timelock.
+///
+/// Script cannot check a decision. Each key holder must run
+/// [`check_p1_refund_transaction_v1`] against the published decision before
+/// signing.
+pub fn build_p1_refund_transaction_v1(
+    request: &FixedPayoutRequestV1,
+) -> Result<Transaction, FixedPayoutError> {
+    build_fixed_payout(request, Sequence::ENABLE_RBF_NO_LOCKTIME)
+}
+
+fn build_fixed_payout(
+    request: &FixedPayoutRequestV1,
+    sequence: Sequence,
+) -> Result<Transaction, FixedPayoutError> {
     if request.claims.is_empty() {
         return Err(FixedPayoutError::EmptyClaims);
     }
@@ -114,7 +139,7 @@ pub fn build_f1_payout_transaction_v1(
         input: vec![TxIn {
             previous_output: request.source_outpoint,
             script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
+            sequence,
             witness: Default::default(),
         }],
         output: outputs,
@@ -132,6 +157,146 @@ pub fn check_f1_payout_transaction_v1(
     expected_fee_sats: u64,
     minimum_output_sats: u64,
 ) -> Result<u64, FixedPayoutError> {
+    check_fixed_payout(
+        transaction,
+        source_outpoint,
+        source_value_sats,
+        expected_claims,
+        expected_successor_script_pubkey,
+        expected_fee_sats,
+        minimum_output_sats,
+        Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
+    )
+}
+
+/// Recheck a P1 refund transaction without trusting its builder: one C input,
+/// each refund paid in full to its script, the remainder back to the
+/// successor collateral, and exactly the expected fee. A key holder runs this
+/// with the refunds taken from published decisions before signing.
+pub fn check_p1_refund_transaction_v1(
+    transaction: &Transaction,
+    source_outpoint: OutPoint,
+    source_value_sats: u64,
+    expected_claims: &[ClaimantPayoutV1],
+    expected_successor_script_pubkey: &ScriptBuf,
+    expected_fee_sats: u64,
+    minimum_output_sats: u64,
+) -> Result<u64, FixedPayoutError> {
+    check_fixed_payout(
+        transaction,
+        source_outpoint,
+        source_value_sats,
+        expected_claims,
+        expected_successor_script_pubkey,
+        expected_fee_sats,
+        minimum_output_sats,
+        Sequence::ENABLE_RBF_NO_LOCKTIME,
+    )
+}
+
+/// The message each committee key signs for a one-input script-path spend of
+/// `leaf`: the BIP341 signature hash with the default type, which commits to
+/// every output. `None` if the leaf's hex is malformed or the transaction
+/// does not have exactly one input.
+#[must_use]
+pub fn committee_spend_sighash(
+    transaction: &Transaction,
+    source_value_sats: u64,
+    source_script_pubkey: &ScriptBuf,
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+) -> Option<[u8; 32]> {
+    use miniscript::bitcoin::{
+        TapLeafHash, TapSighashType,
+        hashes::Hash,
+        sighash::{Prevouts, SighashCache},
+        taproot::LeafVersion,
+    };
+    if transaction.input.len() != 1 || leaf.script_hex.len() % 2 != 0 {
+        return None;
+    }
+    let script = (0..leaf.script_hex.len() / 2)
+        .map(|index| u8::from_str_radix(leaf.script_hex.get(index * 2..index * 2 + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let leaf_hash =
+        TapLeafHash::from_script(&ScriptBuf::from_bytes(script), LeafVersion::TapScript);
+    let prevout = TxOut {
+        value: Amount::from_sat(source_value_sats),
+        script_pubkey: source_script_pubkey.clone(),
+    };
+    SighashCache::new(transaction)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[prevout]),
+            leaf_hash,
+            TapSighashType::Default,
+        )
+        .ok()
+        .map(|hash| hash.to_byte_array())
+}
+
+/// Attach the committee's signatures to a one-input script-path spend of
+/// `leaf`, giving a transaction that can be broadcast.
+///
+/// A committee leaf lists its keys in order; the witness carries one item per
+/// key in reverse order, a signature where that key signed and an empty item
+/// where it did not, then the leaf script and its control block. Signatures
+/// by keys that are not in the leaf are ignored. This does not count or
+/// verify signatures: the caller must already hold enough valid ones.
+/// `None` if the leaf's hex is malformed or the transaction does not have
+/// exactly one input.
+#[must_use]
+pub fn assemble_committee_spend(
+    transaction: &Transaction,
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+    signatures: &[([u8; 32], [u8; 64])],
+) -> Option<Transaction> {
+    fn bytes(hex: &str) -> Option<Vec<u8>> {
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        (0..hex.len() / 2)
+            .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
+            .collect()
+    }
+    if transaction.input.len() != 1 {
+        return None;
+    }
+    let script = ScriptBuf::from_bytes(bytes(&leaf.script_hex)?);
+    let control_block = bytes(&leaf.control_block_hex)?;
+    // The leaf's keys, in script order: every 32-byte push.
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    for instruction in script.instructions() {
+        if let Ok(miniscript::bitcoin::script::Instruction::PushBytes(push)) = instruction {
+            if let Ok(key) = <[u8; 32]>::try_from(push.as_bytes()) {
+                keys.push(key);
+            }
+        }
+    }
+    let mut witness = miniscript::bitcoin::Witness::new();
+    for key in keys.iter().rev() {
+        match signatures.iter().find(|(signer, _)| signer == key) {
+            Some((_, signature)) => witness.push(signature),
+            None => witness.push([]),
+        }
+    }
+    witness.push(script.as_bytes());
+    witness.push(control_block);
+    let mut signed = transaction.clone();
+    signed.input[0].witness = witness;
+    Some(signed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_fixed_payout(
+    transaction: &Transaction,
+    source_outpoint: OutPoint,
+    source_value_sats: u64,
+    expected_claims: &[ClaimantPayoutV1],
+    expected_successor_script_pubkey: &ScriptBuf,
+    expected_fee_sats: u64,
+    minimum_output_sats: u64,
+    expected_sequence: Sequence,
+) -> Result<u64, FixedPayoutError> {
     if expected_claims.is_empty()
         || expected_successor_script_pubkey.is_empty()
         || expected_fee_sats == 0
@@ -141,7 +306,7 @@ pub fn check_f1_payout_transaction_v1(
         || transaction.input.len() != 1
         || transaction.output.len() != expected_claims.len() + 1
         || transaction.input[0].previous_output != source_outpoint
-        || transaction.input[0].sequence.to_consensus_u32() != u32::from(F1_CSV_DELAY_BLOCKS)
+        || transaction.input[0].sequence != expected_sequence
     {
         return Err(FixedPayoutError::InvalidRequest);
     }

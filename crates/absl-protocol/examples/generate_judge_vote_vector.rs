@@ -4,11 +4,9 @@
 //! Usage: `cargo run -p absl-protocol --example generate_judge_vote_vector`.
 //! The private keys are public test data.
 
-use absl_protocol::{
-    dispute_vote::DisputeVoteOutcome,
-    judge_vote::{
-        JudgeDecisionV1, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
-    },
+use absl_protocol::judge_vote::{
+    JudgeDecisionV1, JudgeOutcome, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1,
+    SignedJudgeVoteV1,
 };
 use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde_json::json;
@@ -32,9 +30,9 @@ fn xonly(bytes: &[u8; 32]) -> [u8; 32] {
 
 fn main() {
     let outcomes = [
-        DisputeVoteOutcome::Default,
-        DisputeVoteOutcome::Dismiss,
-        DisputeVoteOutcome::Default,
+        JudgeOutcome::Refund,
+        JudgeOutcome::NoRefund,
+        JudgeOutcome::Refund,
     ];
     let votes: Vec<SignedJudgeVoteV1> = JUDGE_SECRETS
         .iter()
@@ -62,7 +60,7 @@ fn main() {
         order_id: [0x22; 32],
         round: 1,
         body: JudgingBody::OutsideJudges,
-        outcome: DisputeVoteOutcome::Default,
+        outcome: JudgeOutcome::Refund,
         votes_for: 2,
         panel_size: 3,
         votes_commitment: JudgeDecisionV1::votes_commitment_for(&votes)

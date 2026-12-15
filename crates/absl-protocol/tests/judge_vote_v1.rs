@@ -1,9 +1,8 @@
 use absl_protocol::{
-    dispute_vote::DisputeVoteOutcome,
     errors::ProtocolError,
     judge_vote::{
-        JUDGE_DECISION_V1_LEN, JUDGE_VOTE_V1_LEN, JudgeDecisionV1, JudgeVoteV1, JudgingBody,
-        SIGNED_JUDGE_DECISION_V1_LEN, SIGNED_JUDGE_VOTE_V1_LEN, SignedJudgeDecisionV1,
+        JUDGE_DECISION_V1_LEN, JUDGE_VOTE_V1_LEN, JudgeDecisionV1, JudgeOutcome, JudgeVoteV1,
+        JudgingBody, SIGNED_JUDGE_DECISION_V1_LEN, SIGNED_JUDGE_VOTE_V1_LEN, SignedJudgeDecisionV1,
         SignedJudgeVoteV1,
     },
 };
@@ -20,7 +19,7 @@ fn xonly(byte: u8) -> [u8; 32] {
 }
 
 // Judges 30, 31, 32; sequencer 21.
-fn vote(judge: u8, outcome: DisputeVoteOutcome) -> JudgeVoteV1 {
+fn vote(judge: u8, outcome: JudgeOutcome) -> JudgeVoteV1 {
     JudgeVoteV1 {
         chain_genesis_hash: [1; 32],
         pool_id: [2; 32],
@@ -33,7 +32,7 @@ fn vote(judge: u8, outcome: DisputeVoteOutcome) -> JudgeVoteV1 {
     }
 }
 
-fn signed(judge: u8, outcome: DisputeVoteOutcome) -> SignedJudgeVoteV1 {
+fn signed(judge: u8, outcome: JudgeOutcome) -> SignedJudgeVoteV1 {
     SignedJudgeVoteV1::sign(vote(judge, outcome), &secret(judge)).unwrap()
 }
 
@@ -44,7 +43,7 @@ fn decision(votes_for: u8, panel_size: u8) -> JudgeDecisionV1 {
         order_id: [3; 32],
         round: 1,
         body: JudgingBody::OutsideJudges,
-        outcome: DisputeVoteOutcome::Default,
+        outcome: JudgeOutcome::Refund,
         votes_for,
         panel_size,
         votes_commitment: [8; 32],
@@ -54,13 +53,8 @@ fn decision(votes_for: u8, panel_size: u8) -> JudgeDecisionV1 {
 }
 
 #[test]
-fn vote_round_trips_with_fixed_lengths_for_every_outcome() {
-    for (outcome, code) in [
-        (DisputeVoteOutcome::Default, 1),
-        (DisputeVoteOutcome::Dismiss, 2),
-        (DisputeVoteOutcome::Cure, 3),
-        (DisputeVoteOutcome::Frivolous, 4),
-    ] {
+fn vote_round_trips_with_fixed_lengths_for_both_outcomes() {
+    for (outcome, code) in [(JudgeOutcome::Refund, 1), (JudgeOutcome::NoRefund, 2)] {
         let signed = signed(30, outcome);
         let wire = signed.encode().unwrap();
         assert_eq!(JUDGE_VOTE_V1_LEN, 186);
@@ -75,10 +69,10 @@ fn vote_round_trips_with_fixed_lengths_for_every_outcome() {
 #[test]
 fn only_the_named_judge_can_sign_and_a_vote_cannot_be_changed_or_moved() {
     assert_eq!(
-        SignedJudgeVoteV1::sign(vote(30, DisputeVoteOutcome::Default), &secret(31)),
+        SignedJudgeVoteV1::sign(vote(30, JudgeOutcome::Refund), &secret(31)),
         Err(ProtocolError::InvalidJudgeVote)
     );
-    let wire = signed(30, DisputeVoteOutcome::Default).encode().unwrap();
+    let wire = signed(30, JudgeOutcome::Refund).encode().unwrap();
     // A refund vote turned into a dismissal.
     let mut flipped = wire;
     flipped[145] = 2;
@@ -102,37 +96,39 @@ fn vote_rejects_invalid_fields_outcome_tag_and_length() {
     for broken in [
         JudgeVoteV1 {
             chain_genesis_hash: [0; 32],
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
             pool_id: [0; 32],
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
             order_id: [0; 32],
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
             reasons_commitment: [0; 32],
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
             issued_at: 0,
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
             round: 0,
-            ..vote(30, DisputeVoteOutcome::Default)
+            ..vote(30, JudgeOutcome::Refund)
         },
         JudgeVoteV1 {
-            round: 4,
-            ..vote(30, DisputeVoteOutcome::Default)
+            round: 5,
+            ..vote(30, JudgeOutcome::Refund)
         },
     ] {
         assert_eq!(broken.validate(), Err(ProtocolError::InvalidJudgeVote));
     }
-    let wire = vote(30, DisputeVoteOutcome::Default).encode().unwrap();
-    for outcome in [0, 5] {
+    let wire = vote(30, JudgeOutcome::Refund).encode().unwrap();
+    // Only refund and no refund exist. The older ballot's other codes, and
+    // any code for a partial refund, are not votes.
+    for outcome in [0, 3, 4, 5] {
         let mut bad = wire;
         bad[145] = outcome;
         assert_eq!(
@@ -165,6 +161,21 @@ fn decision_round_trips_and_only_the_sequencer_key_can_sign() {
         SignedJudgeDecisionV1::sign(decision(2, 3), &secret(30)),
         Err(ProtocolError::InvalidJudgeDecision)
     );
+    // A second-vote decision in round four has its own body code.
+    let second = SignedJudgeDecisionV1::sign(
+        JudgeDecisionV1 {
+            round: 4,
+            body: JudgingBody::KeyHoldersSecondVote,
+            votes_for: 3,
+            panel_size: 5,
+            ..decision(2, 3)
+        },
+        &secret(21),
+    )
+    .unwrap();
+    let second_wire = second.encode().unwrap();
+    assert_eq!((second_wire[112], second_wire[113]), (4, 3));
+    assert_eq!(SignedJudgeDecisionV1::decode(&second_wire).unwrap(), second);
     // The outcome and the count cannot be changed after signing.
     let mut flipped = wire;
     flipped[114] = 2;
@@ -191,7 +202,7 @@ fn a_decision_must_be_a_strict_majority_of_the_judges_asked() {
         );
     }
     let wire = decision(2, 3).encode().unwrap();
-    for body in [0, 3] {
+    for body in [0, 4] {
         let mut bad = wire;
         bad[113] = body;
         assert_eq!(
@@ -207,9 +218,9 @@ fn a_decision_must_be_a_strict_majority_of_the_judges_asked() {
 
 #[test]
 fn the_votes_commitment_covers_every_vote_in_any_order() {
-    let a = signed(30, DisputeVoteOutcome::Default);
-    let b = signed(31, DisputeVoteOutcome::Default);
-    let dissent = signed(32, DisputeVoteOutcome::Dismiss);
+    let a = signed(30, JudgeOutcome::Refund);
+    let b = signed(31, JudgeOutcome::Refund);
+    let dissent = signed(32, JudgeOutcome::NoRefund);
     let all =
         JudgeDecisionV1::votes_commitment_for(&[a.clone(), b.clone(), dissent.clone()]).unwrap();
     assert_eq!(
@@ -224,8 +235,8 @@ fn the_votes_commitment_covers_every_vote_in_any_order() {
     assert_ne!(
         JudgeDecisionV1::votes_commitment_for(&[
             a,
-            signed(31, DisputeVoteOutcome::Cure),
-            signed(32, DisputeVoteOutcome::Dismiss)
+            signed(31, JudgeOutcome::NoRefund),
+            signed(32, JudgeOutcome::NoRefund)
         ])
         .unwrap(),
         all

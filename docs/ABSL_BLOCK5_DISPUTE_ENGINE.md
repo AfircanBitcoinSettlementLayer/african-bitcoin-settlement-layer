@@ -11,7 +11,7 @@ The decision is an adjudication result. It is not a Bitcoin spend. A final provi
 ## Implemented
 
 - Single appeal rule (`AppealClock`, 2026-12-14): after a recorded `FIAT_PAID`, an appeal is accepted from the sequencer's append time until 30 minutes later. If the provider reports nothing, the payer may appeal once 46 minutes (the 60-second invoice lifetime plus the longest 45-minute delivery class) have passed since the accepting pool block. That path has no closing time, and after it is used the provider can no longer report `FIAT_PAID` for that order. The earlier latest-of-three clock with a 72-hour filing period and five-day cap is removed.
-- Pro-rata exact-sats award calculation: `ceil(principal × undelivered local amount / quoted local amount)`, capped at the original sats principal, less confirmed sats refunds. No fiat-to-BTC conversion occurs.
+- Refund amount: a ruling for the payer refunds the order's full sats principal, less any refund already confirmed on Bitcoin for that order. There is no partial award (removed 2026-12-15: a case ends in a full refund or no refund). No fiat-to-BTC conversion occurs.
 - Frozen dispute-panel weight calculation, separate from governance: standard panel 5 providers + up to 2 wallets; appeal panel 8 providers + up to 3 wallets. The 4+1 small-claim panel remains as a legacy calculation fixture but is not routed. Wallet share comes from actual seats, capped at 30%, and wallet seats split that share equally. Providers receive the remainder, weighted by integer square root of collateral sats. Any one provider ownership group is capped at 20% of total panel weight. Collateral and ownership groups are frozen with the roster.
 - Trade parties and seats sharing trade-party control are excluded. Provider seats need positive collateral and a nonzero ownership-group ID; wallet seats need no collateral.
 - Working 70%-of-original-seats quorum with exact integer ceiling arithmetic; alternates do not change the denominator. A first-instance default needs 67% of revealed weight and more than half of original seats; a provider-only default needs 75% plus the same seat majority. Dismissal, cure, and frivolous findings need strictly more than half of revealed weight. Appeals use the same seat quorum and a 67% overturn threshold.
@@ -27,7 +27,7 @@ The decision is an adjudication result. It is not a Bitcoin spend. A final provi
 - Deterministic panel routing and selection for the working standard and appeal panels, partial wallet seats, provider-only panels, full eligible bench, and independent-arbitrator fallback; the small-claim panel remains a legacy fixture and is not routed. Competitor/related-case exclusions apply where the remaining roster can still fill the chosen route; appeal draws exclude the original panel.
 - A canonical frozen-panel commitment binding case context, round, panel type, seed, and voter keys/classes/collateral/ownership groups. Ballots must use this digest; changing the roster or a provider's committed collateral changes the digest.
 - Checked-in, executable self-generated draft vectors for the signed ballots, entropy seed, panel draw, and panel commitment.
-- Reject malformed award evidence where claimed delivered local value exceeds the signed quote. Appeal finalization now supports each defined final classification.
+- Reject a confirmed refund larger than the order's principal. Appeal finalization now supports each defined final classification.
 
 ## Decision record trust boundary
 

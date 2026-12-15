@@ -2,9 +2,9 @@ use absl_engine::{
     capacity::CapacityConditions,
     dispute::{
         CaseEvent, CaseState, PanelCandidate, PanelKind, PanelSeat, VoteOutcome, VoterClass,
-        assign_panel_weights, default_award_sats, derive_panel_draw_seed,
-        enforce_high_value_full_bench, order_event_for_case_state, select_panel,
-        tally_verified_reveals, transition_case,
+        assign_panel_weights, derive_panel_draw_seed, enforce_high_value_full_bench,
+        order_event_for_case_state, refund_award_sats, select_panel, tally_verified_reveals,
+        transition_case,
     },
     order::{ExposureBucket, OrderEvent, OrderState},
     reservation::ReservationBook,
@@ -518,14 +518,18 @@ fn wallet_voting_activation_uses_the_12_member_tier_and_one_available_wallet() {
 }
 
 #[test]
-fn partial_default_award_uses_exact_sats_and_rounds_up() {
-    // Customer paid 1,000 sats for 3 equal fiat units, received 1 unit,
-    // and already received a confirmed 100-sat refund.
-    assert_eq!(default_award_sats(1_000, 3, 1, 100), Ok(567));
-    assert_eq!(
-        default_award_sats(1_000, 3, 4, 0),
-        Err(absl_engine::dispute::DisputeError::InvalidTerms)
-    );
+fn a_refund_is_always_the_full_principal_never_a_part_of_it() {
+    // The payer paid 1,000 sats: a ruling for the payer refunds 1,000 sats.
+    assert_eq!(refund_award_sats(1_000, 0), Ok(1_000));
+    // A refund already confirmed on Bitcoin is not paid twice.
+    assert_eq!(refund_award_sats(1_000, 100), Ok(900));
+    assert_eq!(refund_award_sats(1_000, 1_000), Ok(0));
+    for (principal, refunded) in [(0, 0), (1_000, 1_001)] {
+        assert_eq!(
+            refund_award_sats(principal, refunded),
+            Err(absl_engine::dispute::DisputeError::InvalidTerms)
+        );
+    }
 }
 
 #[test]
@@ -857,7 +861,7 @@ fn appeal_final_outcome_can_be_any_adjudicated_classification() {
 
 #[test]
 fn award_and_deadline_are_measured_against_the_signed_fiat_offer() {
-    use absl_engine::dispute::{default_award_sats_for_offer, delivery_deadline_for_offer};
+    use absl_engine::dispute::{delivery_deadline_for_offer, refund_award_sats_for_offer};
     use absl_protocol::fiat_offer::{
         DeliveryClass, DeliveryKind, FiatOfferV1, rail_id, recipient_commitment,
     };
@@ -892,19 +896,11 @@ fn award_and_deadline_are_measured_against_the_signed_fiat_offer() {
         expires_at: 160,
     };
     offer.validate().unwrap();
-    // The rulebook's Appendix B vectors, now read from the signed offer.
-    assert_eq!(default_award_sats_for_offer(&offer, 0, 0).unwrap(), 5_000);
-    assert_eq!(
-        default_award_sats_for_offer(&offer, 650_000, 0).unwrap(),
-        667
-    );
-    assert_eq!(
-        default_award_sats_for_offer(&offer, 600_000, 0).unwrap(),
-        1_000
-    );
-    assert_eq!(default_award_sats_for_offer(&offer, 749_999, 0).unwrap(), 1);
-    assert_eq!(default_award_sats_for_offer(&offer, 750_000, 0).unwrap(), 0);
-    assert!(default_award_sats_for_offer(&offer, 800_000, 0).is_err());
+    // The refund is the offer's full principal, whatever local amount it
+    // quoted; only a refund already confirmed on Bitcoin is subtracted.
+    assert_eq!(refund_award_sats_for_offer(&offer, 0).unwrap(), 5_000);
+    assert_eq!(refund_award_sats_for_offer(&offer, 1_200).unwrap(), 3_800);
+    assert!(refund_award_sats_for_offer(&offer, 5_001).is_err());
     assert_eq!(delivery_deadline_for_offer(&offer, 1_000).unwrap(), 1_900);
     assert!(delivery_deadline_for_offer(&offer, u64::MAX).is_err());
 }

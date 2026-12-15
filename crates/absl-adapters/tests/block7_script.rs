@@ -507,3 +507,224 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
     assert_ne!(address(3), address(5));
     assert_ne!(address(5), address(9));
 }
+
+mod p1_refund {
+    use super::{signet_profile, xonly_key};
+    use absl_adapters::{
+        bitcoin_descriptor::build_block7_state_descriptors_v1,
+        bitcoin_script::Block7KeyProfileV1,
+        bitcoin_tx::{
+            ClaimantPayoutV1, FixedPayoutError, FixedPayoutRequestV1, assemble_committee_spend,
+            build_p1_refund_transaction_v1, check_p1_refund_transaction_v1,
+            committee_spend_sighash,
+        },
+    };
+    use miniscript::bitcoin::{
+        Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxOut, Txid, hashes::Hash,
+        sighash::Prevouts,
+    };
+    use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+
+    fn hex(value: &str) -> Vec<u8> {
+        (0..value.len() / 2)
+            .map(|index| u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn sign(seed: u8, sighash: [u8; 32]) -> ([u8; 32], [u8; 64]) {
+        let mut secret = [0; 32];
+        secret[31] = seed;
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap());
+        (
+            xonly_key(seed),
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash), &keypair)
+                .serialize(),
+        )
+    }
+
+    /// Run the spend through Miniscript's interpreter, which checks every
+    /// signature in the witness against the transaction. Returns how many
+    /// valid signatures satisfied the leaf, or `None` if the spend is invalid.
+    fn valid_signatures(signed: &Transaction, prevout: &TxOut) -> Option<usize> {
+        let secp = Secp256k1::new();
+        let interpreter = miniscript::interpreter::Interpreter::from_txdata(
+            &prevout.script_pubkey,
+            &signed.input[0].script_sig,
+            &signed.input[0].witness,
+            signed.input[0].sequence,
+            signed.lock_time,
+        )
+        .ok()?;
+        let prevouts = [prevout.clone()];
+        let mut count = 0;
+        for step in interpreter.iter(&secp, signed, 0, &Prevouts::All(&prevouts)) {
+            if let miniscript::interpreter::SatisfiedConstraint::PublicKey { .. } = step.ok()? {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
+    #[test]
+    fn a_refund_from_active_collateral_is_a_valid_bitcoin_spend_at_every_stage() {
+        for (key_holders, threshold) in [(3_u8, 2_usize), (5, 4), (9, 6)] {
+            let profile = Block7KeyProfileV1 {
+                committee_keys: (1..=key_holders).map(xonly_key).collect(),
+                ..signet_profile()
+            }
+            .validate()
+            .unwrap();
+            let mut tweaks = [[0; 32]; 3];
+            tweaks[0][31] = 1;
+            tweaks[1][31] = 2;
+            tweaks[2][31] = 3;
+            let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+            let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
+            // Leaf 0 of the active-collateral tree is the committee-only
+            // path: it names every committee key and neither provider key.
+            let leaf = &descriptors.c.leaves[0];
+            for seed in 1..=key_holders {
+                assert!(leaf.script_hex.contains(&super::hex_key(xonly_key(seed))));
+            }
+            for provider in [10, 11] {
+                assert!(
+                    !leaf
+                        .script_hex
+                        .contains(&super::hex_key(xonly_key(provider)))
+                );
+            }
+
+            let source = OutPoint {
+                txid: Txid::from_byte_array([42; 32]),
+                vout: 1,
+            };
+            let claim = ClaimantPayoutV1 {
+                order_id: [61; 32],
+                script_pubkey: ScriptBuf::from_bytes(hex(
+                    "0014abababababababababababababababababababab",
+                )),
+                principal_sats: 50_000,
+            };
+            let request = FixedPayoutRequestV1 {
+                source_outpoint: source,
+                source_value_sats: 2_000_000,
+                successor_script_pubkey: collateral_script.clone(),
+                claims: vec![claim.clone()],
+                miner_fee_sats: 20_000,
+                minimum_output_sats: 546,
+            };
+            let unsigned = build_p1_refund_transaction_v1(&request).unwrap();
+            // The payer is paid in full; the fee comes out of the collateral.
+            assert_eq!(unsigned.output[0].value, Amount::from_sat(50_000));
+            assert_eq!(unsigned.output[1].value, Amount::from_sat(1_930_000));
+            assert_eq!(unsigned.output[1].script_pubkey, collateral_script);
+            assert_eq!(unsigned.input[0].sequence, Sequence::ENABLE_RBF_NO_LOCKTIME);
+            assert_eq!(
+                check_p1_refund_transaction_v1(
+                    &unsigned,
+                    source,
+                    2_000_000,
+                    &[claim.clone()],
+                    &collateral_script,
+                    20_000,
+                    546
+                ),
+                Ok(20_000)
+            );
+
+            let prevout = TxOut {
+                value: Amount::from_sat(2_000_000),
+                script_pubkey: collateral_script.clone(),
+            };
+            let sighash =
+                committee_spend_sighash(&unsigned, 2_000_000, &collateral_script, leaf).unwrap();
+            // The threshold's worth of key holders sign; the rest do not.
+            let signatures: Vec<_> = (1..=key_holders)
+                .rev()
+                .take(threshold)
+                .map(|seed| sign(seed, sighash))
+                .collect();
+            let signed = assemble_committee_spend(&unsigned, leaf, &signatures).unwrap();
+            assert_eq!(
+                valid_signatures(&signed, &prevout),
+                Some(threshold),
+                "{key_holders} key holders"
+            );
+            // One signature short is not a valid spend.
+            let short = assemble_committee_spend(&unsigned, leaf, &signatures[1..]).unwrap();
+            assert_eq!(valid_signatures(&short, &prevout), None);
+
+            // The signatures commit to the outputs. Paying the payer one sat
+            // less, or sending the collateral elsewhere, invalidates them.
+            let mut underpaid = unsigned.clone();
+            underpaid.output[0].value = Amount::from_sat(49_999);
+            let mut redirected = unsigned.clone();
+            redirected.output[1].script_pubkey = claim.script_pubkey.clone();
+            for changed in [underpaid, redirected] {
+                assert_ne!(
+                    committee_spend_sighash(&changed, 2_000_000, &collateral_script, leaf),
+                    Some(sighash)
+                );
+                let forged = assemble_committee_spend(&changed, leaf, &signatures).unwrap();
+                assert_eq!(valid_signatures(&forged, &prevout), None);
+                assert!(
+                    check_p1_refund_transaction_v1(
+                        &changed,
+                        source,
+                        2_000_000,
+                        &[claim.clone()],
+                        &collateral_script,
+                        20_000,
+                        546
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refund_never_takes_its_fee_from_the_payer_or_drains_the_collateral() {
+        let script = |byte: u8| ScriptBuf::from_bytes(vec![0x51, 0x20, byte, byte]);
+        let request = FixedPayoutRequestV1 {
+            source_outpoint: OutPoint {
+                txid: Txid::from_byte_array([42; 32]),
+                vout: 1,
+            },
+            source_value_sats: 1_000_000,
+            successor_script_pubkey: script(1),
+            claims: vec![ClaimantPayoutV1 {
+                order_id: [61; 32],
+                script_pubkey: script(2),
+                principal_sats: 250_000,
+            }],
+            miner_fee_sats: 10_000,
+            minimum_output_sats: 546,
+        };
+        let payout = build_p1_refund_transaction_v1(&request).unwrap();
+        assert_eq!(payout.output[0].value, Amount::from_sat(250_000));
+        assert_eq!(payout.output[1].value, Amount::from_sat(740_000));
+        let build = |change: &dyn Fn(&mut FixedPayoutRequestV1)| {
+            let mut request = request.clone();
+            change(&mut request);
+            build_p1_refund_transaction_v1(&request).map(|_| ())
+        };
+        assert_eq!(
+            build(&|r| r.miner_fee_sats = 0),
+            Err(FixedPayoutError::ZeroFee)
+        );
+        assert_eq!(
+            build(&|r| r.claims[0].principal_sats = 995_000),
+            Err(FixedPayoutError::InsufficientSuccessorValue)
+        );
+        assert_eq!(
+            build(&|r| r.claims[0].principal_sats = 500),
+            Err(FixedPayoutError::OutputBelowConfiguredFloor)
+        );
+        assert_eq!(
+            build(&|r| r.claims.clear()),
+            Err(FixedPayoutError::EmptyClaims)
+        );
+    }
+}

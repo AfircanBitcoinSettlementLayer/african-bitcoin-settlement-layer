@@ -13,7 +13,7 @@
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
 use sha2::{Digest, Sha256};
 
-use crate::{dispute_vote::DisputeVoteOutcome, errors::ProtocolError};
+use crate::errors::ProtocolError;
 
 pub const JUDGE_VOTE_V1_TAG: &[u8; 16] = b"ABSL-JVOTE/1\0\0\0\0";
 pub const JUDGE_VOTE_V1_LEN: usize = 16 + 32 * 3 + 1 + 32 + 1 + 32 + 8;
@@ -72,17 +72,38 @@ fn verify_as(key: &[u8; 32], signature: &[u8; 64], digest: [u8; 32]) -> Result<(
         .map_err(|_| ProtocolError::InvalidSchnorrSignature)
 }
 
+/// What a judge can decide. There are two outcomes and no partial one: a
+/// refund is always the order's full sats principal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum JudgeOutcome {
+    /// The payer is refunded the full principal. Wire code 1.
+    Refund = 1,
+    /// The payer is not refunded. Wire code 2.
+    NoRefund = 2,
+}
+
+impl JudgeOutcome {
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Refund),
+            2 => Some(Self::NoRefund),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JudgeVoteV1 {
     pub chain_genesis_hash: [u8; 32],
     pub pool_id: [u8; 32],
     pub order_id: [u8; 32],
-    /// Round of the judging draw this vote belongs to (1, 2 or 3).
+    /// Round of the judging draw this vote belongs to (1 to 4).
     pub round: u8,
     /// The judge's x-only identity key: a registered payer's key for an
     /// outside judge, or a seat holder's operator key.
     pub judge_key: [u8; 32],
-    pub outcome: DisputeVoteOutcome,
+    pub outcome: JudgeOutcome,
     /// Commitment to the judge's written reasons. Not zero.
     pub reasons_commitment: [u8; 32],
     pub issued_at: u64,
@@ -101,7 +122,7 @@ impl JudgeVoteV1 {
             || self.order_id == [0; 32]
             || self.reasons_commitment == [0; 32]
             || self.issued_at == 0
-            || !(1..=3).contains(&self.round)
+            || !(1..=4).contains(&self.round)
         {
             return Err(ProtocolError::InvalidJudgeVote);
         }
@@ -138,8 +159,7 @@ impl JudgeVoteV1 {
             order_id: field(bytes, 80),
             round: bytes[112],
             judge_key: field(bytes, 113),
-            outcome: DisputeVoteOutcome::try_from(bytes[145])
-                .map_err(|_| ProtocolError::InvalidJudgeVote)?,
+            outcome: JudgeOutcome::from_wire(bytes[145]).ok_or(ProtocolError::InvalidJudgeVote)?,
             reasons_commitment: field(bytes, 146),
             issued_at: number(bytes, 178),
         };
@@ -197,6 +217,9 @@ pub enum JudgingBody {
     OutsideJudges,
     /// The pool's own key holders. Wire code 2.
     KeyHolders,
+    /// The key holders' second vote. A refund decided here binds every key
+    /// holder to sign, whichever way it voted. Wire code 3.
+    KeyHoldersSecondVote,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -206,7 +229,7 @@ pub struct JudgeDecisionV1 {
     pub order_id: [u8; 32],
     pub round: u8,
     pub body: JudgingBody,
-    pub outcome: DisputeVoteOutcome,
+    pub outcome: JudgeOutcome,
     /// Votes cast for `outcome` in this round.
     pub votes_for: u8,
     /// Judges asked in this round.
@@ -244,7 +267,7 @@ impl JudgeDecisionV1 {
             || self.order_id == [0; 32]
             || self.votes_commitment == [0; 32]
             || self.decided_at == 0
-            || !(1..=3).contains(&self.round)
+            || !(1..=4).contains(&self.round)
             || self.panel_size == 0
             || self.votes_for > self.panel_size
             || u16::from(self.votes_for) * 2 <= u16::from(self.panel_size)
@@ -267,6 +290,7 @@ impl JudgeDecisionV1 {
         out[113] = match self.body {
             JudgingBody::OutsideJudges => 1,
             JudgingBody::KeyHolders => 2,
+            JudgingBody::KeyHoldersSecondVote => 3,
         };
         out[114] = self.outcome as u8;
         out[115] = self.votes_for;
@@ -292,10 +316,11 @@ impl JudgeDecisionV1 {
             body: match bytes[113] {
                 1 => JudgingBody::OutsideJudges,
                 2 => JudgingBody::KeyHolders,
+                3 => JudgingBody::KeyHoldersSecondVote,
                 _ => return Err(ProtocolError::InvalidJudgeDecision),
             },
-            outcome: DisputeVoteOutcome::try_from(bytes[114])
-                .map_err(|_| ProtocolError::InvalidJudgeDecision)?,
+            outcome: JudgeOutcome::from_wire(bytes[114])
+                .ok_or(ProtocolError::InvalidJudgeDecision)?,
             votes_for: bytes[115],
             panel_size: bytes[116],
             votes_commitment: field(bytes, 117),

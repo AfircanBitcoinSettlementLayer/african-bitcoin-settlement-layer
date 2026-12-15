@@ -18,16 +18,15 @@ use absl_adapters::{
     bitcoin_core::{BitcoinCoreClient, BitcoinCoreQuorumVerifier},
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty,
-        SequencerStoreError, SqliteSequencerStore,
+        FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RefundSigning,
+        RelayParty, SequencerStoreError, SqliteSequencerStore,
     },
 };
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1, SignedProviderAdmissionV1},
-    dispute_vote::DisputeVoteOutcome,
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
-    judge_vote::SignedJudgeVoteV1,
+    judge_vote::{JudgeOutcome, SignedJudgeVoteV1},
     order_intent::SignedOrderIntentV1,
     payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
@@ -516,6 +515,22 @@ fn advance_judging(
             .open_due_judging(chain, tip_height, tip_hash, now)
             .map_err(|_| "judging_not_opened")?;
     }
+    // Decided refunds: put them out for signing, and hold key holders who
+    // have not signed one whose time has passed.
+    let refunds_opened = store
+        .open_due_refund_signing(requests, now)
+        .map_err(|_| "refund_signing_not_opened")?;
+    let refunds_overdue = store
+        .advance_all_due_refund_signing(now)
+        .map_err(|_| "refund_signing_not_advanced")?;
+    if refunds_opened > 0 {
+        eprintln!("refunds: {refunds_opened} refund transactions put out for signing");
+    }
+    if refunds_overdue > 0 {
+        eprintln!(
+            "refunds: {refunds_overdue} decided refunds are past their signing time without enough signatures"
+        );
+    }
     Ok((opened, stepped, stalled))
 }
 
@@ -629,6 +644,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/votes",
             post(submit_judge_vote),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/refund-destination",
+            post(record_refund_destination),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/refund",
+            get(order_refund),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/refund/signatures",
+            post(submit_refund_signature),
         )
         .route("/v1/payers/{payer_key}", get(payer_status))
         .route("/v1/intents", post(submit_intent))
@@ -755,6 +782,15 @@ async fn order_judging(
         .iter()
         .map(|(key, answered_at)| json!({"judge_key": encode_hex(key), "answered_at": answered_at}))
         .collect();
+    // When a second vote is called, the first vote is opened to view.
+    let first_vote = state
+        .store
+        .first_key_holder_votes(pool_id, order_id)
+        .map_err(map_store_error)?
+        .iter()
+        .map(|vote| vote.encode().map(|bytes| encode_hex(&bytes)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad_request())?;
     // Votes are published only with the decision, so that judges cannot
     // copy each other while the round is open.
     let decision = match state
@@ -773,10 +809,8 @@ async fn order_judging(
                 .map_err(|_| bad_request())?;
             Some(json!({
                 "outcome": match decision.record.outcome {
-                    DisputeVoteOutcome::Default => "default",
-                    DisputeVoteOutcome::Dismiss => "dismiss",
-                    DisputeVoteOutcome::Cure => "cure",
-                    DisputeVoteOutcome::Frivolous => "frivolous",
+                    JudgeOutcome::Refund => "refund",
+                    JudgeOutcome::NoRefund => "no_refund",
                 },
                 "votes_for": decision.record.votes_for,
                 "panel_size": decision.record.panel_size,
@@ -792,12 +826,111 @@ async fn order_judging(
         "judged_by": match draw.step {
             JudgeStep::OutsideJudges { .. } => "outside_judges",
             JudgeStep::KeyHolders => "key_holders",
+            JudgeStep::KeyHoldersSecondVote => "key_holders_second_vote",
         },
         "opened_at": draw.opened_at,
         "answer_by": draw.deadline,
         "judges": judges,
+        "first_vote_hex": first_vote,
         "decision": decision,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefundDestinationBody {
+    /// The payer's signed order intent, which carries the refund commitment.
+    intent_hex: String,
+    salt_hex: String,
+    script_pubkey_hex: String,
+}
+
+/// The payer reveals the refund script it committed to in its order intent.
+async fn record_refund_destination(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<RefundDestinationBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let intent =
+        SignedOrderIntentV1::decode(&decode_hex(&body.intent_hex).map_err(|_| bad_request())?)
+            .map_err(|_| bad_request())?;
+    if intent.intent.pool_id != pool_id || intent.intent.order_id != order_id {
+        return Err(bad_request());
+    }
+    let salt = decode_fixed::<32>(&body.salt_hex).map_err(|_| bad_request())?;
+    let script = decode_hex(&body.script_pubkey_hex).map_err(|_| bad_request())?;
+    state
+        .store
+        .record_refund_destination(&intent, salt, &script)
+        .map_err(map_store_error)?;
+    Ok((StatusCode::CREATED, Json(json!({"recorded": true}))))
+}
+
+fn refund_signing_json(signing: &RefundSigning) -> serde_json::Value {
+    let signatures: Vec<_> = signing
+        .signatures
+        .iter()
+        .map(|(key, signature)| {
+            json!({"committee_key": encode_hex(key), "signature": encode_hex(signature)})
+        })
+        .collect();
+    json!({
+        "raw_transaction_hex": encode_hex(&signing.raw_transaction),
+        "sighash": encode_hex(&signing.sighash),
+        "refund_sats": signing.refund_sats,
+        "miner_fee_sats": signing.miner_fee_sats,
+        "signatures_needed": signing.signatures_needed,
+        "opened_at": signing.opened_at,
+        "sign_by": signing.deadline,
+        "signatures": signatures,
+        "complete": signing.complete,
+        "signed_transaction_hex": signing.signed_transaction.as_deref().map(encode_hex),
+    })
+}
+
+/// Public: the refund transaction out for signing for a decided order.
+async fn order_refund(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let signing = state
+        .store
+        .refund_signing(pool_id, order_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no refund transaction is out for signing for this order",
+        })?;
+    Ok(Json(refund_signing_json(&signing)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefundSignatureBody {
+    committee_key_hex: String,
+    signature_hex: String,
+}
+
+/// A key holder submits its committee key's signature on the refund
+/// transaction. The signature is the proof; no other authentication is used.
+async fn submit_refund_signature(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<RefundSignatureBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let committee_key = decode_fixed::<32>(&body.committee_key_hex).map_err(|_| bad_request())?;
+    let signature = decode_fixed::<64>(&body.signature_hex).map_err(|_| bad_request())?;
+    let signing = state
+        .store
+        .submit_refund_signature(pool_id, order_id, committee_key, signature)
+        .map_err(map_store_error)?;
+    Ok((StatusCode::ACCEPTED, Json(refund_signing_json(&signing))))
 }
 
 /// A drawn judge casts its signed `ABSL-JVOTE/1` vote. If the vote gives one
@@ -1346,7 +1479,19 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         },
         SequencerStoreError::ProviderJudgingHold => ApiError {
             code: StatusCode::FORBIDDEN,
-            message: "the pool's provider has not answered a case as a key holder; new orders are held until it votes",
+            message: "the pool's provider has not voted on a case or signed a refund as a key holder; new orders are held until it does",
+        },
+        SequencerStoreError::InvalidRefundDestination => ApiError {
+            code: StatusCode::BAD_REQUEST,
+            message: "refund destination does not open the commitment in the order's signed intent",
+        },
+        SequencerStoreError::RefundSigningNotOpen => ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no refund transaction is out for signing for this order",
+        },
+        SequencerStoreError::InvalidRefundSignature => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "signature is not by a committee key of this pool over this refund transaction",
         },
         SequencerStoreError::JudgingNotOpen => ApiError {
             code: StatusCode::NOT_FOUND,

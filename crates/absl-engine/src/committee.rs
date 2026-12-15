@@ -225,6 +225,10 @@ pub enum JudgeStep {
     /// The pool's key holders. They cannot skip: they have collateral in the
     /// network and a seat to lose.
     KeyHolders,
+    /// The key holders vote a second time, with the first vote and its
+    /// reasons open, because a refund had a majority but fewer supporters
+    /// than the signatures a refund needs.
+    KeyHoldersSecondVote,
 }
 
 /// The first step for a new case. Stage one goes straight to the key holders.
@@ -273,7 +277,7 @@ pub const fn next_judge_step_after_no_answer(step: JudgeStep) -> Option<JudgeSte
     match step {
         JudgeStep::OutsideJudges { attempt: 1 } => Some(JudgeStep::OutsideJudges { attempt: 2 }),
         JudgeStep::OutsideJudges { .. } => Some(JudgeStep::KeyHolders),
-        JudgeStep::KeyHolders => None,
+        JudgeStep::KeyHolders | JudgeStep::KeyHoldersSecondVote => None,
     }
 }
 
@@ -286,4 +290,56 @@ pub const WORKING_MISSED_DRAWS_BEFORE_ORDER_HOLD: u32 = 3;
 #[must_use]
 pub const fn judging_duty_holds_new_orders(missed_draws_since_last_served: u32) -> bool {
     missed_draws_since_last_served >= WORKING_MISSED_DRAWS_BEFORE_ORDER_HOLD
+}
+
+/// What a round of key holders has settled so far.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyHolderRuling {
+    /// More votes are needed.
+    Undecided,
+    /// No refund: a majority is enough, because nothing has to be signed.
+    NoRefund,
+    /// Refund, supported by at least as many key holders as must sign it.
+    Refund,
+    /// Refund has a majority but can no longer reach the signing threshold in
+    /// this round. The key holders vote once more.
+    SecondVote,
+    /// Refund still has only a majority after the second vote. The ruling
+    /// stands and binds every key holder to sign.
+    BindingRefund,
+}
+
+/// Rule a round of key holders. `threshold` is the number of signatures the
+/// collateral needs; `refund` and `no_refund` are the votes cast so far.
+///
+/// A ruling of no refund needs a majority. A refund needs `threshold`
+/// supporters, so that those who voted for it can sign it themselves. If a
+/// refund has a majority but too few supporters, the first round goes to a
+/// second vote, and the second round binds everyone.
+#[must_use]
+pub const fn key_holder_ruling(
+    panel_size: usize,
+    threshold: usize,
+    refund: usize,
+    no_refund: usize,
+    second_vote: bool,
+) -> KeyHolderRuling {
+    if refund + no_refund > panel_size || threshold > panel_size {
+        return KeyHolderRuling::Undecided;
+    }
+    let majority = votes_to_decide(panel_size);
+    let unvoted = panel_size - refund - no_refund;
+    if no_refund >= majority {
+        KeyHolderRuling::NoRefund
+    } else if refund >= threshold {
+        KeyHolderRuling::Refund
+    } else if refund >= majority && refund + unvoted < threshold {
+        if second_vote {
+            KeyHolderRuling::BindingRefund
+        } else {
+            KeyHolderRuling::SecondVote
+        }
+    } else {
+        KeyHolderRuling::Undecided
+    }
 }

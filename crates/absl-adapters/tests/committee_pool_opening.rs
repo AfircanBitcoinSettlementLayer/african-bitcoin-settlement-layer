@@ -23,14 +23,15 @@ use absl_protocol::{
         CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
         SignedProviderAdmissionV1,
     },
-    dispute_vote::DisputeVoteOutcome,
     judge_vote::{
-        JudgeDecisionV1, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
+        JudgeDecisionV1, JudgeOutcome, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1,
+        SignedJudgeVoteV1,
     },
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
     pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    refund::refund_commitment,
 };
 use miniscript::bitcoin::Network;
 use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
@@ -38,6 +39,24 @@ use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 const CHAIN: [u8; 32] = [7; 32];
 const SEQUENCER: u8 = 21;
 const PAYER: u8 = 22;
+const REFUND_SALT: [u8; 32] = [6; 32];
+
+/// The payer's refund script: a 22-byte P2WPKH-shaped script.
+fn refund_script() -> Vec<u8> {
+    let mut script = vec![0x00, 0x14];
+    script.extend_from_slice(&[0xab; 20]);
+    script
+}
+
+/// The committee key with this seed signs a refund transaction's hash.
+fn sign_refund(committee_seed: u8, sighash: [u8; 32]) -> [u8; 64] {
+    let secp = Secp256k1::new();
+    secp.sign_schnorr_no_aux_rand(
+        &secp256k1::Message::from_digest(sighash),
+        &Keypair::from_secret_key(&secp, &secret(committee_seed)),
+    )
+    .serialize()
+}
 
 fn secret(seed: u8) -> SecretKey {
     let mut bytes = [0; 32];
@@ -256,7 +275,8 @@ impl Fixture {
                 pool_id,
                 order_id: [order; 32],
                 sats_amount: 1_000,
-                refund_commitment: [5; 32],
+                refund_commitment: refund_commitment(&CHAIN, &REFUND_SALT, &refund_script())
+                    .unwrap(),
                 wallet_nonce: [order.wrapping_add(100); 32],
             },
             at,
@@ -272,7 +292,7 @@ impl Fixture {
         pool_id: [u8; 32],
         order: u8,
         judge: u8,
-        outcome: DisputeVoteOutcome,
+        outcome: JudgeOutcome,
         now: u64,
     ) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
         let round = self
@@ -291,20 +311,7 @@ impl Fixture {
     /// the provider stays silent, and the payer appeals. Returns when the
     /// appeal was recorded.
     fn appealed_order(&self, pool_id: [u8; 32], order: u8, at: u64) -> u64 {
-        let intent = SignedOrderIntentV1::sign(
-            OrderIntentV1 {
-                chain_genesis_hash: CHAIN,
-                pool_id,
-                order_id: [order; 32],
-                sats_amount: 1_000,
-                refund_commitment: [5; 32],
-                wallet_nonce: [order.wrapping_add(100); 32],
-            },
-            at,
-            at + 120,
-            &secret(PAYER),
-        )
-        .unwrap();
+        let intent = self.intent(pool_id, PAYER, order, at);
         let receipt = self.store.submit_intent(&intent, at + 10).unwrap();
         let block = self
             .store
@@ -344,7 +351,7 @@ fn signed_vote(
     order: u8,
     round: u8,
     judge: u8,
-    outcome: DisputeVoteOutcome,
+    outcome: JudgeOutcome,
     now: u64,
 ) -> SignedJudgeVoteV1 {
     SignedJudgeVoteV1::sign(
@@ -501,7 +508,7 @@ fn stage_one(name: &str) -> (Fixture, [u8; 32]) {
 
 #[test]
 fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
-    use DisputeVoteOutcome::{Default, Dismiss};
+    use JudgeOutcome::{NoRefund, Refund};
     let (fixture, pool_id) = stage_one("stage-one-decision");
     // Plenty of other payers exist; at stage one they are still not asked.
     for seed in 51..=58 {
@@ -515,7 +522,7 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
     let appealed_at = fixture.appealed_order(pool_id, 61, 100);
     let opened = appealed_at + 100;
     assert!(matches!(
-        fixture.vote(pool_id, 61, 31, Default, opened),
+        fixture.vote(pool_id, 61, 31, Refund, opened),
         Err(SequencerStoreError::JudgingNotOpen)
     ));
     let draw = fixture
@@ -536,32 +543,34 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
 
     // Only a drawn judge can vote, only in the open round, and only once.
     assert!(matches!(
-        fixture.vote(pool_id, 61, 51, Default, opened + 10),
+        fixture.vote(pool_id, 61, 51, Refund, opened + 10),
         Err(SequencerStoreError::NotADrawnJudge)
     ));
     assert!(matches!(
         fixture.store.submit_judge_vote(
-            &signed_vote(pool_id, 61, 2, 31, Default, opened + 10),
+            &signed_vote(pool_id, 61, 2, 31, Refund, opened + 10),
             opened + 10,
             &secret(SEQUENCER)
         ),
         Err(SequencerStoreError::InvalidJudgeVote)
     ));
     assert_eq!(
-        fixture.vote(pool_id, 61, 31, Default, opened + 10).unwrap(),
+        fixture.vote(pool_id, 61, 31, Refund, opened + 10).unwrap(),
         None
     );
     assert_eq!(
-        fixture.vote(pool_id, 61, 31, Default, opened + 10).unwrap(),
+        fixture.vote(pool_id, 61, 31, Refund, opened + 10).unwrap(),
         None
     );
     assert!(matches!(
-        fixture.vote(pool_id, 61, 31, Dismiss, opened + 20),
+        fixture.vote(pool_id, 61, 31, NoRefund, opened + 20),
         Err(SequencerStoreError::JudgeVoteAlreadyCast)
     ));
     // One each way decides nothing, and no vote is shown yet.
     assert_eq!(
-        fixture.vote(pool_id, 61, 32, Dismiss, opened + 30).unwrap(),
+        fixture
+            .vote(pool_id, 61, 32, NoRefund, opened + 30)
+            .unwrap(),
         None
     );
     assert!(
@@ -581,10 +590,10 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
 
     // The third key holder makes it two of three for a refund.
     let decision = fixture
-        .vote(pool_id, 61, 33, Default, opened + 40)
+        .vote(pool_id, 61, 33, Refund, opened + 40)
         .unwrap()
         .unwrap();
-    assert_eq!(decision.record.outcome, Default);
+    assert_eq!(decision.record.outcome, Refund);
     assert_eq!(decision.record.body, JudgingBody::KeyHolders);
     assert_eq!(
         (decision.record.votes_for, decision.record.panel_size),
@@ -606,7 +615,7 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
     );
     // A decided case takes no more votes and never stalls.
     assert!(matches!(
-        fixture.vote(pool_id, 61, 32, Default, opened + 50),
+        fixture.vote(pool_id, 61, 32, Refund, opened + 50),
         Err(SequencerStoreError::CaseAlreadyDecided)
     ));
     assert!(
@@ -627,7 +636,7 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
 
 #[test]
 fn a_key_holder_that_ignores_a_case_has_its_own_pool_paused_until_it_votes() {
-    use DisputeVoteOutcome::Dismiss;
+    use JudgeOutcome::NoRefund;
     let (fixture, pool_id) = stage_one("silent-key-holders");
     // Provider 31, a key holder of pool 10, runs its own pool. Its key
     // holders are providers 10, 32 and 33.
@@ -698,7 +707,7 @@ fn a_key_holder_that_ignores_a_case_has_its_own_pool_paused_until_it_votes() {
     // Provider 31 votes, late. Its hold lifts at once; the others stay held
     // and the case is still open with one vote of three.
     assert_eq!(
-        fixture.vote(pool_id, 61, 31, Dismiss, late + 60).unwrap(),
+        fixture.vote(pool_id, 61, 31, NoRefund, late + 60).unwrap(),
         None
     );
     assert!(!fixture.store.has_judging_hold(key(31)).unwrap());
@@ -715,10 +724,10 @@ fn a_key_holder_that_ignores_a_case_has_its_own_pool_paused_until_it_votes() {
     // A second vote decides it. Nobody owes an answer any more, so the last
     // key holder's hold is lifted too.
     let decision = fixture
-        .vote(pool_id, 61, 32, Dismiss, late + 120)
+        .vote(pool_id, 61, 32, NoRefund, late + 120)
         .unwrap()
         .unwrap();
-    assert_eq!(decision.record.outcome, Dismiss);
+    assert_eq!(decision.record.outcome, NoRefund);
     assert_eq!(
         (decision.record.votes_for, decision.record.panel_size),
         (2, 3)
@@ -760,7 +769,7 @@ fn stage_two(name: &str) -> (Fixture, [u8; 32]) {
 
 #[test]
 fn at_stage_two_three_outside_judges_are_drawn_and_two_decide() {
-    use DisputeVoteOutcome::{Cure, Default};
+    use JudgeOutcome::{NoRefund, Refund};
     let (fixture, pool_id) = stage_two("stage-two-decision");
     for seed in 52..=62 {
         fixture.register_payer(seed);
@@ -779,27 +788,27 @@ fn at_stage_two_three_outside_judges_are_drawn_and_two_decide() {
     assert!(judges.iter().all(|seed| (52..=62).contains(seed)));
     // A key holder is not a judge in this round.
     assert!(matches!(
-        fixture.vote(pool_id, 61, 31, Default, opened + 10),
+        fixture.vote(pool_id, 61, 31, Refund, opened + 10),
         Err(SequencerStoreError::NotADrawnJudge)
     ));
 
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[0], Default, opened + 10)
+            .vote(pool_id, 61, judges[0], Refund, opened + 10)
             .unwrap(),
         None
     );
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[1], Cure, opened + 20)
+            .vote(pool_id, 61, judges[1], NoRefund, opened + 20)
             .unwrap(),
         None
     );
     let decision = fixture
-        .vote(pool_id, 61, judges[2], Default, opened + 30)
+        .vote(pool_id, 61, judges[2], Refund, opened + 30)
         .unwrap()
         .unwrap();
-    assert_eq!(decision.record.outcome, Default);
+    assert_eq!(decision.record.outcome, Refund);
     assert_eq!(decision.record.body, JudgingBody::OutsideJudges);
     assert_eq!(
         (decision.record.votes_for, decision.record.panel_size),
@@ -821,7 +830,7 @@ fn at_stage_two_three_outside_judges_are_drawn_and_two_decide() {
 
 #[test]
 fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
-    use DisputeVoteOutcome::Default;
+    use JudgeOutcome::Refund;
     let (fixture, pool_id) = stage_two("stage-two-chain");
     // Eleven other registered payers can be asked to judge.
     for seed in 52..=62 {
@@ -842,7 +851,7 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
     // before the time has passed.
     assert_eq!(
         fixture
-            .vote(pool_id, 61, first_judges[0], Default, opened + 10)
+            .vote(pool_id, 61, first_judges[0], Refund, opened + 10)
             .unwrap(),
         None
     );
@@ -889,14 +898,14 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
     // the old round or the new one.
     assert!(matches!(
         fixture.store.submit_judge_vote(
-            &signed_vote(pool_id, 61, 1, first_judges[1], Default, first.deadline + 2),
+            &signed_vote(pool_id, 61, 1, first_judges[1], Refund, first.deadline + 2),
             first.deadline + 2,
             &secret(SEQUENCER)
         ),
         Err(SequencerStoreError::InvalidJudgeVote)
     ));
     assert!(matches!(
-        fixture.vote(pool_id, 61, first_judges[1], Default, first.deadline + 2),
+        fixture.vote(pool_id, 61, first_judges[1], Refund, first.deadline + 2),
         Err(SequencerStoreError::NotADrawnJudge)
     ));
 
@@ -916,7 +925,7 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
     // are held, including the wallet, which can send no new orders.
     assert_eq!(
         fixture
-            .vote(pool_id, 61, 31, Default, fallback.opened_at + 60)
+            .vote(pool_id, 61, 31, Refund, fallback.opened_at + 60)
             .unwrap(),
         None
     );
@@ -935,9 +944,14 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
             .submit_intent(&fixture.intent(pool_id, 51, 80, late), late + 5),
         Err(SequencerStoreError::JudgingDutyHold)
     ));
-    // Three of the five key holders decide it.
+    // A refund needs four of the five, the number that must sign it. Three
+    // are not enough while the other two can still vote.
     assert_eq!(
-        fixture.vote(pool_id, 61, 51, Default, late + 60).unwrap(),
+        fixture.vote(pool_id, 61, 51, Refund, late + 60).unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture.vote(pool_id, 61, 33, Refund, late + 90).unwrap(),
         None
     );
     fixture
@@ -945,23 +959,21 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
         .submit_intent(&fixture.intent(pool_id, 51, 80, late + 60), late + 65)
         .unwrap();
     let decision = fixture
-        .vote(pool_id, 61, 32, Default, late + 120)
+        .vote(pool_id, 61, 32, Refund, late + 120)
         .unwrap()
         .unwrap();
     assert_eq!(decision.record.body, JudgingBody::KeyHolders);
     assert_eq!(decision.record.round, 3);
     assert_eq!(
         (decision.record.votes_for, decision.record.panel_size),
-        (3, 5)
+        (4, 5)
     );
-    for seed in [33, 34] {
-        assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
-    }
+    assert!(!fixture.store.has_judging_hold(key(34)).unwrap());
 }
 
 #[test]
 fn at_stage_three_five_outside_judges_are_drawn_and_three_decide() {
-    use DisputeVoteOutcome::{Default, Dismiss};
+    use JudgeOutcome::{NoRefund, Refund};
     let fixture = Fixture::new("stage-three");
     for seed in std::iter::once(10).chain(31..=39) {
         fixture.admit_provider(seed);
@@ -992,33 +1004,33 @@ fn at_stage_three_five_outside_judges_are_drawn_and_three_decide() {
     // Two votes each way decide nothing.
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[0], Dismiss, opened + 10)
+            .vote(pool_id, 61, judges[0], NoRefund, opened + 10)
             .unwrap(),
         None
     );
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[1], Default, opened + 20)
+            .vote(pool_id, 61, judges[1], Refund, opened + 20)
             .unwrap(),
         None
     );
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[2], Dismiss, opened + 30)
+            .vote(pool_id, 61, judges[2], NoRefund, opened + 30)
             .unwrap(),
         None
     );
     assert_eq!(
         fixture
-            .vote(pool_id, 61, judges[3], Default, opened + 40)
+            .vote(pool_id, 61, judges[3], Refund, opened + 40)
             .unwrap(),
         None
     );
     let decision = fixture
-        .vote(pool_id, 61, judges[4], Dismiss, opened + 50)
+        .vote(pool_id, 61, judges[4], NoRefund, opened + 50)
         .unwrap()
         .unwrap();
-    assert_eq!(decision.record.outcome, Dismiss);
+    assert_eq!(decision.record.outcome, NoRefund);
     assert_eq!(
         (decision.record.votes_for, decision.record.panel_size),
         (3, 5)
@@ -1116,13 +1128,7 @@ fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() 
         .unwrap();
     assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
     fixture
-        .vote(
-            pool_id,
-            64,
-            52,
-            DisputeVoteOutcome::Dismiss,
-            draw.opened_at + 60,
-        )
+        .vote(pool_id, 64, 52, JudgeOutcome::NoRefund, draw.opened_at + 60)
         .unwrap();
     assert_eq!(fixture.store.missed_judging_draws(key(52)).unwrap(), 0);
     let now = draw.opened_at + 120;
@@ -1262,4 +1268,463 @@ fn a_registration_signed_elsewhere_cannot_open_a_pool_whose_seats_were_never_che
         .record_committee_seats(&request, &provider_seats(3), 100)
         .unwrap();
     fixture.store.register_pool(registration).unwrap();
+}
+
+/// A stage-two pool with no other payers, so a case goes straight to its
+/// five key holders: providers 31 to 34 and wallet 51.
+fn stage_two_key_holders_judge(name: &str) -> (Fixture, [u8; 32], u64) {
+    let (fixture, pool_id) = stage_two(name);
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let opened = appealed_at + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    assert_eq!(draw.step, JudgeStep::KeyHolders);
+    (fixture, pool_id, opened)
+}
+
+#[test]
+fn a_ruling_of_no_refund_closes_the_order_and_frees_its_capacity() {
+    use JudgeOutcome::NoRefund;
+    let (fixture, pool_id, opened) = stage_two_key_holders_judge("no-refund-closes");
+    let before = fixture.store.pool_status(pool_id, opened).unwrap().unwrap();
+    assert_eq!(before.open_exposure_sats, 1_000);
+    assert_eq!(before.orders_appealed, 1);
+
+    // No refund needs only the majority: nothing has to be signed.
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, 31, NoRefund, opened + 10)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, 32, NoRefund, opened + 20)
+            .unwrap(),
+        None
+    );
+    let decision = fixture
+        .vote(pool_id, 61, 51, NoRefund, opened + 30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, NoRefund);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (3, 5)
+    );
+
+    // The order is closed with a signed ledger event and no longer counts as
+    // exposure. It still counts as an appeal in the provider's record.
+    let after = fixture
+        .store
+        .pool_status(pool_id, opened + 40)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.open_exposure_sats, 0);
+    assert_eq!(after.orders_appealed, 1);
+    assert_eq!(after.orders_closed_without_appeal, 0);
+    let events = fixture.store.order_events(pool_id, 0).unwrap();
+    assert_eq!(
+        events.last().unwrap().record.action.kind,
+        PoolOrderActionKind::Release
+    );
+    // Reopening the database replays the ledger to the same state.
+    let reopened = SqliteSequencerStore::open(&fixture.path, key(SEQUENCER)).unwrap();
+    assert_eq!(
+        reopened
+            .pool_status(pool_id, opened + 40)
+            .unwrap()
+            .unwrap()
+            .open_exposure_sats,
+        0
+    );
+    // There is nothing to refund, so no refund transaction can be opened.
+    fixture
+        .store
+        .record_refund_destination(
+            &fixture.intent(pool_id, PAYER, 61, 100),
+            REFUND_SALT,
+            &refund_script(),
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .store
+            .open_refund_signing(&request(5).0, [61; 32], 20_000, 546, opened + 50),
+        Err(SequencerStoreError::RefundNotDecided)
+    ));
+}
+
+#[test]
+fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
+    use JudgeOutcome::{NoRefund, Refund};
+    use absl_adapters::{
+        bitcoin_tx::{ClaimantPayoutV1, check_p1_refund_transaction_v1},
+        sequencer::REFUND_SIGNING_WINDOW_SECONDS,
+    };
+    use miniscript::bitcoin::{
+        OutPoint, ScriptBuf, Transaction, Txid, consensus::deserialize, hashes::Hash,
+    };
+
+    let (fixture, pool_id, opened) = stage_two_key_holders_judge("second-vote");
+    // Provider 34 runs its own pool, so a hold on it can be seen.
+    let seats_34 = [
+        seat_for(34, 10, 41, SeatHolderClass::Provider),
+        seat_for(34, 31, 42, SeatHolderClass::Provider),
+        seat_for(34, 32, 43, SeatHolderClass::Provider),
+        seat_for(34, 33, 44, SeatHolderClass::Provider),
+        seat_for(34, 35, 45, SeatHolderClass::Provider),
+    ];
+    let pool_34 = fixture
+        .open_pool_for(34, &[41, 42, 43, 44, 45], 43, 2_000_000, &seats_34)
+        .unwrap();
+
+    // First vote: three for a refund, two against. A majority, but a refund
+    // needs four signatures and only three support it.
+    for (judge, outcome) in [(31, Refund), (32, Refund), (33, Refund), (34, NoRefund)] {
+        assert_eq!(
+            fixture
+                .vote(pool_id, 61, judge, outcome, opened + 10)
+                .unwrap(),
+            None
+        );
+        assert!(
+            fixture
+                .store
+                .first_key_holder_votes(pool_id, [61; 32])
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        fixture
+            .vote(pool_id, 61, 51, NoRefund, opened + 20)
+            .unwrap(),
+        None
+    );
+    assert!(
+        fixture
+            .store
+            .judge_decision(pool_id, [61; 32])
+            .unwrap()
+            .is_none()
+    );
+
+    // A second vote is called. The first vote is opened to view, and all
+    // five get a fresh 12 hours.
+    let second = fixture.store.judging(pool_id, [61; 32]).unwrap().unwrap();
+    assert_eq!(second.step, JudgeStep::KeyHoldersSecondVote);
+    assert_eq!(second.round, 2);
+    assert_eq!(second.deadline, opened + 20 + JUDGE_ANSWER_WINDOW_SECONDS);
+    assert!(second.judges.iter().all(|(_, answered)| answered.is_none()));
+    assert_eq!(
+        fixture
+            .store
+            .first_key_holder_votes(pool_id, [61; 32])
+            .unwrap()
+            .len(),
+        5
+    );
+    // A first-round vote is no longer accepted.
+    assert!(matches!(
+        fixture.store.submit_judge_vote(
+            &signed_vote(pool_id, 61, 1, 31, Refund, opened + 30),
+            opened + 30,
+            &secret(SEQUENCER)
+        ),
+        Err(SequencerStoreError::InvalidJudgeVote)
+    ));
+
+    // Second vote: the same split. The ruling stands and binds.
+    for (judge, outcome) in [(31, Refund), (32, Refund), (34, NoRefund), (51, NoRefund)] {
+        assert_eq!(
+            fixture
+                .vote(pool_id, 61, judge, outcome, opened + 40)
+                .unwrap(),
+            None
+        );
+    }
+    let decision = fixture
+        .vote(pool_id, 61, 33, Refund, opened + 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, Refund);
+    assert_eq!(decision.record.body, JudgingBody::KeyHoldersSecondVote);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (3, 5)
+    );
+    // A refund keeps the order's capacity reserved until it is paid.
+    assert_eq!(
+        fixture
+            .store
+            .pool_status(pool_id, opened + 60)
+            .unwrap()
+            .unwrap()
+            .open_exposure_sats,
+        1_000
+    );
+
+    // The refund goes only where the payer committed when it placed the order.
+    let collateral = request(5).0;
+    let intent = fixture.intent(pool_id, PAYER, 61, 100);
+    assert!(matches!(
+        fixture
+            .store
+            .open_refund_signing(&collateral, [61; 32], 20_000, 546, opened + 60),
+        Err(SequencerStoreError::RefundDestinationMissing)
+    ));
+    let mut other_script = refund_script();
+    other_script[2] ^= 1;
+    for (salt, script) in [(REFUND_SALT, other_script), ([7; 32], refund_script())] {
+        assert!(matches!(
+            fixture
+                .store
+                .record_refund_destination(&intent, salt, &script),
+            Err(SequencerStoreError::InvalidRefundDestination)
+        ));
+    }
+    fixture
+        .store
+        .record_refund_destination(&intent, REFUND_SALT, &refund_script())
+        .unwrap();
+    // A description that swaps in another committee key, under the same
+    // pool id, does not rebuild the registered collateral and is refused.
+    let mut swapped = collateral.clone();
+    swapped.key_profile.committee_keys[4] = key(6);
+    assert!(matches!(
+        fixture
+            .store
+            .open_refund_signing(&swapped, [61; 32], 20_000, 546, opened + 60),
+        Err(SequencerStoreError::CollateralRequestMismatch)
+    ));
+
+    let signing_opened = opened + 100;
+    let signing = fixture
+        .store
+        .open_refund_signing(&collateral, [61; 32], 20_000, 546, signing_opened)
+        .unwrap();
+    assert_eq!(signing.refund_sats, 1_000);
+    assert_eq!(signing.signatures_needed, 4);
+    assert_eq!(
+        signing.deadline,
+        signing_opened + REFUND_SIGNING_WINDOW_SECONDS
+    );
+    assert!(matches!(
+        fixture
+            .store
+            .open_refund_signing(&collateral, [61; 32], 20_000, 546, signing_opened),
+        Err(SequencerStoreError::RefundSigningAlreadyOpen)
+    ));
+    // The transaction pays the payer the full 1,000 sats and returns the rest
+    // of the 2,000,000 collateral, less the fee, to the same collateral
+    // script. A key holder checks exactly this before signing.
+    let payout: Transaction = deserialize(&signing.raw_transaction).unwrap();
+    let (_, collateral_script) = request(5);
+    assert_eq!(
+        check_p1_refund_transaction_v1(
+            &payout,
+            OutPoint {
+                txid: Txid::from_byte_array([42; 32]),
+                vout: 1
+            },
+            2_000_000,
+            &[ClaimantPayoutV1 {
+                order_id: [61; 32],
+                script_pubkey: ScriptBuf::from_bytes(refund_script()),
+                principal_sats: 1_000,
+            }],
+            &ScriptBuf::from_bytes(collateral_script),
+            20_000,
+            546,
+        ),
+        Ok(20_000)
+    );
+    assert_eq!(payout.output[1].value.to_sat(), 1_979_000);
+
+    // Only a committee key of this pool, signing this transaction, counts.
+    let submit = |seed: u8, signature: [u8; 64]| {
+        fixture
+            .store
+            .submit_refund_signature(pool_id, [61; 32], key(seed), signature)
+    };
+    assert!(matches!(
+        submit(1, sign_refund(2, signing.sighash)),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+    assert!(matches!(
+        submit(1, sign_refund(1, [9; 32])),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+    assert!(matches!(
+        submit(41, sign_refund(41, signing.sighash)),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+    // The three who voted for the refund sign (committee keys 1, 2 and 3).
+    for seed in [1, 2, 3] {
+        let state = submit(seed, sign_refund(seed, signing.sighash)).unwrap();
+        assert!(!state.complete);
+        assert!(state.signed_transaction.is_none());
+    }
+    assert_eq!(
+        fixture
+            .store
+            .refund_signing(pool_id, [61; 32])
+            .unwrap()
+            .unwrap()
+            .signatures
+            .len(),
+        3
+    );
+
+    // Nothing happens to anyone while there is still time.
+    assert_eq!(
+        fixture
+            .store
+            .advance_all_due_refund_signing(signing.deadline)
+            .unwrap(),
+        0
+    );
+    assert!(!fixture.store.has_judging_hold(key(34)).unwrap());
+    // Time passes with three of four signatures. The ruling binds: the two
+    // who voted against and have not signed are held. Those who signed are not.
+    let late = signing.deadline + 1;
+    assert_eq!(
+        fixture.store.advance_all_due_refund_signing(late).unwrap(),
+        1
+    );
+    for seed in [31, 32, 33] {
+        assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    for seed in [34, 51] {
+        assert!(fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    // Provider 34's own pool takes no new orders; wallet 51 can send none.
+    assert!(matches!(
+        fixture
+            .store
+            .submit_intent(&fixture.intent(pool_34, PAYER, 70, late), late + 5),
+        Err(SequencerStoreError::ProviderJudgingHold)
+    ));
+    assert!(matches!(
+        fixture
+            .store
+            .submit_intent(&fixture.intent(pool_id, 51, 71, late), late + 5),
+        Err(SequencerStoreError::JudgingDutyHold)
+    ));
+
+    // Provider 34 signs (committee key 4). That is the fourth signature: the
+    // refund is ready, and nobody is held for it any more.
+    let done = submit(4, sign_refund(4, signing.sighash)).unwrap();
+    assert!(done.complete);
+    assert_eq!(done.signatures.len(), 4);
+    // The finished transaction carries the witness: one item per committee
+    // key (four signatures and one empty), the leaf script and its control
+    // block. It spends the same outputs that were checked above.
+    let signed: Transaction = deserialize(done.signed_transaction.as_deref().unwrap()).unwrap();
+    assert_eq!(signed.output, payout.output);
+    assert_eq!(signed.input[0].witness.len(), 5 + 2);
+    assert_eq!(
+        signed.input[0]
+            .witness
+            .iter()
+            .filter(|item| item.len() == 64)
+            .count(),
+        4
+    );
+    for seed in [34, 51] {
+        assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
+    }
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_34, PAYER, 70, late + 60), late + 65)
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .advance_all_due_refund_signing(late + 100)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
+    use JudgeOutcome::Refund;
+    let (fixture, pool_id, opened) = stage_two_key_holders_judge("refund-tick");
+    for judge in [31, 32, 33] {
+        assert_eq!(
+            fixture
+                .vote(pool_id, 61, judge, Refund, opened + 10)
+                .unwrap(),
+            None
+        );
+    }
+    // Four of five for a refund: decided at once, no second vote.
+    let decision = fixture
+        .vote(pool_id, 61, 34, Refund, opened + 20)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.body, JudgingBody::KeyHolders);
+    assert_eq!(
+        (decision.record.votes_for, decision.record.panel_size),
+        (4, 5)
+    );
+
+    let requests = [request(5).0];
+    // No destination yet: nothing to open.
+    assert_eq!(
+        fixture
+            .store
+            .open_due_refund_signing(&requests, opened + 30)
+            .unwrap(),
+        0
+    );
+    fixture
+        .store
+        .record_refund_destination(
+            &fixture.intent(pool_id, PAYER, 61, 100),
+            REFUND_SALT,
+            &refund_script(),
+        )
+        .unwrap();
+    // A pool this sequencer has no collateral description for is skipped.
+    assert_eq!(
+        fixture
+            .store
+            .open_due_refund_signing(&[], opened + 30)
+            .unwrap(),
+        0
+    );
+    // Both nodes last agreed on 10 sat/vB; the fee is set at twice that.
+    fixture
+        .store
+        .record_feerate(CHAIN, 10, 1_000, opened + 25)
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .open_due_refund_signing(&requests, opened + 30)
+            .unwrap(),
+        1
+    );
+    let signing = fixture
+        .store
+        .refund_signing(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(signing.miner_fee_sats % 20, 0);
+    let vbytes = signing.miner_fee_sats / 20;
+    assert!((150..400).contains(&vbytes), "{vbytes} vbytes");
+    assert_eq!(signing.refund_sats, 1_000);
+    // Opened once only.
+    assert_eq!(
+        fixture
+            .store
+            .open_due_refund_signing(&requests, opened + 40)
+            .unwrap(),
+        0
+    );
 }

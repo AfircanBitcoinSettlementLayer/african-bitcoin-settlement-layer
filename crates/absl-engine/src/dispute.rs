@@ -161,56 +161,30 @@ impl AppealClock {
     }
 }
 
-/// Exact-sats award for a full or partial delivery default.
+/// Exact-sats refund when a case is decided for the payer.
 ///
-/// `local_received` must be evidence-backed by the caller. The function only
-/// performs the rulebook's integer calculation and never converts fiat to BTC.
-pub fn default_award_sats(
+/// A ruling has two outcomes only: the payer is refunded, or is not. A refund
+/// is always the order's full sats principal. The only thing subtracted is a
+/// refund already confirmed on Bitcoin for the same order, so that nothing is
+/// paid twice. There is no partial award and no fiat-to-BTC conversion.
+pub fn refund_award_sats(
     principal_sats: u64,
-    quoted_local_amount: u64,
-    local_received: u64,
     confirmed_refund_sats: u64,
 ) -> Result<u64, DisputeError> {
-    if principal_sats == 0
-        || quoted_local_amount == 0
-        || local_received > quoted_local_amount
-        || confirmed_refund_sats > principal_sats
-    {
+    if principal_sats == 0 || confirmed_refund_sats > principal_sats {
         return Err(DisputeError::InvalidTerms);
     }
-    let undelivered = quoted_local_amount.saturating_sub(local_received);
-    if undelivered == 0 {
-        return Ok(0);
-    }
-    let numerator = u128::from(principal_sats)
-        .checked_mul(u128::from(undelivered))
-        .ok_or(DisputeError::InvalidAward)?;
-    let denominator = u128::from(quoted_local_amount);
-    let gross = numerator
-        .checked_add(denominator - 1)
-        .ok_or(DisputeError::InvalidAward)?
-        / denominator;
-    let gross = u64::try_from(gross).map_err(|_| DisputeError::InvalidAward)?;
-    Ok(gross
-        .min(principal_sats)
-        .saturating_sub(confirmed_refund_sats))
+    Ok(principal_sats - confirmed_refund_sats)
 }
 
-/// Exact-sats award measured against the signed fiat offer. The quoted local
-/// amount and the principal come from the record both parties signed, so a
-/// panel cannot be handed a different promise than the one the payer accepted.
+/// The refund for an order, read from the signed fiat offer, so a panel
+/// cannot be handed a different principal than the one the payer accepted.
 /// `offer` must already be verified for the order by the caller.
-pub fn default_award_sats_for_offer(
+pub fn refund_award_sats_for_offer(
     offer: &absl_protocol::fiat_offer::FiatOfferV1,
-    local_received_minor: u64,
     confirmed_refund_sats: u64,
 ) -> Result<u64, DisputeError> {
-    default_award_sats(
-        offer.sats_amount,
-        offer.local_amount_minor,
-        local_received_minor,
-        confirmed_refund_sats,
-    )
+    refund_award_sats(offer.sats_amount, confirmed_refund_sats)
 }
 
 /// Delivery deadline promised by the signed fiat offer, counted from
