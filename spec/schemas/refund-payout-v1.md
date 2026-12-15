@@ -63,7 +63,7 @@ Tests run the finished transaction through a Script interpreter for all three co
 
 Not built or not checked:
 
-- **The successor collateral.** Output 1 is a new outpoint, so the pool ID changes. Once the refund confirms, the registered collateral output is spent, and the collateral monitor halts the pool for new orders. Registering the successor as the pool, and carrying open orders over, is manual and unspecified. At stages 1 and 2 the pool is then below its fixed size until topped up.
+- **One refund at a time per pool.** Two refunds open together spend the same collateral output; only one can confirm and the other is not rebuilt. What happens to the collateral after a refund is in `pool-succession-v1.md`.
 - **Reorganisations after six confirmations** are not handled: a closed order is not reopened.
 - **Fee bumping.** A refund that is stuck in the mempool is not replaced with a higher fee.
 - **The 144-block quiet period** the Rulebook sets before this kind of payout is not enforced.

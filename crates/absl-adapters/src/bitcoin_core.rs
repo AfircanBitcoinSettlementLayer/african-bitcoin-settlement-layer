@@ -596,7 +596,10 @@ impl BitcoinCoreQuorumVerifier {
         {
             return Err(BitcoinVerificationError::InvalidRequest);
         }
-        match self.verify_pool_collateral(request) {
+        // The amount in a fixed output cannot change, so the stage minimum was
+        // already decided when the pool was registered. Rechecking it here
+        // would halt a pool that is legitimately short after paying a refund.
+        match self.verify_collateral(request, false) {
             Ok(verified) => Ok(verified),
             Err(error) => {
                 self.registry
@@ -749,6 +752,26 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
         &self,
         request: &PoolCollateralRequest,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.verify_collateral(request, true)
+    }
+
+    fn verify_successor_collateral(
+        &self,
+        request: &PoolCollateralRequest,
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.verify_collateral(request, false)
+    }
+}
+
+impl BitcoinCoreQuorumVerifier {
+    /// Verify a pool's collateral on both nodes and reserve its outputs.
+    /// `enforce_stage_minimum` is false only for collateral left after a
+    /// refund, which may be below a fixed stage size but never above it.
+    fn verify_collateral(
+        &self,
+        request: &PoolCollateralRequest,
+        enforce_stage_minimum: bool,
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
         validate_request(request)?;
         let profile = request
             .key_profile
@@ -794,10 +817,19 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
         // exiting (E) or frozen (F) are winding down and are not held to it.
         let stage = CommitteeStage::for_key_holders(profile.committee_keys.len())
             .ok_or(BitcoinVerificationError::InvalidPolicyDescriptor)?;
-        if request.state == CollateralState::C
-            && check_stage_collateral(stage, first.collateral_sats).is_err()
-        {
-            return Err(BitcoinVerificationError::CollateralOutsideStageLimits);
+        if request.state == CollateralState::C {
+            let rules = stage.rules();
+            let above_maximum = rules
+                .max_collateral_sats
+                .is_some_and(|maximum| first.collateral_sats > maximum);
+            let below_minimum = first.collateral_sats < rules.min_collateral_sats;
+            debug_assert_eq!(
+                above_maximum || below_minimum,
+                check_stage_collateral(stage, first.collateral_sats).is_err()
+            );
+            if above_maximum || (below_minimum && enforce_stage_minimum) {
+                return Err(BitcoinVerificationError::CollateralOutsideStageLimits);
+            }
         }
 
         let mut hash = Sha256::new();

@@ -687,4 +687,17 @@ pub trait BitcoinCollateralVerifier: Send + Sync {
         &self,
         request: &PoolCollateralRequest,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError>;
+
+    /// Verify the collateral left after a refund was paid out of a pool. It
+    /// is checked exactly like new collateral, except that it may be below
+    /// its committee stage's fixed size: a refund necessarily leaves a
+    /// stage-one or stage-two pool short until the provider tops it up. It
+    /// may never be above the stage's maximum. Implementations that do not
+    /// distinguish the two cases apply the full check.
+    fn verify_successor_collateral(
+        &self,
+        request: &PoolCollateralRequest,
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.verify_pool_collateral(request)
+    }
 }

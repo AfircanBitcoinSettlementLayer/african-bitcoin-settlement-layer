@@ -193,6 +193,14 @@ CREATE TABLE IF NOT EXISTS sequencer_key_holder_holds (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sequencer_key_holder_holds_by_operator
     ON sequencer_key_holder_holds(operator_key);
+CREATE TABLE IF NOT EXISTS sequencer_pool_successions (
+    predecessor_pool_id BLOB PRIMARY KEY CHECK(length(predecessor_pool_id) = 32),
+    successor_pool_id BLOB NOT NULL UNIQUE CHECK(length(successor_pool_id) = 32),
+    spending_txid BLOB NOT NULL CHECK(length(spending_txid) = 32),
+    successor_vout INTEGER NOT NULL CHECK(successor_vout >= 0),
+    reason INTEGER NOT NULL CHECK(reason IN (1, 2)),
+    rolled_at INTEGER NOT NULL CHECK(rolled_at > 0)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_refund_destinations (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -334,6 +342,10 @@ pub enum SequencerStoreError {
     InvalidRefundSignature,
     CollateralRequestMismatch,
     RefundTransaction(crate::bitcoin_tx::FixedPayoutError),
+    PoolBelowStageSize,
+    PoolRetired,
+    InvalidSuccession,
+    SuccessorAlreadyRegistered,
     CommitteeStageUnknown,
     OrderNotAppealed,
     JudgingAlreadyOpen,
@@ -465,6 +477,18 @@ impl std::fmt::Display for SequencerStoreError {
             ),
             Self::RefundTransaction(error) => {
                 write!(f, "refund transaction could not be built: {error:?}")
+            }
+            Self::PoolBelowStageSize => f.write_str(
+                "pool collateral is below its stage's fixed size after a refund; new orders wait for the provider's top-up",
+            ),
+            Self::PoolRetired => f.write_str(
+                "pool collateral has moved to a successor pool; new orders go there",
+            ),
+            Self::InvalidSuccession => f.write_str(
+                "successor collateral is not the output of a paid refund or a top-up of this pool",
+            ),
+            Self::SuccessorAlreadyRegistered => {
+                f.write_str("this pool already has a registered successor")
             }
             Self::CommitteeStageUnknown => {
                 f.write_str("no committee stage is recorded for this pool")
@@ -607,6 +631,12 @@ pub struct PoolStatus {
     /// True while the pool's provider, as a key holder of another pool, has
     /// left a case there unanswered past its time. New orders are refused.
     pub held_for_judging: bool,
+    /// True when the collateral is below the stage's fixed size, as it is
+    /// after a refund until the provider tops it up. New orders are refused.
+    pub below_stage_size: bool,
+    /// Set once this pool's collateral has moved on: the pool that holds it
+    /// now. This pool takes no new orders.
+    pub successor_pool_id: Option<PoolId>,
     pub fee_gauge: FeeGauge,
     pub orders_accepted: u64,
     pub orders_open: u64,
@@ -630,6 +660,29 @@ pub struct JudgeDraw {
     pub deadline: u64,
     /// Identity keys of the judges, in drawn order, with when each answered.
     pub judges: Vec<([u8; 32], Option<u64>)>,
+}
+
+/// Why a pool's collateral moved to a new output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuccessionReason {
+    /// A decided refund was paid out of the collateral. Wire code 1.
+    RefundPaid,
+    /// The provider topped the collateral back up. Wire code 2.
+    TopUp,
+}
+
+/// A pool's collateral moved: the predecessor is retired and the successor
+/// pool holds the collateral, under the same provider and committee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolSuccession {
+    pub predecessor_pool_id: PoolId,
+    pub successor_pool_id: PoolId,
+    /// The transaction that spent the predecessor's collateral.
+    pub spending_txid: [u8; 32],
+    /// Which of its outputs is the successor's collateral.
+    pub successor_vout: u32,
+    pub reason: SuccessionReason,
+    pub rolled_at: u64,
 }
 
 /// A decided refund that is out for the key holders' signatures.
@@ -1513,6 +1566,7 @@ impl SqliteSequencerStore {
     /// of the refund.
     pub fn open_refund_signing(
         &self,
+        pool_id: PoolId,
         request: &crate::bitcoin::PoolCollateralRequest,
         order_id: [u8; 32],
         miner_fee_sats: u64,
@@ -1531,12 +1585,17 @@ impl SqliteSequencerStore {
             OutPoint, ScriptBuf, Txid, consensus::encode::serialize, hashes::Hash,
         };
 
-        let pool_id = request.pool_id;
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The order's pool may have been retired by an earlier refund or
+        // top-up. The refund is paid from wherever its collateral is now.
+        let collateral_pool = collateral_head(&transaction, pool_id)?;
+        if request.pool_id != collateral_pool {
+            return Err(SequencerStoreError::CollateralRequestMismatch);
+        }
         let decision = judge_decision(&transaction, pool_id, order_id)?
             .filter(|decision| decision.record.outcome == JudgeOutcome::Refund)
             .ok_or(SequencerStoreError::RefundNotDecided)?;
@@ -1559,7 +1618,7 @@ impl SqliteSequencerStore {
         let context = judging_context(&transaction, pool_id, order_id)?;
         let registration: Vec<u8> = transaction.query_row(
             "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
-            params![pool_id.as_slice()],
+            params![collateral_pool.as_slice()],
             |row| row.get(0),
         )?;
         let registration = SignedPoolRegistrationV1::decode(&registration)?.record;
@@ -1586,6 +1645,11 @@ impl SqliteSequencerStore {
             || request.provider_key != registration.provider_key
             || request.collateral_policy_hash != registration.collateral_policy_hash
             || descriptors.c.descriptor_hash != registration.collateral_policy_hash
+            || absl_protocol::pool_registration::PoolRegistrationV1::outpoint_set_commitment(
+                &request.outpoints,
+            )
+            .ok()
+                != Some(registration.outpoint_set_commitment)
             || decision.record.chain_genesis_hash != registration.chain_genesis_hash
         {
             return Err(SequencerStoreError::CollateralRequestMismatch);
@@ -1750,6 +1814,256 @@ impl SqliteSequencerStore {
             .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
         transaction.commit()?;
         Ok(updated)
+    }
+
+    /// The pool that holds this pool's collateral now.
+    pub fn collateral_pool(&self, pool_id: PoolId) -> Result<PoolId, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        collateral_head(&connection, pool_id)
+    }
+
+    /// Every recorded move of a pool's collateral, oldest first.
+    pub fn pool_successions(&self) -> Result<Vec<PoolSuccession>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare(
+            "SELECT predecessor_pool_id FROM sequencer_pool_successions ORDER BY rolled_at, predecessor_pool_id",
+        )?;
+        let predecessors = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut successions = Vec::new();
+        for predecessor in predecessors {
+            if let Some(succession) =
+                pool_succession(&connection, fixed::<32>(&predecessor, "pool id")?)?
+            {
+                successions.push(succession);
+            }
+        }
+        Ok(successions)
+    }
+
+    /// Register the pool that holds a predecessor pool's collateral after it
+    /// moved, and retire the predecessor.
+    ///
+    /// `request` describes the new collateral output. It must have the same
+    /// provider and the same committee script as the predecessor, and
+    /// `spending_transaction` must be the transaction that spent the
+    /// predecessor's single collateral output and created the new one:
+    ///
+    /// - [`SuccessionReason::RefundPaid`]: a refund this sequencer recorded
+    ///   as paid; the successor is its last output. It may be below the
+    ///   stage's fixed size, and then takes no new orders until topped up.
+    /// - [`SuccessionReason::TopUp`]: output 0 holds more than the
+    ///   predecessor did and meets the stage's size exactly.
+    ///
+    /// The successor keeps the predecessor's seats. Orders still open in the
+    /// predecessor and its own predecessors stay where they are; they are
+    /// backed by this collateral, so the successor's order limit is its usual
+    /// half of the net base **less** those open orders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_successor_pool(
+        &self,
+        predecessor_pool_id: PoolId,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        spending_transaction: &[u8],
+        reason: SuccessionReason,
+        fee_reserve_sats: u64,
+        now: u64,
+        verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
+        signing_key: &SecretKey,
+    ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
+        use absl_protocol::pool_registration::PoolRegistrationV1;
+        use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+
+        let spend: Transaction = deserialize(spending_transaction)
+            .map_err(|_| SequencerStoreError::InvalidSuccession)?;
+        let [new_outpoint] = request.outpoints.as_slice() else {
+            return Err(SequencerStoreError::InvalidSuccession);
+        };
+        let (predecessor, expected_value, inherited_exposure, seats) = {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|_| SequencerStoreError::LockPoisoned)?;
+            let registration: Vec<u8> = connection
+                .query_row(
+                    "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
+                    params![predecessor_pool_id.as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(SequencerStoreError::UnknownPool)?;
+            let predecessor = SignedPoolRegistrationV1::decode(&registration)?.record;
+            if predecessor.sequencer_key != self.sequencer_key {
+                return Err(SequencerStoreError::WrongSequencer);
+            }
+            if pool_succession(&connection, predecessor_pool_id)?.is_some() {
+                return Err(SequencerStoreError::SuccessorAlreadyRegistered);
+            }
+            // The predecessor's collateral: exactly one registered output.
+            let mut statement = connection.prepare(
+                "SELECT txid, vout FROM collateral_outpoints WHERE genesis_hash=?1 AND pool_id=?2",
+            )?;
+            let outpoints = statement
+                .query_map(
+                    params![
+                        predecessor.chain_genesis_hash.as_slice(),
+                        predecessor_pool_id.as_slice()
+                    ],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let [(old_txid, old_vout)] = outpoints.as_slice() else {
+                return Err(SequencerStoreError::InvalidSuccession);
+            };
+            let commitment = PoolRegistrationV1::outpoint_set_commitment(&request.outpoints)
+                .map_err(|_| SequencerStoreError::InvalidSuccession)?;
+            let vout = usize::try_from(new_outpoint.vout)
+                .map_err(|_| SequencerStoreError::InvalidSuccession)?;
+            if request.state != crate::bitcoin::CollateralState::C
+                || request.chain_genesis_hash != predecessor.chain_genesis_hash
+                || request.provider_key != predecessor.provider_key
+                || request.collateral_policy_hash != predecessor.collateral_policy_hash
+                || request.pool_id
+                    != PoolRegistrationV1::derive_pool_id(
+                        &request.chain_genesis_hash,
+                        &request.provider_key,
+                        &request.collateral_policy_hash,
+                        &commitment,
+                    )
+                || spend.compute_txid().to_byte_array() != new_outpoint.txid
+                || spend.input.first().is_none_or(|input| {
+                    input.previous_output.txid.to_byte_array().as_slice() != old_txid.as_slice()
+                        || i64::from(input.previous_output.vout) != *old_vout
+                })
+                || vout >= spend.output.len()
+            {
+                return Err(SequencerStoreError::InvalidSuccession);
+            }
+            let value = spend.output[vout].value.to_sat();
+            let allowed = match reason {
+                SuccessionReason::RefundPaid => {
+                    let paid: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sequencer_refund_signing WHERE txid=?1 AND paid_at IS NOT NULL)",
+                        params![new_outpoint.txid.as_slice()],
+                        |row| row.get(0),
+                    )?;
+                    paid && vout + 1 == spend.output.len()
+                }
+                SuccessionReason::TopUp => vout == 0 && value > predecessor.collateral_sats,
+            };
+            if !allowed {
+                return Err(SequencerStoreError::InvalidSuccession);
+            }
+            // Orders still open in this pool and the pools before it are
+            // backed by the collateral that is moving.
+            let mut inherited = 0_u64;
+            let mut ancestor = Some(predecessor_pool_id);
+            let mut steps = 0;
+            while let Some(pool) = ancestor {
+                for order in pool_order_summaries(&connection, pool, &self.sequencer_key)? {
+                    if matches!(
+                        order.phase,
+                        OrderPhase::Open | OrderPhase::Paid | OrderPhase::Appealed
+                    ) {
+                        inherited = inherited
+                            .checked_add(order.sats)
+                            .ok_or(SequencerStoreError::IntegerRange)?;
+                    }
+                }
+                let earlier: Option<Vec<u8>> = connection
+                    .query_row(
+                        "SELECT predecessor_pool_id FROM sequencer_pool_successions WHERE successor_pool_id=?1",
+                        params![pool.as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                ancestor = earlier
+                    .map(|bytes| fixed::<32>(&bytes, "pool id"))
+                    .transpose()?;
+                steps += 1;
+                if steps > 10_000 {
+                    return Err(SequencerStoreError::Corrupt("pool succession chain"));
+                }
+            }
+            let mut statement = connection.prepare(
+                "SELECT record FROM sequencer_committee_seats WHERE pool_id=?1 ORDER BY committee_key",
+            )?;
+            let seats = statement
+                .query_map(params![predecessor_pool_id.as_slice()], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .iter()
+                .map(|bytes| SignedCommitteeSeatV1::decode(bytes).map_err(Into::into))
+                .collect::<Result<Vec<_>, SequencerStoreError>>()?;
+            (predecessor, value, inherited, seats)
+        };
+
+        // Both nodes must show the new output: confirmed, unspent, at the
+        // committee script, with this value.
+        let verified = match reason {
+            SuccessionReason::RefundPaid => verifier.verify_successor_collateral(request),
+            SuccessionReason::TopUp => verifier.verify_pool_collateral(request),
+        }
+        .map_err(SequencerStoreError::BitcoinVerification)?;
+        if verified.collateral_sats != expected_value {
+            return Err(SequencerStoreError::InvalidSuccession);
+        }
+        let net_base = verified
+            .collateral_sats
+            .checked_sub(fee_reserve_sats)
+            .filter(|net| *net > 0)
+            .ok_or(SequencerStoreError::InvalidSuccession)?;
+        let signed = SignedPoolRegistrationV1::sign(
+            PoolRegistrationV1 {
+                chain_genesis_hash: request.chain_genesis_hash,
+                pool_id: request.pool_id,
+                provider_key: request.provider_key,
+                collateral_policy_hash: request.collateral_policy_hash,
+                outpoint_set_commitment: verified.outpoint_set_commitment,
+                collateral_verification_ref: verified.verification_reference,
+                collateral_sats: verified.collateral_sats,
+                fee_reserve_sats,
+                aggregate_cap_sats: (net_base / 2).saturating_sub(inherited_exposure),
+                sequencer_key: self.sequencer_key,
+                registry_sequence: predecessor
+                    .registry_sequence
+                    .checked_add(1)
+                    .ok_or(SequencerStoreError::IntegerRange)?,
+                previous_registration_hash: predecessor.record_hash()?,
+            },
+            signing_key,
+        )?;
+        self.store_committee_seats(request.pool_id, &seats)?;
+        self.register_pool(signed.clone())?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        connection.execute(
+            "INSERT INTO sequencer_pool_successions(predecessor_pool_id, successor_pool_id, spending_txid, successor_vout, reason, rolled_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                predecessor_pool_id.as_slice(),
+                request.pool_id.as_slice(),
+                new_outpoint.txid.as_slice(),
+                i64::from(new_outpoint.vout),
+                match reason {
+                    SuccessionReason::RefundPaid => 1,
+                    SuccessionReason::TopUp => 2,
+                },
+                to_i64(now)?
+            ],
+        )?;
+        Ok(signed)
     }
 
     /// Fully signed refunds that are not yet paid, as (pool, order). The
@@ -1958,7 +2272,11 @@ impl SqliteSequencerStore {
         };
         let mut opened = 0;
         for (pool_id, order_id, script_len, observed) in due {
-            let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
+            let collateral_pool = self.collateral_pool(pool_id)?;
+            let Some(request) = requests
+                .iter()
+                .find(|request| request.pool_id == collateral_pool)
+            else {
                 continue;
             };
             let Some(vbytes) = request
@@ -1986,6 +2304,7 @@ impl SqliteSequencerStore {
                 .map_or(FEE_CEILING_SAT_PER_VB, |rate| rate.saturating_mul(2))
                 .clamp(1, FEE_CEILING_SAT_PER_VB);
             match self.open_refund_signing(
+                pool_id,
                 request,
                 order_id,
                 vbytes.saturating_mul(feerate),
@@ -2565,6 +2884,14 @@ impl SqliteSequencerStore {
         )?) || operator_has_judging_hold(&transaction, &signed_intent.wallet_key)?
         {
             return Err(SequencerStoreError::JudgingDutyHold);
+        }
+        // Collateral that moved on, or is short of its stage's fixed size
+        // after a refund, backs no new orders.
+        if pool_succession(&transaction, intent.pool_id)?.is_some() {
+            return Err(SequencerStoreError::PoolRetired);
+        }
+        if pool_below_stage_size(&transaction, &registration.record)? {
+            return Err(SequencerStoreError::PoolBelowStageSize);
         }
         // A provider that holds a key to someone else's pool and ignores a
         // case there takes no new orders in its own pool until it votes.
@@ -3462,6 +3789,9 @@ impl SqliteSequencerStore {
                 .and_then(|key_holders| usize::try_from(key_holders).ok())
                 .and_then(CommitteeStage::for_key_holders),
             held_for_judging: operator_has_judging_hold(&connection, &record.provider_key)?,
+            below_stage_size: pool_below_stage_size(&connection, record)?,
+            successor_pool_id: pool_succession(&connection, pool_id)?
+                .map(|succession| succession.successor_pool_id),
             fee_gauge: FeeGauge {
                 state: FeeGaugeState::NotObserved,
                 feerate_sat_per_vb: None,
@@ -3872,6 +4202,76 @@ fn refund_signing(
         broadcast_at: broadcast_at.map(positive).transpose()?,
         paid_at: paid_at.map(positive).transpose()?,
     }))
+}
+
+fn pool_succession(
+    connection: &Connection,
+    pool_id: PoolId,
+) -> Result<Option<PoolSuccession>, SequencerStoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>, i64, i64, i64)> = connection
+        .query_row(
+            "SELECT successor_pool_id, spending_txid, successor_vout, reason, rolled_at FROM sequencer_pool_successions WHERE predecessor_pool_id=?1",
+            params![pool_id.as_slice()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(successor, txid, vout, reason, rolled_at)| {
+        Ok(PoolSuccession {
+            predecessor_pool_id: pool_id,
+            successor_pool_id: fixed::<32>(&successor, "successor pool id")?,
+            spending_txid: fixed::<32>(&txid, "spending txid")?,
+            successor_vout: u32::try_from(vout).map_err(|_| SequencerStoreError::IntegerRange)?,
+            reason: match reason {
+                1 => SuccessionReason::RefundPaid,
+                2 => SuccessionReason::TopUp,
+                _ => return Err(SequencerStoreError::Corrupt("succession reason")),
+            },
+            rolled_at: positive(rolled_at)?,
+        })
+    })
+    .transpose()
+}
+
+/// The pool that holds this pool's collateral now: the end of its chain of
+/// successors, or the pool itself if its collateral never moved.
+fn collateral_head(
+    connection: &Connection,
+    pool_id: PoolId,
+) -> Result<PoolId, SequencerStoreError> {
+    let mut head = pool_id;
+    for _ in 0..10_000 {
+        match pool_succession(connection, head)? {
+            Some(succession) => head = succession.successor_pool_id,
+            None => return Ok(head),
+        }
+    }
+    Err(SequencerStoreError::Corrupt("pool succession chain"))
+}
+
+/// True when an active pool holds less than its stage's fixed size.
+fn pool_below_stage_size(
+    connection: &Connection,
+    record: &absl_protocol::pool_registration::PoolRegistrationV1,
+) -> Result<bool, SequencerStoreError> {
+    let key_holders: Option<i64> = connection
+        .query_row(
+            "SELECT key_holders FROM collateral_pool_committees WHERE genesis_hash=?1 AND pool_id=?2",
+            params![record.chain_genesis_hash.as_slice(), record.pool_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(key_holders
+        .and_then(|key_holders| usize::try_from(key_holders).ok())
+        .and_then(CommitteeStage::for_key_holders)
+        .is_some_and(|stage| record.collateral_sats < stage.rules().min_collateral_sats))
 }
 
 fn operator_has_judging_hold(

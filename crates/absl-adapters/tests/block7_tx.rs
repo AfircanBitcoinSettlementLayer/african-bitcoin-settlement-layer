@@ -304,4 +304,81 @@ mod stage_up {
             Err(StageUpError::CollateralWouldDecrease)
         );
     }
+
+    #[test]
+    fn a_top_up_restores_the_fixed_size_under_the_same_committee() {
+        use absl_adapters::bitcoin_tx::{build_top_up_transaction_v1, check_top_up_transaction_v1};
+        // A stage-two pool left at 1,979,000 after a refund, topped back up.
+        let top_up = || StageUpRequestV1 {
+            collateral_value_sats: 1_979_000,
+            from_key_holders: 5,
+            to_key_holders: 5,
+            new_collateral_sats: 2_000_000,
+            top_up_inputs: vec![TopUpInputV1 {
+                outpoint: outpoint(8),
+                value_sats: 100_000,
+            }],
+            ..request()
+        };
+        let transaction = build_top_up_transaction_v1(&top_up()).unwrap();
+        // Old collateral first, then the provider's input.
+        assert_eq!(transaction.input[0].previous_output, outpoint(9));
+        assert_eq!(transaction.output[0].value, Amount::from_sat(2_000_000));
+        // 1,979,000 + 100,000 in; 2,000,000 locked; 5,000 fee; 74,000 change.
+        assert_eq!(transaction.output[1].value, Amount::from_sat(74_000));
+        assert_eq!(
+            check_top_up_transaction_v1(&transaction, &top_up()),
+            Ok(5_000)
+        );
+        // It is not a stage-up, and a stage-up is not a top-up.
+        assert_eq!(
+            check_stage_up_transaction_v1(&transaction, &top_up()),
+            Err(StageUpError::NotALaterStage)
+        );
+        assert_eq!(
+            build_top_up_transaction_v1(&request()),
+            Err(StageUpError::InvalidRequest)
+        );
+        let build = |change: &dyn Fn(&mut StageUpRequestV1)| {
+            let mut request = top_up();
+            change(&mut request);
+            build_top_up_transaction_v1(&request).map(|_| ())
+        };
+        // It must add something, and land exactly on the stage's size.
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 1_979_000),
+            Err(StageUpError::NothingAdded)
+        );
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 1_500_000),
+            Err(StageUpError::NothingAdded)
+        );
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 1_990_000),
+            Err(StageUpError::Committee(
+                CommitteeRuleError::CollateralOutsideStageLimits
+            ))
+        );
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 2_000_001),
+            Err(StageUpError::Committee(
+                CommitteeRuleError::CollateralOutsideStageLimits
+            ))
+        );
+        // The provider's input must cover what is added and the fee.
+        assert_eq!(
+            build(&|r| r.top_up_inputs[0].value_sats = 20_000),
+            Err(StageUpError::InsufficientFunds)
+        );
+        // A stage-three pool may be topped up to any larger amount.
+        assert_eq!(
+            build(&|r| {
+                r.collateral_value_sats = 2_400_000;
+                r.from_key_holders = 9;
+                r.to_key_holders = 9;
+                r.new_collateral_sats = 2_450_000;
+            }),
+            Ok(())
+        );
+    }
 }

@@ -450,15 +450,26 @@ pub enum StageUpError {
     InvalidRequest,
     /// A built transaction does not match the request it was checked against.
     Mismatch,
+    /// A top-up must leave more collateral than it found.
+    NothingAdded,
 }
 
-fn stage_up_change(request: &StageUpRequestV1) -> Result<u64, StageUpError> {
+/// Shared arithmetic of a stage-up and a top-up. A top-up keeps the same
+/// committee and must add collateral; a stage-up moves to a later committee.
+fn collateral_move_change(request: &StageUpRequestV1, top_up: bool) -> Result<u64, StageUpError> {
     use absl_engine::committee::{CommitteeStage, check_stage_collateral};
     let from = CommitteeStage::for_key_holders(request.from_key_holders)
         .ok_or(StageUpError::InvalidRequest)?;
     let to = CommitteeStage::for_key_holders(request.to_key_holders)
         .ok_or(StageUpError::InvalidRequest)?;
-    if to.number() <= from.number() {
+    if top_up {
+        if to.number() != from.number() {
+            return Err(StageUpError::InvalidRequest);
+        }
+        if request.new_collateral_sats <= request.collateral_value_sats {
+            return Err(StageUpError::NothingAdded);
+        }
+    } else if to.number() <= from.number() {
         return Err(StageUpError::NotALaterStage);
     }
     if request.new_collateral_script_pubkey.is_empty()
@@ -526,7 +537,38 @@ fn stage_up_change(request: &StageUpRequestV1) -> Result<u64, StageUpError> {
 pub fn build_stage_up_transaction_v1(
     request: &StageUpRequestV1,
 ) -> Result<Transaction, StageUpError> {
-    let change = stage_up_change(request)?;
+    build_collateral_move(request, false)
+}
+
+/// Build the transaction that tops a pool back up after a refund left it
+/// short. It has the same shape as a stage-up: input 0 is the pool's current
+/// collateral, the provider's inputs follow, output 0 is the collateral at
+/// the stage's required size under the **same** committee script, and output
+/// 1 is the provider's change. `from_key_holders` and `to_key_holders` must
+/// be equal and `new_collateral_script_pubkey` must be the pool's own script.
+///
+/// It is spent by the provider together with the committee. Collecting those
+/// signatures is not built here.
+pub fn build_top_up_transaction_v1(
+    request: &StageUpRequestV1,
+) -> Result<Transaction, StageUpError> {
+    build_collateral_move(request, true)
+}
+
+/// Recheck a top-up transaction against its request without trusting the
+/// builder. Returns the fee paid.
+pub fn check_top_up_transaction_v1(
+    transaction: &Transaction,
+    request: &StageUpRequestV1,
+) -> Result<u64, StageUpError> {
+    check_collateral_move(transaction, request, true)
+}
+
+fn build_collateral_move(
+    request: &StageUpRequestV1,
+    top_up: bool,
+) -> Result<Transaction, StageUpError> {
+    let change = collateral_move_change(request, top_up)?;
     let mut top_ups = request.top_up_inputs.clone();
     top_ups.sort_by_key(|input| input.outpoint);
     let input = std::iter::once(request.collateral_outpoint)
@@ -562,7 +604,15 @@ pub fn check_stage_up_transaction_v1(
     transaction: &Transaction,
     request: &StageUpRequestV1,
 ) -> Result<u64, StageUpError> {
-    let change = stage_up_change(request)?;
+    check_collateral_move(transaction, request, false)
+}
+
+fn check_collateral_move(
+    transaction: &Transaction,
+    request: &StageUpRequestV1,
+    top_up: bool,
+) -> Result<u64, StageUpError> {
+    let change = collateral_move_change(request, top_up)?;
     let mut expected_inputs: Vec<OutPoint> = request
         .top_up_inputs
         .iter()

@@ -72,7 +72,8 @@ If the key holders themselves do not answer, there is nobody further to ask, and
 | Hold on a key holder that ignores a case | Implemented: its own pools refuse new orders until it votes or the case is decided; shown as `held_for_judging` on the pool status |
 | Acting on a decision | Implemented: no refund closes the order with a signed release; a refund is built as a real transaction from the collateral, signed by the key holders and assembled. A split refund ruling goes to a second vote and then binds. See `refund-payout-v1.md` |
 | Broadcasting the refund and seeing it confirm | Implemented: the daemon sends the finished transaction to both nodes once, and closes the order when both show it six blocks deep. Node doubles only; no real node |
-| The pool after a refund | Not built. The registered collateral is spent, so the monitor halts the pool until the successor output is registered by hand |
+| The pool after a refund | Implemented: the leftover collateral is registered as a successor pool with the same committee; orders already open stay backed by it. At stages 1 and 2 it takes no new orders until a top-up restores the fixed size. See `pool-succession-v1.md` |
+| Signing the top-up | Not built. The top-up transaction has a builder and checker; the provider's and committee's signatures are collected by hand |
 | The stage-up transaction (top-up plus new keys) | Builder and checker implemented and tested. No signer or broadcaster; registering the new output as the pool is a manual step |
 
 ## What it proves and what it does not
@@ -89,6 +90,5 @@ A stage-1 committee is weaker than a full one: two colluding key holders plus th
 - How committee members are chosen from the eligible operators.
 - The open items of `judge-vote-v1.md`: the hold on wallet key holders, the gap between a judging majority and the signing threshold, and a tied committee.
 - Confirmations required of the block used for the draw.
-- A stage-up changes the collateral outpoint, so the pool ID changes. Whether a pool must have no open orders to move up, or how open orders carry over, is not decided and not enforced.
-- After a refund is paid from an active stage-1 or stage-2 pool, its collateral falls below the fixed size and the verifier refuses it until it is topped up. The top-up path is part of the unbuilt payout and rollover work.
+- A stage-up changes the collateral outpoint, so the pool ID changes. Refunds and top-ups now handle that with a successor pool (`pool-succession-v1.md`); a stage-up is not yet registered that way.
 - The fee-gauge size model assumes a nine-key witness. It is an upper bound for the smaller stages, not a measurement.

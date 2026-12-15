@@ -12,6 +12,7 @@
 - [`committee-seat-v1.md`](committee-seat-v1.md): draft provider admission and committee seat records, and the checks a pool must pass before it opens.
 - [`judge-vote-v1.md`](judge-vote-v1.md): draft judge vote and judging decision records, panel sizes, the majority rule and the hold on silent key holders.
 - [`refund-payout-v1.md`](refund-payout-v1.md): what follows a decision: closing the order on no refund, the second vote and binding rule, the refund transaction and its signing.
+- [`pool-succession-v1.md`](pool-succession-v1.md): how the collateral left after a refund is registered as the pool, what happens to open orders, and the top-up.
 - [`fee-gauge-v1.md`](fee-gauge-v1.md): draft fee-reserve gauge: payout size model, feerate reading, and the admission rule.
 - [`payer-block-v1.md`](payer-block-v1.md): draft provider-signed payer block, the per-payer limit, and the public pool status route.
 - [`relay-access-v1.md`](relay-access-v1.md): draft signed access record and the sequencer's private order relay routes (intent, invoice package, fiat offer, acceptance).

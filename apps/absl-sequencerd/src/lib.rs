@@ -21,7 +21,7 @@ use absl_adapters::{
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
         FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RefundSigning,
-        RelayParty, SequencerStoreError, SqliteSequencerStore,
+        RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason,
     },
 };
 use absl_protocol::{
@@ -557,7 +557,14 @@ fn advance_refunds(
         .refunds_in_flight()
         .map_err(|_| "refunds_not_listed")?
     {
-        let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
+        // The refund is paid from wherever the order's collateral is now.
+        let collateral_pool = store
+            .collateral_pool(pool_id)
+            .map_err(|_| "collateral_pool_not_read")?;
+        let Some(request) = requests
+            .iter()
+            .find(|request| request.pool_id == collateral_pool)
+        else {
             continue;
         };
         let Some(signing) = store
@@ -614,6 +621,151 @@ fn advance_refunds(
     Ok((broadcast, paid))
 }
 
+/// The collateral description of a pool's successor: the same provider and
+/// committee, holding the given output.
+fn successor_request(
+    predecessor: &PoolCollateralRequest,
+    txid: [u8; 32],
+    vout: u32,
+) -> Option<PoolCollateralRequest> {
+    let outpoints = vec![PoolOutPointV1 { txid, vout }];
+    let commitment = PoolRegistrationV1::outpoint_set_commitment(&outpoints).ok()?;
+    Some(PoolCollateralRequest {
+        pool_id: PoolRegistrationV1::derive_pool_id(
+            &predecessor.chain_genesis_hash,
+            &predecessor.provider_key,
+            &predecessor.collateral_policy_hash,
+            &commitment,
+        ),
+        outpoints,
+        ..predecessor.clone()
+    })
+}
+
+/// Add the successor of every pool whose collateral has already moved, so
+/// that a restarted daemon watches the output that holds the collateral now.
+fn with_recorded_successors(
+    store: &SqliteSequencerStore,
+    mut requests: Vec<PoolCollateralRequest>,
+) -> Vec<PoolCollateralRequest> {
+    for succession in store.pool_successions().unwrap_or_default() {
+        if requests
+            .iter()
+            .any(|request| request.pool_id == succession.successor_pool_id)
+        {
+            continue;
+        }
+        let successor = requests
+            .iter()
+            .find(|request| request.pool_id == succession.predecessor_pool_id)
+            .and_then(|predecessor| {
+                successor_request(
+                    predecessor,
+                    succession.spending_txid,
+                    succession.successor_vout,
+                )
+            });
+        if let Some(successor) = successor {
+            requests.push(successor);
+        }
+    }
+    requests
+}
+
+/// Register the successor of every pool whose collateral was spent by a paid
+/// refund or by a top-up that both nodes show at least
+/// [`REFUND_CONFIRMATIONS`] deep. Returns the new pools' collateral
+/// descriptions, for the monitor to watch from now on.
+fn advance_successions(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+    signing_key: &SecretKey,
+) -> Vec<PoolCollateralRequest> {
+    let now = unix_time();
+    let mut added = Vec::new();
+    for request in requests {
+        if request.state != CollateralState::C || request.outpoints.len() != 1 {
+            continue;
+        }
+        // Only the pool that holds the collateral now can be succeeded.
+        match store.collateral_pool(request.pool_id) {
+            Ok(head) if head == request.pool_id => {}
+            _ => continue,
+        }
+        let Ok(observations) = verifier.observe_pool_spends(request) else {
+            continue;
+        };
+        let Some(observation) = observations.first() else {
+            continue;
+        };
+        if observation.spender.confirmations < REFUND_CONFIRMATIONS {
+            continue;
+        }
+        let Ok(Some(status)) = store.pool_status(request.pool_id, now) else {
+            continue;
+        };
+        // A paid refund leaves the collateral in its last output; a top-up
+        // puts it in its first.
+        let last_vout = observation
+            .successor_candidates
+            .iter()
+            .map(|candidate| candidate.outpoint.vout)
+            .max();
+        let attempts = [
+            (SuccessionReason::RefundPaid, last_vout),
+            (SuccessionReason::TopUp, Some(0)),
+        ];
+        for (reason, vout) in attempts {
+            let Some(candidate) = observation.successor_candidates.iter().find(|candidate| {
+                candidate.state == CollateralState::C && Some(candidate.outpoint.vout) == vout
+            }) else {
+                continue;
+            };
+            let Some(successor) =
+                successor_request(request, candidate.outpoint.txid, candidate.outpoint.vout)
+            else {
+                continue;
+            };
+            match store.register_successor_pool(
+                request.pool_id,
+                &successor,
+                &observation.spender.raw_transaction,
+                reason,
+                status
+                    .fee_reserve_sats
+                    .min(candidate.value_sats.saturating_sub(1)),
+                now,
+                verifier,
+                signing_key,
+            ) {
+                Ok(_) => {
+                    eprintln!(
+                        "pool {} succeeded by pool {} after a {}",
+                        encode_hex(&request.pool_id),
+                        encode_hex(&successor.pool_id),
+                        match reason {
+                            SuccessionReason::RefundPaid => "paid refund",
+                            SuccessionReason::TopUp => "top-up",
+                        }
+                    );
+                    added.push(successor);
+                    break;
+                }
+                Err(SequencerStoreError::InvalidSuccession) => {}
+                Err(error) => {
+                    eprintln!(
+                        "successor of pool {} not registered: {error}",
+                        encode_hex(&request.pool_id)
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    added
+}
+
 async fn revalidation_worker(
     verifier: Arc<BitcoinCoreQuorumVerifier>,
     registry: Arc<SqliteOutpointRegistry>,
@@ -622,6 +774,7 @@ async fn revalidation_worker(
     interval: Duration,
     signing_key: Arc<SecretKey>,
 ) {
+    let mut requests = with_recorded_successors(&store, requests);
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -694,6 +847,24 @@ async fn revalidation_worker(
                 }
                 Ok(Err(reason)) => eprintln!("refund tick failed: {reason}"),
                 Err(_) => eprintln!("refund tick task failed"),
+            }
+        }
+        if !requests.is_empty() {
+            let verifier_for_successions = verifier.clone();
+            let store_for_successions = store.clone();
+            let requests_for_successions = requests.clone();
+            let key_for_successions = signing_key.clone();
+            if let Ok(added) = tokio::task::spawn_blocking(move || {
+                advance_successions(
+                    &verifier_for_successions,
+                    &store_for_successions,
+                    &requests_for_successions,
+                    &key_for_successions,
+                )
+            })
+            .await
+            {
+                requests.extend(added);
             }
         }
         for request in &requests {
@@ -1364,6 +1535,8 @@ async fn pool_status(
         "orders_refunded": status.orders_refunded,
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
         "held_for_judging": status.held_for_judging,
+        "below_stage_size": status.below_stage_size,
+        "successor_pool_id": status.successor_pool_id.as_ref().map(|id| encode_hex(id)),
         "committee": status.committee_stage.map(|stage| {
             let rules = stage.rules();
             json!({
@@ -1624,6 +1797,14 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::CaseAlreadyDecided => ApiError {
             code: StatusCode::CONFLICT,
             message: "the case is already decided",
+        },
+        SequencerStoreError::PoolBelowStageSize => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "pool collateral is below its stage's fixed size after a refund; new orders wait for the provider's top-up",
+        },
+        SequencerStoreError::PoolRetired => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "pool collateral has moved to a successor pool; new orders go there",
         },
         SequencerStoreError::CommitteeSeatsMissing => ApiError {
             code: StatusCode::CONFLICT,

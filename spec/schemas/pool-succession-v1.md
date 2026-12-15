@@ -1,0 +1,65 @@
+# Pool succession: the collateral after a refund or a top-up (working draft)
+
+**Status:** implemented in Rust on 2026-12-16 against node doubles. Not ratified, not independently reviewed, never run against a real node, not for real funds.
+
+**Why it exists.** A pool's ID commits to the Bitcoin output that holds its collateral. When a refund is paid, that output is spent and what is left sits in a new output. The old pool can no longer back new orders, and the collateral needs a registration again. This document says how the leftover becomes the pool, and how a short pool is topped back up.
+
+## 1. One rule: collateral that moves gets a new pool
+
+When a pool's collateral output is spent, the pool is **retired** and a **successor pool** is registered for the output that holds the collateral now. The successor has:
+
+- the same provider and the same committee script (so the same key holders, and the predecessor's seat records are carried over);
+- a new pool ID, because the ID commits to the output;
+- a registration whose `registry_sequence` is the predecessor's plus one and whose `previous_registration_hash` is the predecessor's record hash, so the chain of registrations can be followed.
+
+The sequencer accepts a successor only when all of these hold:
+
+1. the predecessor has no successor yet and has exactly one collateral output;
+2. the supplied spending transaction's first input spends that output, and its ID is the new output's transaction ID;
+3. the reason is one of the two below;
+4. both Bitcoin nodes show the new output confirmed, unspent, at the committee script, with the value the transaction gives it.
+
+| Reason | What the spending transaction must be | Size check |
+|---|---|---|
+| Refund paid | a refund this sequencer has recorded as paid; the successor is its last output | may be **below** the stage's fixed size, never above its maximum |
+| Top-up | its first output holds more than the predecessor did | must meet the stage's size exactly |
+
+## 2. Orders that were open when the collateral moved
+
+They stay in the pool they were opened in. Their state, their appeal and their judging are unchanged.
+
+They are backed by the collateral wherever it is now. A refund for such an order is built from the collateral of the last pool in the chain of successors, and the sequencer refuses a collateral description of any earlier pool.
+
+Because of that, the successor's order limit is its usual half of the net base **less the sats of every order still open in the pools before it**.
+
+## 3. A pool that is short
+
+At stages 1 and 2 a pool must hold exactly its fixed size. After a refund the successor holds less. It is registered, its collateral is verified and monitored, and it backs the orders that were already open, but **it takes no new orders** until it is topped up. Its public status shows `below_stage_size`.
+
+The periodic recheck no longer applies the stage minimum: the amount in a fixed output cannot change, so the minimum was decided at registration, and rechecking it would halt a pool that is legitimately short.
+
+## 4. The top-up transaction
+
+Input 0 is the pool's collateral; the provider's inputs follow. Output 0 is the collateral under the **same** committee script at the stage's required size; output 1, if present, is the provider's change. The fee comes from the provider's inputs. `build_top_up_transaction_v1` and `check_top_up_transaction_v1` refuse a top-up that adds nothing, changes the committee, or misses the stage's size.
+
+Once the top-up is six blocks deep the successor is registered with reason top-up, and it takes new orders.
+
+## 5. What the daemon does
+
+On every tick, for each pool that holds collateral: if both nodes show its output spent by a transaction at least six blocks deep, the daemon tries to register the successor, first as a paid refund (last output), then as a top-up (first output). On success it watches the new output from then on. After a restart it rebuilds the successors from its records.
+
+A retired pool's public status carries `successor_pool_id`.
+
+## What is proven and what is not
+
+A store test follows one pool through a refund, a short successor, a top-up and a full successor, and then refunds an order opened two pools earlier from the collateral's current output.
+
+Not built or not decided:
+
+- **One refund at a time per pool.** Two refunds open together both spend the same collateral output, so only one can confirm; the other must be rebuilt against the successor, and nothing does that yet. Combining refunds into one transaction per round is the next piece.
+- **Signing the top-up.** It needs the provider and the committee. The transaction can be built and checked; collecting those signatures is manual.
+- **The order limit does not grow back** as the inherited orders close. It is recomputed only at the next succession.
+- **Stage-up** is not yet a succession reason.
+- Orders that were queued but not yet accepted when a pool retired are never accepted.
+- The fee reserve is carried over unchanged.
+- The daemon's succession tick has no test of its own; the store method it calls does.
