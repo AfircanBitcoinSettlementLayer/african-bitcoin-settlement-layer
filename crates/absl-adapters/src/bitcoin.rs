@@ -110,6 +110,12 @@ impl SqliteOutpointRegistry {
                      tip_hash BLOB NOT NULL CHECK(length(tip_hash) = 32),
                      PRIMARY KEY (genesis_hash, pool_id)
                  ) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS collateral_pool_committees (
+                     genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
+                     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+                     key_holders INTEGER NOT NULL CHECK(key_holders IN (3, 5, 9)),
+                     PRIMARY KEY (genesis_hash, pool_id)
+                 ) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS collateral_spend_observations (
                      genesis_hash BLOB NOT NULL CHECK(length(genesis_hash) = 32),
                      pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -502,6 +508,41 @@ impl SqliteOutpointRegistry {
         .collect()
     }
 
+    /// Record how many key holders guard a verified pool's collateral. The
+    /// verifier calls this once the descriptor and the stage's collateral
+    /// limits have both been checked, so the sequencer can publish the stage.
+    pub fn record_committee_size(
+        &self,
+        genesis_hash: [u8; 32],
+        pool_id: [u8; 32],
+        key_holders: usize,
+    ) -> Result<(), OutpointRegistryError> {
+        if genesis_hash == [0; 32]
+            || pool_id == [0; 32]
+            || absl_engine::committee::CommitteeStage::for_key_holders(key_holders).is_none()
+        {
+            return Err(OutpointRegistryError::InvalidRequest);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        connection
+            .execute(
+                "INSERT INTO collateral_pool_committees(genesis_hash, pool_id, key_holders)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(genesis_hash, pool_id) DO UPDATE SET key_holders=excluded.key_holders",
+                params![
+                    genesis_hash.as_slice(),
+                    pool_id.as_slice(),
+                    i64::try_from(key_holders)
+                        .map_err(|_| OutpointRegistryError::InvalidRequest)?
+                ],
+            )
+            .map_err(|_| OutpointRegistryError::Database)?;
+        Ok(())
+    }
+
     pub fn pool_halt(
         &self,
         genesis_hash: [u8; 32],
@@ -612,6 +653,9 @@ pub enum BitcoinVerificationError {
     NodeDisagreement,
     ChainChangedDuringVerification,
     PoolHalted,
+    /// The collateral is below the committee stage's minimum or above its
+    /// maximum.
+    CollateralOutsideStageLimits,
 }
 
 impl BitcoinVerificationError {
@@ -629,6 +673,7 @@ impl BitcoinVerificationError {
             Self::NodeDisagreement => "node_disagreement",
             Self::ChainChangedDuringVerification => "chain_changed_during_verification",
             Self::PoolHalted => "pool_already_halted",
+            Self::CollateralOutsideStageLimits => "collateral_outside_stage_limits",
         }
     }
 }

@@ -105,6 +105,10 @@ The same admission step runs the fee gauge: once the collateral monitor has stor
 
 **Not enforced:** the limit is per payer key, so one business with several registered keys is limited only by registration. The limit is checked at admission and is not visible in pool blocks, so an outside verifier cannot confirm the sequencer applied it. There is no appeal bond by design.
 
+### B4b. Committee stages — partial, 2026-12-15
+
+A pool's committee is 3, 5 or 9 outside key holders with 2, 4 or 6 signatures needed. An active pool must hold exactly 1,000,000 sats at 3 key holders, exactly 2,000,000 at 5, and at least 2,000,000 at 9; the two-node collateral verifier refuses anything else. Before such a pool is registered the sequencer checks signed seat records: the pool's provider is admitted, the network has at least 4, 6 or 10 admitted providers, every committee key has one seat signed by its holder, no operator holds two, the pool's provider holds none, and wallet seats are within the limit. For an appealed order the sequencer draws five outside judges from registered payers using the first block after it saw the appeal (stage 1: the key holders judge), allows 12 hours, redraws once, then falls back to the key holders. A payer that misses 3 draws has new intents refused until it answers one. The draw records who was asked; **ballots and decisions are not connected**, and a case the key holders ignore is only reported as stalled. A stage-up transaction can be built and checked but not signed or broadcast. Working numbers, mock nodes only. See `spec/schemas/committee-stages-v1.md` and `spec/schemas/committee-seat-v1.md`.
+
 ### B5. Per-pool batch admission calculator and reference sequencer — partial
 
 `batch.rs` accepts a queue of order requests for one pool and processes them by unique, ascending ledger-assigned queue sequence. It adds the full amount of each accepted order before evaluating the next request. A request for a different pool is rejected; an order that does not fit is rejected in full, while a later smaller request may still fit. Duplicate or zero queue positions and stale pool revisions fail the batch operation.

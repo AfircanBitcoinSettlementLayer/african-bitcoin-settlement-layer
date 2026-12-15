@@ -237,3 +237,194 @@ pub fn committee_payout_vbytes(
     let witness = 2 + 1 + 6 * (1 + 65) + 3 + varint(script) + script + varint(control) + control;
     u64::try_from((base * 4 + witness).div_ceil(4)).ok()
 }
+
+/// One input the provider adds to a stage-up transaction to top the pool up
+/// and pay the miner fee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TopUpInputV1 {
+    pub outpoint: OutPoint,
+    pub value_sats: u64,
+}
+
+/// A request to move a pool's collateral to the committee of a later stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageUpRequestV1 {
+    /// The pool's current state-C collateral output.
+    pub collateral_outpoint: OutPoint,
+    pub collateral_value_sats: u64,
+    /// Key holders on the committee that controls it now (3 or 5).
+    pub from_key_holders: usize,
+    /// Key holders on the new committee (5 or 9).
+    pub to_key_holders: usize,
+    /// State-C script of the new committee's collateral descriptor.
+    pub new_collateral_script_pubkey: ScriptBuf,
+    /// Value locked under the new committee.
+    pub new_collateral_sats: u64,
+    /// Provider funds added in the same transaction.
+    pub top_up_inputs: Vec<TopUpInputV1>,
+    /// Where the provider's change goes, if any is left.
+    pub change_script_pubkey: Option<ScriptBuf>,
+    pub miner_fee_sats: u64,
+    pub minimum_output_sats: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageUpError {
+    /// The target is not a later stage than the current one.
+    NotALaterStage,
+    /// The new value breaks the target stage's pool size.
+    Committee(absl_engine::committee::CommitteeRuleError),
+    /// Moving to a larger committee may never take collateral out.
+    CollateralWouldDecrease,
+    DuplicateInput,
+    InsufficientFunds,
+    ChangeBelowConfiguredFloor,
+    ChangeWithoutScript,
+    ZeroFee,
+    ArithmeticOverflow,
+    InvalidRequest,
+    /// A built transaction does not match the request it was checked against.
+    Mismatch,
+}
+
+fn stage_up_change(request: &StageUpRequestV1) -> Result<u64, StageUpError> {
+    use absl_engine::committee::{CommitteeStage, check_stage_collateral};
+    let from = CommitteeStage::for_key_holders(request.from_key_holders)
+        .ok_or(StageUpError::InvalidRequest)?;
+    let to = CommitteeStage::for_key_holders(request.to_key_holders)
+        .ok_or(StageUpError::InvalidRequest)?;
+    if to.number() <= from.number() {
+        return Err(StageUpError::NotALaterStage);
+    }
+    if request.new_collateral_script_pubkey.is_empty()
+        || request.minimum_output_sats == 0
+        || request.collateral_value_sats == 0
+        || request
+            .top_up_inputs
+            .iter()
+            .any(|input| input.value_sats == 0)
+    {
+        return Err(StageUpError::InvalidRequest);
+    }
+    if request.miner_fee_sats == 0 {
+        return Err(StageUpError::ZeroFee);
+    }
+    if request.new_collateral_sats < request.collateral_value_sats {
+        return Err(StageUpError::CollateralWouldDecrease);
+    }
+    check_stage_collateral(to, request.new_collateral_sats).map_err(StageUpError::Committee)?;
+    let mut outpoints: Vec<OutPoint> = request
+        .top_up_inputs
+        .iter()
+        .map(|input| input.outpoint)
+        .chain(std::iter::once(request.collateral_outpoint))
+        .collect();
+    outpoints.sort_unstable();
+    if outpoints.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(StageUpError::DuplicateInput);
+    }
+    let input_total = request
+        .top_up_inputs
+        .iter()
+        .try_fold(request.collateral_value_sats, |sum, input| {
+            sum.checked_add(input.value_sats)
+        })
+        .ok_or(StageUpError::ArithmeticOverflow)?;
+    let change = input_total
+        .checked_sub(request.new_collateral_sats)
+        .and_then(|rest| rest.checked_sub(request.miner_fee_sats))
+        .ok_or(StageUpError::InsufficientFunds)?;
+    if change > 0 {
+        if request
+            .change_script_pubkey
+            .as_ref()
+            .is_none_or(|script| script.is_empty())
+        {
+            return Err(StageUpError::ChangeWithoutScript);
+        }
+        if change < request.minimum_output_sats {
+            return Err(StageUpError::ChangeBelowConfiguredFloor);
+        }
+    }
+    Ok(change)
+}
+
+/// Build the transaction that moves a pool to a later stage. Input 0 is the
+/// old collateral; the provider's top-up inputs follow in outpoint order.
+/// Output 0 is the new committee's collateral at the stage's required size;
+/// output 1, if present, is the provider's change. The fee comes out of the
+/// provider's top-up, never out of collateral.
+///
+/// This fixes the shape and the arithmetic only. The old committee still has
+/// to sign input 0, and the new output must be verified and registered as a
+/// new pool before any order uses it.
+pub fn build_stage_up_transaction_v1(
+    request: &StageUpRequestV1,
+) -> Result<Transaction, StageUpError> {
+    let change = stage_up_change(request)?;
+    let mut top_ups = request.top_up_inputs.clone();
+    top_ups.sort_by_key(|input| input.outpoint);
+    let input = std::iter::once(request.collateral_outpoint)
+        .chain(top_ups.iter().map(|input| input.outpoint))
+        .map(|previous_output| TxIn {
+            previous_output,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Default::default(),
+        })
+        .collect();
+    let mut output = vec![TxOut {
+        value: Amount::from_sat(request.new_collateral_sats),
+        script_pubkey: request.new_collateral_script_pubkey.clone(),
+    }];
+    if change > 0 {
+        output.push(TxOut {
+            value: Amount::from_sat(change),
+            script_pubkey: request.change_script_pubkey.clone().unwrap_or_default(),
+        });
+    }
+    Ok(Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input,
+        output,
+    })
+}
+
+/// Recheck a stage-up transaction against its request without trusting the
+/// builder: a key holder runs this before signing. Returns the fee paid.
+pub fn check_stage_up_transaction_v1(
+    transaction: &Transaction,
+    request: &StageUpRequestV1,
+) -> Result<u64, StageUpError> {
+    let change = stage_up_change(request)?;
+    let mut expected_inputs: Vec<OutPoint> = request
+        .top_up_inputs
+        .iter()
+        .map(|input| input.outpoint)
+        .collect();
+    expected_inputs.sort_unstable();
+    expected_inputs.insert(0, request.collateral_outpoint);
+    let actual_inputs: Vec<OutPoint> = transaction
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .collect();
+    let expected_outputs = if change > 0 { 2 } else { 1 };
+    if transaction.version != Version::TWO
+        || transaction.lock_time != LockTime::ZERO
+        || actual_inputs != expected_inputs
+        || transaction.output.len() != expected_outputs
+        || transaction.output[0].script_pubkey != request.new_collateral_script_pubkey
+        || transaction.output[0].value.to_sat() != request.new_collateral_sats
+    {
+        return Err(StageUpError::Mismatch);
+    }
+    if change > 0
+        && (Some(&transaction.output[1].script_pubkey) != request.change_script_pubkey.as_ref()
+            || transaction.output[1].value.to_sat() != change)
+    {
+        return Err(StageUpError::Mismatch);
+    }
+    Ok(request.miner_fee_sats)
+}

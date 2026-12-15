@@ -145,3 +145,163 @@ fn independent_checker_rejects_changed_claim_amount_or_order() {
         Err(FixedPayoutError::OutputBelowConfiguredFloor)
     );
 }
+
+mod stage_up {
+    use absl_adapters::bitcoin_tx::{
+        StageUpError, StageUpRequestV1, TopUpInputV1, build_stage_up_transaction_v1,
+        check_stage_up_transaction_v1,
+    };
+    use absl_engine::committee::CommitteeRuleError;
+    use miniscript::bitcoin::{Amount, OutPoint, ScriptBuf, Txid, hashes::Hash};
+
+    fn outpoint(byte: u8) -> OutPoint {
+        OutPoint {
+            txid: Txid::from_byte_array([byte; 32]),
+            vout: 0,
+        }
+    }
+
+    fn script(byte: u8) -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51, 0x20, byte, byte])
+    }
+
+    /// Stage one (1,000,000 under 2-of-3) to stage two (2,000,000 under 4-of-5).
+    fn request() -> StageUpRequestV1 {
+        StageUpRequestV1 {
+            collateral_outpoint: outpoint(9),
+            collateral_value_sats: 1_000_000,
+            from_key_holders: 3,
+            to_key_holders: 5,
+            new_collateral_script_pubkey: script(1),
+            new_collateral_sats: 2_000_000,
+            top_up_inputs: vec![
+                TopUpInputV1 {
+                    outpoint: outpoint(8),
+                    value_sats: 600_000,
+                },
+                TopUpInputV1 {
+                    outpoint: outpoint(7),
+                    value_sats: 450_000,
+                },
+            ],
+            change_script_pubkey: Some(script(2)),
+            miner_fee_sats: 5_000,
+            minimum_output_sats: 330,
+        }
+    }
+
+    #[test]
+    fn stage_up_moves_all_collateral_plus_the_top_up_to_the_new_committee() {
+        let request = request();
+        let transaction = build_stage_up_transaction_v1(&request).unwrap();
+        // Old collateral first, then top-ups in outpoint order.
+        let inputs: Vec<OutPoint> = transaction
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        assert_eq!(inputs, vec![outpoint(9), outpoint(7), outpoint(8)]);
+        assert_eq!(transaction.output[0].value, Amount::from_sat(2_000_000));
+        assert_eq!(transaction.output[0].script_pubkey, script(1));
+        // 1,000,000 + 1,050,000 in; 2,000,000 locked; 5,000 fee; 45,000 change.
+        assert_eq!(transaction.output[1].value, Amount::from_sat(45_000));
+        assert_eq!(
+            check_stage_up_transaction_v1(&transaction, &request),
+            Ok(5_000)
+        );
+
+        // A key holder checking a transaction that pays the collateral
+        // elsewhere, or locks less, refuses it.
+        let mut redirected = transaction.clone();
+        redirected.output[0].script_pubkey = script(3);
+        assert_eq!(
+            check_stage_up_transaction_v1(&redirected, &request),
+            Err(StageUpError::Mismatch)
+        );
+        let mut short = transaction;
+        short.output[0].value = Amount::from_sat(1_999_999);
+        assert_eq!(
+            check_stage_up_transaction_v1(&short, &request),
+            Err(StageUpError::Mismatch)
+        );
+    }
+
+    #[test]
+    fn stage_up_refuses_wrong_sizes_backward_moves_and_fees_taken_from_collateral() {
+        let build = |change: &dyn Fn(&mut StageUpRequestV1)| {
+            let mut request = request();
+            change(&mut request);
+            build_stage_up_transaction_v1(&request).map(|_| ())
+        };
+        // Stage two is exactly 2,000,000.
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 1_500_000),
+            Err(StageUpError::Committee(
+                CommitteeRuleError::CollateralOutsideStageLimits
+            ))
+        );
+        assert_eq!(
+            build(&|r| r.new_collateral_sats = 2_000_001),
+            Err(StageUpError::Committee(
+                CommitteeRuleError::CollateralOutsideStageLimits
+            ))
+        );
+        // Same stage, or back to a smaller committee.
+        assert_eq!(
+            build(&|r| r.to_key_holders = 3),
+            Err(StageUpError::NotALaterStage)
+        );
+        assert_eq!(
+            build(&|r| {
+                r.from_key_holders = 9;
+                r.to_key_holders = 5;
+            }),
+            Err(StageUpError::NotALaterStage)
+        );
+        assert_eq!(
+            build(&|r| r.to_key_holders = 7),
+            Err(StageUpError::InvalidRequest)
+        );
+        // The top-up must cover the new size and the fee.
+        assert_eq!(
+            build(&|r| r.top_up_inputs.truncate(1)),
+            Err(StageUpError::InsufficientFunds)
+        );
+        assert_eq!(build(&|r| r.miner_fee_sats = 0), Err(StageUpError::ZeroFee));
+        assert_eq!(
+            build(&|r| r.change_script_pubkey = None),
+            Err(StageUpError::ChangeWithoutScript)
+        );
+        assert_eq!(
+            build(&|r| r.miner_fee_sats = 49_900),
+            Err(StageUpError::ChangeBelowConfiguredFloor)
+        );
+        assert_eq!(
+            build(&|r| r.top_up_inputs[1].outpoint = r.collateral_outpoint),
+            Err(StageUpError::DuplicateInput)
+        );
+        // Stage two to stage three: any size from 2,000,000 up, never less
+        // than what is already locked.
+        let to_three = |sats: u64| {
+            build(&|r| {
+                r.collateral_value_sats = 2_000_000;
+                r.from_key_holders = 5;
+                r.to_key_holders = 9;
+                r.new_collateral_sats = sats;
+                r.top_up_inputs[0].value_sats = 9_000_000;
+            })
+        };
+        assert_eq!(to_three(2_000_000), Ok(()));
+        assert_eq!(to_three(10_000_000), Ok(()));
+        // A stage-three pool that grew cannot shrink on its way anywhere.
+        assert_eq!(
+            build(&|r| {
+                r.collateral_value_sats = 2_500_000;
+                r.from_key_holders = 5;
+                r.to_key_holders = 9;
+                r.new_collateral_sats = 2_000_000;
+            }),
+            Err(StageUpError::CollateralWouldDecrease)
+        );
+    }
+}

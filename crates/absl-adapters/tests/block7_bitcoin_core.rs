@@ -123,7 +123,7 @@ fn mock_core(request: &PoolCollateralRequest) -> MockCore {
         entries: vec![(
             test_outpoint(),
             Some(CoreUtxo {
-                value_sats: 50_000,
+                value_sats: 2_000_000,
                 confirmations: 6,
                 script_pubkey,
                 coinbase: false,
@@ -229,7 +229,7 @@ fn confirmed_spend_is_reported_with_matching_cef_successor_candidate() {
             witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: Amount::from_sat(49_000),
+            value: Amount::from_sat(1_999_000),
             script_pubkey: ScriptBuf::from_bytes(decode_hex(&descriptors.e.script_pubkey_hex)),
         }],
     };
@@ -267,7 +267,10 @@ fn confirmed_spend_is_reported_with_matching_cef_successor_candidate() {
         observations[0].successor_candidates[0].state,
         CollateralState::E
     );
-    assert_eq!(observations[0].successor_candidates[0].value_sats, 49_000);
+    assert_eq!(
+        observations[0].successor_candidates[0].value_sats,
+        1_999_000
+    );
     assert!(observations[0].successor_candidates[0].state_transition_rule_candidate);
     assert!(observations[0].requires_successor_authorization);
 }
@@ -312,7 +315,7 @@ fn both_signet_nodes_must_agree_before_collateral_is_reserved() {
         Arc::new(SqliteOutpointRegistry::in_memory().unwrap()),
     );
     let verified = verifier.verify_pool_collateral(&request).unwrap();
-    assert_eq!(verified.collateral_sats, 50_000);
+    assert_eq!(verified.collateral_sats, 2_000_000);
     assert_eq!(verified.tip_height, 1_000);
     assert_eq!(verified.tip_hash, [9; 32]);
     assert_eq!(verified.lowest_confirmation_height, 995);
@@ -342,7 +345,7 @@ fn verifier_rebuilds_each_state_descriptor_before_accepting_its_utxos() {
                 .verify_pool_collateral(&request)
                 .unwrap()
                 .collateral_sats,
-            50_000
+            2_000_000
         );
     }
 }
@@ -508,9 +511,9 @@ fn bitcoin_verifier_halt_is_seen_by_sequencer_when_they_share_the_database() {
         collateral_policy_hash: request.collateral_policy_hash,
         outpoint_set_commitment: commitment,
         collateral_verification_ref: [4; 32],
-        collateral_sats: 50_000,
+        collateral_sats: 2_000_000,
         fee_reserve_sats: 0,
-        aggregate_cap_sats: 25_000,
+        aggregate_cap_sats: 1_000_000,
         sequencer_key,
         registry_sequence: 1,
         previous_registration_hash: [0; 32],
@@ -528,13 +531,24 @@ fn bitcoin_verifier_halt_is_seen_by_sequencer_when_they_share_the_database() {
         .verify_and_register_pool(
             &request,
             0,
-            25_000,
+            1_000_000,
             1,
             [0; 32],
+            &full_committee_seats(&store, &request, &sequencer_secret),
+            100,
             &core_verifier,
             &sequencer_secret,
         )
         .unwrap();
+    // The verifier recorded the committee stage, and the sequencer publishes it.
+    assert_eq!(
+        store
+            .pool_status(request.pool_id, 100)
+            .unwrap()
+            .unwrap()
+            .committee_stage,
+        Some(absl_adapters::sequencer::CommitteeStage::Three)
+    );
     let mut wallet_bytes = [0; 32];
     wallet_bytes[31] = 22;
     admit_payer(
@@ -750,4 +764,177 @@ fn fee_gauge_reading_needs_both_nodes_and_takes_the_higher_feerate() {
         plain.observe_feerate(),
         Err(BitcoinVerificationError::Unavailable)
     );
+}
+
+/// A request and matching node for a pool with this many key holders, in the
+/// given state, holding `value_sats`.
+fn staged(
+    key_holders: u8,
+    state: CollateralState,
+    value_sats: u64,
+) -> (PoolCollateralRequest, MockCore) {
+    let profile = Block7KeyProfileV1 {
+        committee_keys: (1..=key_holders).map(key).collect(),
+        ..profile()
+    };
+    let validated = profile.clone().validate().unwrap();
+    let descriptors = build_block7_state_descriptors_v1(&validated, tweaks()).unwrap();
+    let request = PoolCollateralRequest {
+        collateral_policy_hash: match state {
+            CollateralState::C => descriptors.c.descriptor_hash,
+            CollateralState::E => descriptors.e.descriptor_hash,
+            CollateralState::F => descriptors.f.descriptor_hash,
+        },
+        key_profile: profile,
+        state,
+        ..request()
+    };
+    let mut core = mock_core(&request);
+    core.entries[0].1.as_mut().unwrap().value_sats = value_sats;
+    (request, core)
+}
+
+fn verify_staged(
+    key_holders: u8,
+    state: CollateralState,
+    value_sats: u64,
+) -> Result<u64, BitcoinVerificationError> {
+    let (request, core) = staged(key_holders, state, value_sats);
+    verifier(
+        core.clone(),
+        core,
+        Arc::new(SqliteOutpointRegistry::in_memory().unwrap()),
+    )
+    .verify_pool_collateral(&request)
+    .map(|verified| verified.collateral_sats)
+}
+
+#[test]
+fn an_active_pool_must_hold_what_its_committee_stage_allows() {
+    let outside = Err(BitcoinVerificationError::CollateralOutsideStageLimits);
+    // Stage one, three key holders: exactly 1,000,000 sats.
+    assert_eq!(
+        verify_staged(3, CollateralState::C, 1_000_000),
+        Ok(1_000_000)
+    );
+    assert_eq!(verify_staged(3, CollateralState::C, 999_999), outside);
+    assert_eq!(verify_staged(3, CollateralState::C, 1_000_001), outside);
+    assert_eq!(verify_staged(3, CollateralState::C, 2_000_000), outside);
+    // Stage two, five key holders: exactly 2,000,000 sats.
+    assert_eq!(
+        verify_staged(5, CollateralState::C, 2_000_000),
+        Ok(2_000_000)
+    );
+    assert_eq!(verify_staged(5, CollateralState::C, 1_000_000), outside);
+    assert_eq!(verify_staged(5, CollateralState::C, 5_000_000), outside);
+    // Stage three, nine key holders: at least 2,000,000 sats, no maximum.
+    assert_eq!(verify_staged(9, CollateralState::C, 1_999_999), outside);
+    assert_eq!(
+        verify_staged(9, CollateralState::C, 500_000_000),
+        Ok(500_000_000)
+    );
+    // A pool that is exiting or frozen is winding down and is not held to it.
+    assert_eq!(verify_staged(3, CollateralState::E, 400_000), Ok(400_000));
+    assert_eq!(verify_staged(9, CollateralState::F, 400_000), Ok(400_000));
+}
+
+#[test]
+fn a_refused_stage_reserves_nothing_and_a_stage_cannot_be_claimed_by_key_count_alone() {
+    // An oversized stage-one pool is refused before its outpoint is reserved,
+    // so the same outpoint can still be registered correctly afterwards.
+    let (request, mut core) = staged(3, CollateralState::C, 3_000_000);
+    let registry = Arc::new(SqliteOutpointRegistry::in_memory().unwrap());
+    assert_eq!(
+        verifier(core.clone(), core.clone(), registry.clone()).verify_pool_collateral(&request),
+        Err(BitcoinVerificationError::CollateralOutsideStageLimits)
+    );
+    assert!(
+        !registry
+            .pool_has_registered_outpoints(request.chain_genesis_hash, request.pool_id)
+            .unwrap()
+    );
+    core.entries[0].1.as_mut().unwrap().value_sats = 1_000_000;
+    verifier(core.clone(), core, registry)
+        .verify_pool_collateral(&request)
+        .unwrap();
+
+    // Collateral sitting at the nine-key address cannot be presented as a
+    // three-key pool: the rebuilt script does not match.
+    let (nine_request, nine_core) = staged(9, CollateralState::C, 1_000_000);
+    let (three_request, _) = staged(3, CollateralState::C, 1_000_000);
+    assert_ne!(
+        nine_request.collateral_policy_hash,
+        three_request.collateral_policy_hash
+    );
+    assert_eq!(
+        verifier(
+            nine_core.clone(),
+            nine_core,
+            Arc::new(SqliteOutpointRegistry::in_memory().unwrap()),
+        )
+        .verify_pool_collateral(&three_request),
+        Err(BitcoinVerificationError::ScriptDoesNotMatchPolicy)
+    );
+}
+
+fn seeded_secret(seed: u8) -> SecretKey {
+    let mut bytes = [0; 32];
+    bytes[31] = seed;
+    SecretKey::from_slice(&bytes).unwrap()
+}
+
+/// Admit the pool's provider (seed 10) and nine other providers (seeds 31 to
+/// 39), and return a seat for each of the nine committee keys (seeds 1 to 9).
+fn full_committee_seats(
+    store: &SqliteSequencerStore,
+    request: &PoolCollateralRequest,
+    sequencer_secret: &SecretKey,
+) -> Vec<absl_protocol::committee_seat::SignedCommitteeSeatV1> {
+    use absl_protocol::committee_seat::{
+        CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
+        SignedProviderAdmissionV1,
+    };
+    let registrar_key = XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(
+        &Secp256k1::new(),
+        sequencer_secret,
+    ))
+    .0
+    .serialize();
+    for seed in std::iter::once(10).chain(31..=39) {
+        store
+            .admit_provider(
+                &SignedProviderAdmissionV1::sign(
+                    ProviderAdmissionV1 {
+                        chain_genesis_hash: request.chain_genesis_hash,
+                        provider_key: key(seed),
+                        registrar_key,
+                        identity_commitment: [0x1d; 32],
+                        registered_at: 1,
+                        valid_until: 86_401,
+                    },
+                    &seeded_secret(seed),
+                    sequencer_secret,
+                )
+                .unwrap(),
+                100,
+            )
+            .unwrap();
+    }
+    (1..=9)
+        .map(|committee_seed| {
+            SignedCommitteeSeatV1::sign(
+                CommitteeSeatV1 {
+                    chain_genesis_hash: request.chain_genesis_hash,
+                    pool_provider_key: request.provider_key,
+                    operator_key: key(30 + committee_seed),
+                    committee_key: key(committee_seed),
+                    class: SeatHolderClass::Provider,
+                    issued_at: 90,
+                },
+                &seeded_secret(30 + committee_seed),
+                &seeded_secret(committee_seed),
+            )
+            .unwrap()
+        })
+        .collect()
 }

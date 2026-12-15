@@ -433,3 +433,77 @@ fn measured_committee_payout_sizes_fit_the_fee_gauge_model() {
     );
     assert_eq!(PAYOUT_SIZE_MODEL_V1.per_claim_vbytes, 43);
 }
+
+#[test]
+fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
+    use absl_adapters::bitcoin_script::committee_threshold;
+
+    let provider = xonly_key(10);
+    for (size, threshold) in [(3_u8, 2_usize), (5, 4), (9, 6)] {
+        let keys: Vec<[u8; 32]> = (1..=size).map(xonly_key).collect();
+        assert_eq!(committee_threshold(keys.len()), Some(threshold));
+        let plain = policy_text(&build_committee_6_of_9_leaf(&keys).unwrap());
+        assert!(
+            plain.starts_with(&format!("multi_a({threshold},")),
+            "{plain}"
+        );
+        let delayed = policy_text(&build_f1_csv_6_of_9_leaf(&keys).unwrap());
+        assert!(
+            delayed.contains(&format!("multi_a({threshold},")),
+            "{delayed}"
+        );
+        assert!(delayed.contains("older(288)"));
+        let cooperative =
+            policy_text(&build_provider_committee_6_of_9_leaf(provider, &keys).unwrap());
+        assert!(
+            cooperative.contains(&format!("multi_a({threshold},")),
+            "{cooperative}"
+        );
+
+        // The whole C, E and F descriptor set builds for each staged size.
+        let profile = Block7KeyProfileV1 {
+            committee_keys: keys,
+            ..signet_profile()
+        }
+        .validate()
+        .unwrap();
+        let mut tweaks = [[0; 32]; 3];
+        tweaks[0][31] = 1;
+        tweaks[1][31] = 2;
+        tweaks[2][31] = 3;
+        let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+        assert_eq!(descriptors.c.leaves.len(), 3);
+        assert_eq!(descriptors.e.leaves.len(), 5);
+        assert_eq!(descriptors.f.leaves.len(), 5);
+    }
+
+    // Any other committee size has no stage and is refused.
+    for size in [1_u8, 2, 4, 6, 7, 8, 10] {
+        let keys: Vec<[u8; 32]> = (1..=size).map(xonly_key).collect();
+        assert_eq!(committee_threshold(keys.len()), None);
+        assert_eq!(
+            build_committee_6_of_9_leaf(&keys),
+            Err(F1ScriptError::WrongCommitteeSize)
+        );
+    }
+
+    // Different stages never share a collateral address.
+    let address = |size: u8| {
+        let profile = Block7KeyProfileV1 {
+            committee_keys: (1..=size).map(xonly_key).collect(),
+            ..signet_profile()
+        }
+        .validate()
+        .unwrap();
+        let mut tweaks = [[0; 32]; 3];
+        tweaks[0][31] = 1;
+        tweaks[1][31] = 2;
+        tweaks[2][31] = 3;
+        build_block7_state_descriptors_v1(&profile, tweaks)
+            .unwrap()
+            .c
+            .address
+    };
+    assert_ne!(address(3), address(5));
+    assert_ne!(address(5), address(9));
+}

@@ -8,8 +8,19 @@ use std::str::FromStr;
 use miniscript::bitcoin::{Network, ScriptBuf, secp256k1::XOnlyPublicKey, sighash::TapSighashType};
 use miniscript::{Miniscript, Tap};
 
+/// Key holders and signing threshold of the full, stage-three committee.
+/// Stage one uses two of three and stage two uses four of five; see
+/// [`committee_threshold`].
 pub const COMMITTEE_KEY_COUNT: usize = 9;
 pub const COMMITTEE_THRESHOLD: usize = 6;
+
+/// The signing threshold for a committee of this many key holders, or `None`
+/// if the size is not one of the three staged sizes (three, five, nine).
+#[must_use]
+pub fn committee_threshold(key_holders: usize) -> Option<usize> {
+    absl_engine::committee::CommitteeStage::for_key_holders(key_holders)
+        .map(|stage| stage.rules().threshold)
+}
 pub const F1_CSV_DELAY_BLOCKS: u16 = 288;
 pub const E3_PROVIDER_CSV_DELAY_BLOCKS: u16 = 5_184;
 pub const E4_BACKUP_CSV_DELAY_BLOCKS: u16 = 5_040;
@@ -137,7 +148,7 @@ enum CommitteeKeyError {
 fn canonical_committee_keys(
     committee_key_bytes: &[[u8; 32]],
 ) -> Result<Vec<XOnlyPublicKey>, CommitteeKeyError> {
-    if committee_key_bytes.len() != COMMITTEE_KEY_COUNT {
+    if committee_threshold(committee_key_bytes.len()).is_none() {
         return Err(CommitteeKeyError::WrongSize);
     }
 
@@ -151,6 +162,11 @@ fn canonical_committee_keys(
         return Err(CommitteeKeyError::DuplicateKey);
     }
     Ok(keys)
+}
+
+/// Threshold for an already validated committee key list.
+fn staged_threshold(keys: &[XOnlyPublicKey]) -> usize {
+    committee_threshold(keys.len()).expect("canonical committee keys have a staged size")
 }
 
 fn compile_tapscript_policy(policy: &str) -> Result<ScriptBuf, ()> {
@@ -181,7 +197,8 @@ fn committee_csv_leaf(
         CommitteeKeyError::DuplicateKey => F1ScriptError::DuplicateCommitteeKey,
     })?;
     let policy = format!(
-        "and_v(v:older({delay_blocks}),multi_a({COMMITTEE_THRESHOLD},{}))",
+        "and_v(v:older({delay_blocks}),multi_a({},{}))",
+        staged_threshold(&keys),
         encode_keys(&keys),
     );
     compile_tapscript_policy(&policy).map_err(|_| F1ScriptError::InvalidMiniscript)
@@ -251,7 +268,11 @@ pub fn build_committee_6_of_9_leaf(
         CommitteeKeyError::InvalidKey => F1ScriptError::InvalidXOnlyKey,
         CommitteeKeyError::DuplicateKey => F1ScriptError::DuplicateCommitteeKey,
     })?;
-    let policy = format!("multi_a({COMMITTEE_THRESHOLD},{})", encode_keys(&keys));
+    let policy = format!(
+        "multi_a({},{})",
+        staged_threshold(&keys),
+        encode_keys(&keys)
+    );
     compile_tapscript_policy(&policy).map_err(|_| F1ScriptError::InvalidMiniscript)
 }
 
@@ -292,8 +313,9 @@ fn build_provider_committee_leaf(
     }
 
     let policy = format!(
-        "and_v(v:pk({}),multi_a({COMMITTEE_THRESHOLD},{}))",
+        "and_v(v:pk({}),multi_a({},{}))",
         encode_keys(&[provider_key]),
+        staged_threshold(&committee_keys),
         encode_keys(&committee_keys),
     );
     compile_tapscript_policy(&policy).map_err(|_| CToEScriptError::InvalidMiniscript)

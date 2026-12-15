@@ -5,6 +5,7 @@
 //! verifies outputs against an exact descriptor scriptPubKey and reserves them
 //! in the shared outpoint registry only after both nodes agree.
 
+use absl_engine::committee::{CommitteeStage, check_stage_collateral};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -425,6 +426,17 @@ impl BitcoinCoreQuorumVerifier {
         })
     }
 
+    /// The chain tip both nodes agree on, as (height, block hash). If the
+    /// nodes differ there is no answer; the caller tries again later.
+    pub fn agreed_tip(&self) -> Result<(u32, [u8; 32]), BitcoinVerificationError> {
+        let primary = self.primary.chain_snapshot()?;
+        let secondary = self.secondary.chain_snapshot()?;
+        if primary != secondary {
+            return Err(BitcoinVerificationError::Unavailable);
+        }
+        Ok((primary.tip_height, primary.tip_hash))
+    }
+
     /// Recheck a registered pool and persist a fail-closed halt on any
     /// verification failure. This is the operation an external monitor should
     /// call periodically and immediately after a reorg or mempool alert.
@@ -640,6 +652,17 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
             return Err(BitcoinVerificationError::NodeDisagreement);
         }
 
+        // An active pool must hold what its committee stage allows: a fixed
+        // size at stages one and two, a minimum at stage three. Pools that are
+        // exiting (E) or frozen (F) are winding down and are not held to it.
+        let stage = CommitteeStage::for_key_holders(profile.committee_keys.len())
+            .ok_or(BitcoinVerificationError::InvalidPolicyDescriptor)?;
+        if request.state == CollateralState::C
+            && check_stage_collateral(stage, first.collateral_sats).is_err()
+        {
+            return Err(BitcoinVerificationError::CollateralOutsideStageLimits);
+        }
+
         let mut hash = Sha256::new();
         hash.update(QUORUM_REPORT_DOMAIN);
         hash.update(request.pool_id);
@@ -659,6 +682,13 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
                 request.pool_id,
                 &request.outpoints,
                 &verified,
+            )
+            .map_err(map_registry_error)?;
+        self.registry
+            .record_committee_size(
+                request.chain_genesis_hash,
+                request.pool_id,
+                profile.committee_keys.len(),
             )
             .map_err(map_registry_error)?;
         Ok(verified)

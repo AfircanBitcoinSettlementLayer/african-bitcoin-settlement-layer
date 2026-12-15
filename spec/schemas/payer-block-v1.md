@@ -54,6 +54,7 @@ Reject: zero chain hash, pool ID or `issued_at`; provider key equal to payer key
 | `collateral_sats`, `fee_reserve_sats`, `net_base_sats`, `aggregate_cap_sats`, `payer_cap_sats` | the pool's registered amounts and derived limits |
 | `queued_sats`, `open_exposure_sats` | intents waiting for a block; accepted orders not yet released |
 | `orders_accepted`, `orders_open`, `orders_closed_without_appeal`, `orders_appealed` | counts |
+| `committee` | `stage`, `key_holders`, `signatures_needed` and the stage's collateral limits, or `null` if no verifier has recorded a stage; see [`committee-stages-v1.md`](committee-stages-v1.md) |
 | `fee_gauge` | `state`, `feerate_sat_per_vb`, `observed_at`, `required_reserve_sats`; see [`fee-gauge-v1.md`](fee-gauge-v1.md) |
 | `no_appeal_rate_bps` | `orders_closed_without_appeal / (orders_closed_without_appeal + orders_appealed)` in basis points; `null` until one order has finished |
 

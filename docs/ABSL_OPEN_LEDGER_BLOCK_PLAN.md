@@ -24,7 +24,7 @@ Eight fixes were agreed. Their status:
 | 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 46 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
 | 5 | Connect a decision to a payout | Open |
 | 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Deposit decided: none. `F_res` gauge implemented 2026-12-14 (`spec/schemas/fee-gauge-v1.md`) with the agreed 100 sat/vB ceiling, refunds combined per 144-block round (up to 500), and a two-transaction floor. Minimum order and combined refunds open |
-| 7 | Solve the start-up problem (genesis committee, committee pay) | Pay decided: none, seats are a duty. Selection of members open |
+| 7 | Solve the start-up problem (genesis committee, committee pay) | Pay decided: none, seats are a duty. Start-up decided 2026-12-15: three committee stages from four providers (`spec/schemas/committee-stages-v1.md`). Selection of members open |
 | 8 | Decide later: reverse direction; per-payer capacity limits | Per-payer limit implemented 2026-12-14 (25% of NetBase per payer per pool). Reverse direction deferred |
 
 ## Decisions of 2026-12-14
@@ -45,6 +45,21 @@ These were agreed after comparing ABSL with custody federations (Fedimint, Liqui
 | 10 | One payer cannot hold a whole pool. | Implemented: per-payer limit at intent admission. |
 
 Not adopted: paid committee seats; an appeal bond. Raised and not decided: network-wide suspension after a set number of lost appeals.
+
+## Decisions of 2026-12-15: staged committees
+
+Full detail in `spec/schemas/committee-stages-v1.md`.
+
+| # | Decision | Status in code |
+|---|---|---|
+| 1 | ABSL starts with four providers. Committees grow in three fixed stages: 3 key holders (2 sign), 5 (4 sign), 9 (6 sign). | Implemented: rules in `absl-engine`, scripts and descriptors for all three sizes. |
+| 2 | Pool size follows the stage: exactly 1,000,000 sats, exactly 2,000,000 sats, then at least 2,000,000 with no maximum. No limit is raised by hand. | Implemented in the collateral verifier for active pools; mock nodes only. |
+| 3 | A pool climbs only when its collateral moves to the larger key set, with the top-up in the same transaction. | Stage is read from verified collateral. Stage-up transaction builder and checker implemented; no signer or broadcaster, and re-registering the new output is manual. |
+| 4 | One seat per operator, none for the pool's own provider, wallets take seats when available (up to 1, 1, 2). | Enforced before any pool with a staged committee is registered, using signed `ABSL-PROVIDER/1` and `ABSL-SEAT/1` records (`spec/schemas/committee-seat-v1.md`). The minimum network size (4, 6, 10) is checked at the same point. Checked at opening only. |
+| 5 | Stage 1: key holders judge. Stage 2 on: outside judges (registered payers) first, one redraw, then the key holders. | Draw, 12-hour limit, redraw and fallback run in the sequencer with a daemon tick; judges are drawn from the first block after the appeal is seen. Ballots and the decision are not connected: that is still Block 6. |
+| 6 | Judging is an unpaid duty of registered payers. Missed draws are counted; after too many, new orders are held until the payer serves. | Implemented: missed draws are counted, and after 3 the payer's new intents are refused until it answers a draw. |
+
+This supersedes decision 3 of 2026-12-14 on wallet seats for stages 1 and 2, and settles the start-up part of fix 7. How members are chosen from eligible operators is still open.
 
 ## Block map and status
 

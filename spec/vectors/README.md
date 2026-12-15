@@ -29,3 +29,4 @@ reproduce them before they count as conformance evidence.
 - `payer-registration-v1/`: self-generated payer registration with payer and registrar signatures.
 - `relay-access-v1/`: self-generated signed relay-access request.
 - `payer-block-v1/`: self-generated provider-signed payer block.
+- `committee-seat-v1/`: self-generated provider admission and committee seat.

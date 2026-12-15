@@ -18,11 +18,12 @@ use absl_adapters::{
     bitcoin_core::{BitcoinCoreClient, BitcoinCoreQuorumVerifier},
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        FeeGaugeState, PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty,
+        FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RelayParty,
         SequencerStoreError, SqliteSequencerStore,
     },
 };
 use absl_protocol::{
+    committee_seat::{SeatHolderClass, SignedCommitteeSeatV1, SignedProviderAdmissionV1},
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
     order_intent::SignedOrderIntentV1,
@@ -88,6 +89,9 @@ struct CollateralPoolFile {
     minimum_confirmations: u32,
     key_profile: KeyProfileFile,
     outpoints: Vec<OutpointFile>,
+    /// Hex `SignedCommitteeSeatV1` records, one per committee key.
+    #[serde(default)]
+    committee_seats: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -156,7 +160,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "could not initialize shared collateral registry: {error:?}"
         ))
     })?);
-    let (verifier, monitor_requests, recheck_interval) = bitcoin_monitor_config(registry.clone())?;
+    let (verifier, monitor_requests, monitor_seats, recheck_interval) =
+        bitcoin_monitor_config(registry.clone())?;
     if monitor_requests.is_empty() {
         eprintln!(
             "warning: collateral monitor has no configured pools; no Bitcoin collateral will be revalidated"
@@ -167,6 +172,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             monitor_requests.len(),
             recheck_interval.as_secs()
         );
+    }
+    // Seat records come from the operator's pool file. A pool with a staged
+    // committee cannot be registered until its seats pass this check, which
+    // needs the pool's provider and seat holders to be admitted first; the
+    // operator restarts the daemon after importing admissions.
+    for (request, seats) in monitor_requests.iter().zip(&monitor_seats) {
+        if request.state != CollateralState::C {
+            continue;
+        }
+        match store.record_committee_seats(request, seats, unix_time()) {
+            Ok(()) => eprintln!(
+                "committee seats recorded for pool {}",
+                encode_hex(&request.pool_id)
+            ),
+            Err(error) => eprintln!(
+                "committee seats refused for pool {}: {error}; the pool cannot be registered",
+                encode_hex(&request.pool_id)
+            ),
+        }
     }
     for request in &monitor_requests {
         match monitor_or_revalidate(&verifier, &registry, request) {
@@ -227,6 +251,7 @@ fn bitcoin_monitor_config(
     (
         Arc<BitcoinCoreQuorumVerifier>,
         Vec<PoolCollateralRequest>,
+        Vec<Vec<SignedCommitteeSeatV1>>,
         Duration,
     ),
     Box<dyn std::error::Error>,
@@ -274,11 +299,23 @@ fn bitcoin_monitor_config(
     let monitor_path = required_env("ABSL_COLLATERAL_POOLS_FILE")?;
     let raw = std::fs::read_to_string(monitor_path)?;
     let file: CollateralMonitorFile = serde_json::from_str(&raw)?;
-    let requests = file
+    let parsed = file
         .pools
         .into_iter()
-        .map(parse_pool_request)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|mut pool| {
+            let seats = std::mem::take(&mut pool.committee_seats)
+                .iter()
+                .map(|hex| {
+                    SignedCommitteeSeatV1::decode(
+                        &decode_hex(hex).map_err(|()| "committee seat is not valid hex")?,
+                    )
+                    .map_err(|_| "committee seat record is invalid")
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            Ok((parse_pool_request(pool)?, seats))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let (requests, seats): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
     let mut pool_ids = std::collections::BTreeSet::new();
     if requests
         .iter()
@@ -292,7 +329,7 @@ fn bitcoin_monitor_config(
     if !(5..=60).contains(&seconds) {
         return Err("ABSL_COLLATERAL_RECHECK_SECS must be between 5 and 60".into());
     }
-    Ok((verifier, requests, Duration::from_secs(seconds)))
+    Ok((verifier, requests, seats, Duration::from_secs(seconds)))
 }
 
 fn parse_pool_request(
@@ -452,6 +489,34 @@ fn record_fee_reading(
     Ok(())
 }
 
+/// Draw judges for newly appealed orders from a block mined after the appeal
+/// was seen, and move on every draw whose answer time has passed. Returns
+/// (draws opened, steps taken, cases stalled at the key holders).
+fn advance_judging(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+) -> Result<(usize, usize, usize), &'static str> {
+    let now = unix_time();
+    let (stepped, stalled) = store
+        .advance_all_due_judging(now)
+        .map_err(|_| "judging_not_advanced")?;
+    let (tip_height, tip_hash) = verifier.agreed_tip().map_err(|error| error.reason_code())?;
+    let mut chains: Vec<[u8; 32]> = requests
+        .iter()
+        .map(|request| request.chain_genesis_hash)
+        .collect();
+    chains.sort_unstable();
+    chains.dedup();
+    let mut opened = 0;
+    for chain in chains {
+        opened += store
+            .open_due_judging(chain, tip_height, tip_hash, now)
+            .map_err(|_| "judging_not_opened")?;
+    }
+    Ok((opened, stepped, stalled))
+}
+
 async fn revalidation_worker(
     verifier: Arc<BitcoinCoreQuorumVerifier>,
     registry: Arc<SqliteOutpointRegistry>,
@@ -475,6 +540,35 @@ async fn revalidation_worker(
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => eprintln!("fee gauge reading failed: {reason}"),
                 Err(_) => eprintln!("fee gauge reading task failed"),
+            }
+        }
+        if !requests.is_empty() {
+            let verifier_for_judging = verifier.clone();
+            let store_for_judging = store.clone();
+            let requests_for_judging = requests.clone();
+            match tokio::task::spawn_blocking(move || {
+                advance_judging(
+                    &verifier_for_judging,
+                    &store_for_judging,
+                    &requests_for_judging,
+                )
+            })
+            .await
+            {
+                Ok(Ok((opened, stepped, stalled))) => {
+                    if opened + stepped > 0 {
+                        eprintln!(
+                            "judging: {opened} draws opened, {stepped} moved to the next step"
+                        );
+                    }
+                    if stalled > 0 {
+                        eprintln!(
+                            "judging: {stalled} appealed orders have no answer from the pool's key holders and need escalation"
+                        );
+                    }
+                }
+                Ok(Err(reason)) => eprintln!("judging tick failed: {reason}"),
+                Err(_) => eprintln!("judging tick task failed"),
             }
         }
         for request in &requests {
@@ -524,6 +618,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/pools", post(register_pool))
         .route("/v1/payers", post(register_payer))
+        .route("/v1/providers", post(admit_provider))
+        .route("/v1/pools/{pool_id}/committee", get(pool_committee))
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/judging",
+            get(order_judging),
+        )
         .route("/v1/payers/{payer_key}", get(payer_status))
         .route("/v1/intents", post(submit_intent))
         .route(
@@ -586,6 +686,79 @@ async fn register_payer(
         .register_payer(&registration, unix_time())
         .map_err(map_store_error)?;
     Ok((StatusCode::CREATED, Json(json!({"registered": true}))))
+}
+
+/// Import a provider admission. Like a payer registration, it must already
+/// carry this sequencer's registrar signature.
+async fn admit_provider(
+    State(state): State<AppState>,
+    Json(body): Json<HexBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let bytes = decode_hex(&body.record_hex).map_err(|_| bad_request())?;
+    let admission = SignedProviderAdmissionV1::decode(&bytes).map_err(|_| bad_request())?;
+    state
+        .store
+        .admit_provider(&admission, unix_time())
+        .map_err(map_store_error)?;
+    Ok((StatusCode::CREATED, Json(json!({"admitted": true}))))
+}
+
+/// Public: who holds the keys to a pool's collateral.
+async fn pool_committee(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let seats = state
+        .store
+        .committee_seats(pool_id)
+        .map_err(map_store_error)?;
+    let seats: Vec<_> = seats
+        .iter()
+        .map(|seat| {
+            json!({
+                "committee_key": encode_hex(&seat.record.committee_key),
+                "operator_key": encode_hex(&seat.record.operator_key),
+                "class": match seat.record.class {
+                    SeatHolderClass::Provider => "provider",
+                    SeatHolderClass::Wallet => "wallet",
+                },
+            })
+        })
+        .collect();
+    Ok(Json(json!({"pool_id": pool_hex, "seats": seats})))
+}
+
+/// Public: who was asked to judge an appealed order, and by when.
+async fn order_judging(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let draw = state
+        .store
+        .judging(pool_id, order_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no judges have been drawn for this order",
+        })?;
+    let judges: Vec<_> = draw
+        .judges
+        .iter()
+        .map(|(key, answered_at)| json!({"judge_key": encode_hex(key), "answered_at": answered_at}))
+        .collect();
+    Ok(Json(json!({
+        "round": draw.round,
+        "judged_by": match draw.step {
+            JudgeStep::OutsideJudges { .. } => "outside_judges",
+            JudgeStep::KeyHolders => "key_holders",
+        },
+        "opened_at": draw.opened_at,
+        "answer_by": draw.deadline,
+        "judges": judges,
+    })))
 }
 
 async fn payer_status(
@@ -878,6 +1051,16 @@ async fn pool_status(
         "orders_closed_without_appeal": status.orders_closed_without_appeal,
         "orders_appealed": status.orders_appealed,
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
+        "committee": status.committee_stage.map(|stage| {
+            let rules = stage.rules();
+            json!({
+                "stage": stage.number(),
+                "key_holders": rules.key_holders,
+                "signatures_needed": rules.threshold,
+                "min_collateral_sats": rules.min_collateral_sats,
+                "max_collateral_sats": rules.max_collateral_sats,
+            })
+        }),
         "fee_gauge": {
             "state": match status.fee_gauge.state {
                 FeeGaugeState::NotObserved => "not_observed",
@@ -1088,6 +1271,18 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::ReplayedIntent => ApiError {
             code: StatusCode::CONFLICT,
             message: "wallet nonce already used",
+        },
+        SequencerStoreError::InvalidProviderAdmission => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "provider admission is invalid, expired, or not from this sequencer's registrar",
+        },
+        SequencerStoreError::CommitteeSeatsMissing => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "pool has a committee on Bitcoin but no checked seat record for every key",
+        },
+        SequencerStoreError::JudgingDutyHold => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "payer skipped too many judging draws; new orders are held until it serves on a case",
         },
         SequencerStoreError::RateLimited => ApiError {
             code: StatusCode::TOO_MANY_REQUESTS,

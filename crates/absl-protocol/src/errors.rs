@@ -34,6 +34,8 @@ pub enum ProtocolError {
     InvalidRecipientCommitment,
     InvalidRelayAccess,
     InvalidPayerBlock,
+    InvalidProviderAdmission,
+    InvalidCommitteeSeat,
 }
 
 impl fmt::Display for ProtocolError {
@@ -83,6 +85,12 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidRecipientCommitment => {
                 "rail name, recipient identifier, salt, or commitment opening is invalid"
+            }
+            Self::InvalidProviderAdmission => {
+                "provider admission is malformed, too long-lived, or not doubly signed"
+            }
+            Self::InvalidCommitteeSeat => {
+                "committee seat is malformed, reuses a key across roles, or is not doubly signed"
             }
             Self::InvalidPayerBlock => {
                 "payer block record is malformed or not signed by its provider key"
