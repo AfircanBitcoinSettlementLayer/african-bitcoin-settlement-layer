@@ -2,9 +2,11 @@
 
 ABSL is an early-stage project exploring how to make Bitcoin-based trades between customers and providers more accountable. It is designed to work alongside discovery services: discovery helps people find each other, while ABSL is being built to record an order, check whether the provider has room to accept it, track what happens after payment, and define how a dispute could be resolved.
 
-**Last updated:** 14 December 2026.
+**Last updated:** 16 December 2026.
 
-**Project status:** working design and software prototype. ABSL has not been independently audited and is not ready to protect real customer funds. Some components have local code and tests, but the complete customer-to-provider-to-Bitcoin flow is not connected.
+**Project status:** working design and software prototype. ABSL has not been independently audited and is not ready to protect real customer funds. An order, an appeal, the judging, the refund and a provider's top-up have been run end to end against two real Bitcoin Core nodes on a private Signet, Bitcoin's test network. The Lightning payment still runs against a mock, and nothing has run on mainnet.
+
+**What is done and what is left:** see [STATUS.md](STATUS.md). It is the newest page; where a block page below says something different, STATUS.md is right.
 
 ## Who ABSL is for
 
@@ -15,6 +17,7 @@ ABSL connects businesses. A **provider** holds Bitcoin collateral and delivers l
 - **Reader guide** in [`docs/`](docs/01-what-is-absl.md): plain-language pages on what ABSL is and how each block works.
 - **Rust prototype** in `crates/`, `apps/` and `clients/`: the protocol records, the capacity and dispute engines, the sequencer and provider services, and a wallet-side verifier. See [CODEBASE.md](CODEBASE.md) for its current status and [STRUCTURE.md](STRUCTURE.md) for what each directory holds.
 - **Specifications** in [`spec/`](spec/schemas/README.md): the draft byte formats and test vectors, and a map of [which rules the code enforces today](spec/ABSL_IMPLEMENTED_RULEBOOK.md).
+- **Status** in [STATUS.md](STATUS.md): what is done, how far each piece is proven, and what is left.
 - **Build plan** in [`docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md`](docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md): all ten blocks, their status and what gates each one.
 
 The code is a prototype. It is published so that its claims can be checked, not because it is ready to use.
@@ -28,6 +31,8 @@ cargo test --workspace
 ```
 
 The tests use fixed test keys and mock Lightning and Bitcoin nodes. Nothing in the suite touches a real network or real funds.
+
+The run against real Bitcoin Core nodes on Signet is separate and is described in [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md).
 
 ## Taking part
 

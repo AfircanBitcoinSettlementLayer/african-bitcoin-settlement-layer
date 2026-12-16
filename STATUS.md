@@ -1,0 +1,71 @@
+# ABSL status: what is done and what is left
+
+**Last updated:** 16 December 2026.
+
+This page is the short answer. It is updated whenever a piece is finished. Where an older page in this repository says something different, this page is the newer one.
+
+ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's test network, and it must not hold real funds.
+
+## How to read "done"
+
+Each finished piece is marked by how far it has been proven:
+
+- **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 270 tests), which use mock nodes.
+
+Neither means safe for real money.
+
+## Done
+
+| Piece | What it does | Proven |
+|---|---|---|
+| Orders and the open ledger | A payer's signed order is queued, checked against the pool's collateral and accepted in a signed one-minute block. Every order is backed in full. | Signet |
+| Paid orders and appeals | The provider reports the fiat as paid, the payer has 30 minutes to appeal, and an appealed order stays reserved. A silent provider can be appealed too. | Signet |
+| Staged committees | Stage 1: four providers, three key holders, two sign, pool of exactly 1,000,000 sats. Stage 2: six providers, five key holders, four sign, pool of exactly 2,000,000 sats. Stage 3: ten providers, nine key holders, six sign. | Stages 1 and 2 on Signet; stage 3 in tests |
+| Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. A refund is always the full amount; there is no partial refund. | Signet |
+| Public judge lists | Who can be drawn is fixed and published before the draw block exists, and anyone can repeat the draw. | Signet |
+| Refunds | A decided refund waits a 144-block round, is signed by the key holders, broadcast by the daemon and closed after six confirmations. Refunds ready in the same round are paid by one transaction. | Signet; the combined payment in tests |
+| Successor pools | What is left after a refund is registered as the pool. | Signet |
+| Short pools and the floor | After a refund the pool keeps taking orders with a smaller limit. Below half its stage size it takes no new orders, and still pays what it owes. | Short pool on Signet; the floor in tests |
+| Provider top-up | The provider may restore the pool to full size with its own coins, signed by it and the key holders. It is never forced. | Signet |
+| Refund first | A refund always goes ahead of a top-up. No top-up can start or be broadcast while a decided refund waits. | Tests |
+| Collateral monitor | The daemon rechecks every pool on both nodes. A check that could not finish pauses the pool; a check that saw something wrong halts it. | Signet |
+| Operator command | `abslctl register-pool` opens a pool on the running daemon with no restart. | Signet |
+| Record checker | `abslctl check-pool` replays a pool's whole public record with no key and no trust in the daemon. | Signet |
+| Signed heads | The sequencer signs where each pool's record stands. The pool's key holders countersign and keep it, so a second record or hidden entries can be proven (`abslctl witness-head`, `abslctl prove-fault`). | Signet |
+| Payer rules | Payer registration, a limit per payer, and a provider's own block list. | Tests |
+| Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
+
+How to repeat the Signet runs: [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md).
+
+## Left
+
+In the order they are planned.
+
+### Next
+
+1. **Stage three on Signet.** Nine key holders, six sign, five judges. It has tests but no live run.
+2. **What follows from a proven fault.** A sequencer that shows two records can now be proven wrong. No rule yet says what happens to it. This needs a decision before it can be built.
+3. **Several operators run the sequencer.** Today one program with one key orders the intents, admits payers and providers, draws the judges and signs the decisions. It cannot take collateral, but it can refuse orders or stall a case. Not designed yet.
+
+### Known gaps in what is built
+
+- **Judge lists:** a sequencer could leave a payer off the list. Each payer can look for its own key; nobody else can prove the list is complete.
+- **Heads:** votes and open draws are not in a head, and a countersignature carries no time of its own.
+- **The checker does not talk to Bitcoin.** It does not confirm that the collateral exists, that a draw value is a real block, or that a refund is confirmed.
+- **Fees:** a refund or top-up that is stuck with too low a fee cannot be bumped yet.
+- **Chain reorganisations** are handled only by pausing or halting a pool.
+- **Moving a pool to a bigger stage,** and a provider leaving or changing its key holders, are not built as full flows.
+- **Commands:** there is no `abslctl` command yet for a top-up or for building a pool's entry file.
+
+### Not started
+
+- **Lightning.** The payment itself runs against a mock Lightning backend. Invoices are not decoded and no real Lightning node is connected.
+- **Security of the service.** No TLS, no login on the public routes, keys are read from the environment, and there are no backups or rate limits.
+- **A second implementation.** An independent verifier and SDK for wallets and providers.
+- **The rulebook.** The written rules have to be rewritten to match what is built, including the removal of partial refunds.
+- **An outside audit,** then a capped pilot. No real funds before both.
+
+## What ABSL cannot prove
+
+Whatever is built, some things stay outside it. ABSL cannot see whether fiat was delivered; it can only make a provider's collateral answer for it when judges rule against the provider. A signed record does not make collateral real: only the Bitcoin nodes show that.
