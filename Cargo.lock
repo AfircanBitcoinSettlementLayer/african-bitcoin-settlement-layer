@@ -113,6 +113,8 @@ version = "0.1.0"
 dependencies = [
  "absl-engine",
  "absl-protocol",
+ "secp256k1",
+ "serde_json",
 ]
 
 [[package]]

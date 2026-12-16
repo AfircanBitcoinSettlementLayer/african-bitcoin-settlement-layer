@@ -100,16 +100,22 @@ simulated: the dispute is a provider reporting the fiat as paid and the payer
 appealing inside the 30-minute window.
 
 ```
-cargo build --release -p absl-sequencerd
+cargo build --release -p absl-sequencerd -p abslctl
 cargo run --release -p absl-sequencerd --example signet_daemon_run
 ```
 
-Two things are still done outside the daemon, as an operator would do them:
-funding and mining with `bitcoin-cli`, and signing the pool registration with
-the sequencer key after both nodes verify the collateral. The second is a
-store call made while the daemon is stopped; there is no operator command for
-it yet. The daemon's log and ledger database are written beside the node
-directories.
+The pool is registered with the operator command while the daemon runs:
+
+```
+ABSL_SEQUENCER_KEY_HEX=... abslctl register-pool --pool pool.json --fee-reserve 166400
+```
+
+The daemon checks the seats, verifies the collateral on both nodes, signs the
+registration, starts watching the pool on its next timer run and saves it to
+its pools file. The request is signed with the sequencer key; an unsigned one
+is refused. Only funding and mining are done outside the daemon, with
+`bitcoin-cli`. The daemon's log and ledger database are written beside the
+node directories.
 
 ## Result of the daemon run
 

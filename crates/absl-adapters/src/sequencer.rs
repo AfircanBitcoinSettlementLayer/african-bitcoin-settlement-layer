@@ -801,6 +801,12 @@ impl SqliteSequencerStore {
         })
     }
 
+    /// The public key this sequencer signs with.
+    #[must_use]
+    pub const fn sequencer_key(&self) -> [u8; 32] {
+        self.sequencer_key
+    }
+
     pub fn in_memory(sequencer_key: [u8; 32]) -> Result<Self, SequencerStoreError> {
         XOnlyPublicKey::from_slice(&sequencer_key)
             .map_err(|_| SequencerStoreError::WrongSequencer)?;

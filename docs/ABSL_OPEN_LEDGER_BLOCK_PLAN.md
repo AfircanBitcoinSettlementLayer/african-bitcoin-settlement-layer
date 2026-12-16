@@ -67,6 +67,14 @@ Full detail in `spec/schemas/committee-stages-v1.md`.
 
 This supersedes decision 3 of 2026-12-14 on wallet seats for stages 1 and 2, and settles the start-up part of fix 7. How members are chosen from eligible operators is still open.
 
+## Decisions of 2026-12-16
+
+12. **Collateral checks: pause or halt.** A check that could not be completed (a block arrived mid-check, a node did not answer, the two nodes briefly disagreed) pauses the pool's new orders, and the next clean check lifts the pause. Only a finding (collateral spent, wrong script, wrong amount, too few confirmations) halts the pool for good. Built and run against two real nodes (`docs/ABSL_SIGNET_LIVE_RUN.md`).
+13. **The sequencer must stop being a single trusted service.** Today one program with one key orders the intents, admits payers and providers, draws the judges, counts the votes and signs the decisions. It cannot take collateral, because Bitcoin still needs the key holders' signatures, but it can refuse orders, stall a case or present a false record. This is to be removed, and early, since every later piece is built on the sequencer's record. The order below is proposed; the details of each step are not agreed yet.
+    1. *Anyone can check it.* A separate checker replays a pool's public record from the signed blocks, events, draws and votes, and confirms every draw against its Bitcoin block and every decision against its votes. Not built. It needs no rule change.
+    2. *It cannot show two records.* Providers keep and countersign the latest ledger head, so two different signed heads for one pool are a provable fault. Not built.
+    3. *It is run by several operators.* Blocks, admissions and decisions need a threshold of operator signatures, and the registrar key is separated from the ordering key. Not designed.
+
 ## Block map and status
 
 | Block | Scope and output | Current status |

@@ -9,17 +9,17 @@
 //! The dispute is the common one: the provider reports the fiat as paid and
 //! the payer appeals inside the 30-minute window.
 //!
-//! Done outside the daemon, as an operator would: funding the collateral and
-//! mining blocks (`bitcoin-cli`), and signing the pool registration with the
-//! sequencer key after both nodes verify the collateral (the store call
-//! `verify_and_register_pool`, made while the daemon is stopped). One program
-//! holds every key.
+//! The pool is registered with the operator command, `abslctl register-pool`,
+//! while the daemon runs: the daemon checks the seats, verifies the collateral
+//! on both nodes, signs the registration and starts watching the pool. Only
+//! funding the collateral and mining blocks are done outside it, with
+//! `bitcoin-cli`. One program holds every key.
 //!
 //! Run from the repository root with both nodes up and a wallet named `test`
 //! holding mature coins on node 1:
 //!
 //! ```text
-//! cargo build --release -p absl-sequencerd
+//! cargo build --release -p absl-sequencerd -p abslctl
 //! cargo run --release -p absl-sequencerd --example signet_daemon_run
 //! ```
 //!
@@ -27,6 +27,7 @@
 //! `signet_live_run` example, and
 //!
 //! - `ABSL_LIVE_DAEMON`       default: `absl-sequencerd` beside this example
+//! - `ABSL_LIVE_ABSLCTL`      default: `abslctl` beside the daemon
 //! - `ABSL_LIVE_DAEMON_BIND`  default `127.0.0.1:18090`
 
 use std::{
@@ -46,7 +47,7 @@ use absl_adapters::{
     },
     bitcoin_descriptor::build_block7_state_descriptors_v1,
     bitcoin_script::{BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1},
-    sequencer::{REFUND_ROUND_BLOCKS, SqliteSequencerStore},
+    sequencer::REFUND_ROUND_BLOCKS,
 };
 use absl_engine::capacity::{
     FEE_CEILING_SAT_PER_VB, PAYOUT_SIZE_MODEL_V1, required_fee_reserve_sats,
@@ -70,7 +71,7 @@ use absl_protocol::{
     relay_access::{RelayAccessV1, SignedRelayAccessV1},
     terms::TermsV2,
 };
-use absl_sequencerd::RELAY_ACCESS_HEADER;
+use absl_sequencerd::{OPERATOR_REGISTER_POOL_ROUTE, RELAY_ACCESS_HEADER};
 use miniscript::bitcoin::{
     Address, Network, ScriptBuf, Transaction, Txid, consensus::deserialize, hashes::Hash,
 };
@@ -470,11 +471,17 @@ fn run() -> Step<()> {
             .and_then(|path| Some(path.parent()?.parent()?.join("absl-sequencerd")))
             .ok_or("cannot work out where absl-sequencerd is")?,
     };
-    if !daemon_binary.is_file() {
-        return Err(format!(
-            "{} is missing; run `cargo build --release -p absl-sequencerd` first",
-            daemon_binary.display()
-        ));
+    let abslctl_binary = match std::env::var("ABSL_LIVE_ABSLCTL") {
+        Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
+        _ => daemon_binary.with_file_name("abslctl"),
+    };
+    for binary in [&daemon_binary, &abslctl_binary] {
+        if !binary.is_file() {
+            return Err(format!(
+                "{} is missing; run `cargo build --release -p absl-sequencerd -p abslctl` first",
+                binary.display()
+            ));
+        }
     }
     let bind = setting("ABSL_LIVE_DAEMON_BIND", "127.0.0.1:18090".to_owned());
     let api = Api {
@@ -646,7 +653,7 @@ fn run() -> Step<()> {
         ]
     };
     std::fs::write(&pools_file, json!({"pools": []}).to_string()).map_err(fail("pools file"))?;
-    let first = Daemon::start(
+    let daemon = Daemon::start(
         &daemon_binary,
         &daemon_log,
         &daemon_settings(&pools_file),
@@ -697,13 +704,8 @@ fn run() -> Step<()> {
         status == 200 && payer["standing"] == "active",
         "four providers admitted and the payer active, all over HTTP",
     )?;
-    drop(first);
-
     // ------------------------------------------------------------------
-    step(
-        4,
-        "Operator step, daemon stopped: verify the collateral and sign the registration",
-    );
+    step(4, "Operator command, daemon running: abslctl register-pool");
     let seats: Vec<SignedCommitteeSeatV1> = operators
         .iter()
         .zip(&committee)
@@ -725,73 +727,82 @@ fn run() -> Step<()> {
         .collect::<Step<_>>()?;
     let fee_reserve = required_fee_reserve_sats(PAYOUT_SIZE_MODEL_V1, FEE_CEILING_SAT_PER_VB, 4)
         .ok_or("fee reserve")?;
-    {
-        let store =
-            SqliteSequencerStore::open(&database, sequencer_key).map_err(fail("database"))?;
-        let verifier = BitcoinCoreQuorumVerifier::new(
-            node1.clone(),
-            [1; 32],
-            node2.clone(),
-            [2; 32],
-            Arc::new(SqliteOutpointRegistry::open(&database).map_err(fail("registry"))?),
-        )
-        .map_err(fail("verifier"))?;
-        let registration: SignedPoolRegistrationV1 = store
-            .verify_and_register_pool(
-                &request,
-                fee_reserve,
-                (POOL_SATS - fee_reserve) / 2,
-                1,
-                [0; 32],
-                &seats,
-                unix_now(),
-                &verifier,
-                &sequencer,
-            )
-            .map_err(fail("register pool"))?;
-        check(
-            registration.record.collateral_sats == POOL_SATS,
-            "both nodes show the collateral; the registration records 1,000,000 sats",
-        )?;
-    }
     let seat_hex: Vec<String> = seats
         .iter()
         .map(|seat| seat.encode().map(|bytes| hex(&bytes)))
         .collect::<Result<_, _>>()
         .map_err(fail("encode seat"))?;
-    std::fs::write(
-        &pools_file,
-        json!({"pools": [{
-            "chain_genesis_hash": hex(&chain_id),
-            "pool_id": pool_hex,
-            "provider_key": hex(&provider_key),
-            "collateral_policy_hash": hex(&policy_hash),
-            "nums_tweaks": [hex(&tweaks[0]), hex(&tweaks[1]), hex(&tweaks[2])],
-            "state": "C",
-            "minimum_confirmations": REFUND_CONFIRMATIONS,
-            "key_profile": {
-                "policy_version": BLOCK7_POLICY_VERSION_V1,
-                "backup_key": hex(&profile.backup_key),
-                "committee_keys": profile.committee_keys.iter().map(|key| hex(key)).collect::<Vec<_>>(),
-            },
-            "outpoints": [{"txid": hex(&outpoints[0].txid), "vout": outpoints[0].vout}],
-            "committee_seats": seat_hex,
-        }]})
-        .to_string(),
-    )
-    .map_err(fail("pools file"))?;
+    let pool_entry = json!({
+        "chain_genesis_hash": hex(&chain_id),
+        "pool_id": pool_hex,
+        "provider_key": hex(&provider_key),
+        "collateral_policy_hash": hex(&policy_hash),
+        "nums_tweaks": [hex(&tweaks[0]), hex(&tweaks[1]), hex(&tweaks[2])],
+        "state": "C",
+        "minimum_confirmations": REFUND_CONFIRMATIONS,
+        "key_profile": {
+            "policy_version": BLOCK7_POLICY_VERSION_V1,
+            "backup_key": hex(&profile.backup_key),
+            "committee_keys": profile.committee_keys.iter().map(|key| hex(key)).collect::<Vec<_>>(),
+        },
+        "outpoints": [{"txid": hex(&outpoints[0].txid), "vout": outpoints[0].vout}],
+        "committee_seats": seat_hex,
+    });
+    let entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool.json"));
+    std::fs::write(&entry_file, pool_entry.to_string()).map_err(fail("pool entry file"))?;
+    // Without the sequencer key's signature the daemon signs nothing.
+    let (unsigned, _) = api.request(
+        "POST",
+        OPERATOR_REGISTER_POOL_ROUTE,
+        None,
+        Some(&json!({"pool": pool_entry, "fee_reserve_sats": fee_reserve})),
+    )?;
+    check(
+        unsigned == 401,
+        "a register-pool request without the sequencer key's signature is refused",
+    )?;
+    let command = Command::new(&abslctl_binary)
+        .args(["register-pool", "--pool"])
+        .arg(&entry_file)
+        .args(["--fee-reserve", &fee_reserve.to_string(), "--daemon", &bind])
+        .env("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes()))
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    for line in String::from_utf8_lossy(&command.stdout).lines() {
+        println!("        | {line}");
+    }
+    if !command.status.success() {
+        return Err(format!(
+            "abslctl register-pool failed: {}\ndaemon log:\n{}",
+            String::from_utf8_lossy(&command.stderr).trim(),
+            daemon.log_tail()
+        ));
+    }
+    check(
+        true,
+        "the command registered the pool with no restart and no direct database access",
+    )?;
+    check(
+        std::fs::read_to_string(&pools_file).is_ok_and(|text| text.contains(&pool_hex)),
+        "the daemon saved the pool to its pools file, so it is watched after a restart too",
+    )?;
+    let again = Command::new(&abslctl_binary)
+        .args(["register-pool", "--pool"])
+        .arg(&entry_file)
+        .args(["--fee-reserve", &fee_reserve.to_string(), "--daemon", &bind])
+        .env("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes()))
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    check(
+        !again.status.success(),
+        "running the command a second time is refused: the pool is already registered",
+    )?;
 
     // ------------------------------------------------------------------
     step(
         5,
-        "Start the daemon again with the pool; it watches the collateral itself",
+        "The daemon picks the new pool up on its next timer run and watches it",
     );
-    let daemon = Daemon::start(
-        &daemon_binary,
-        &daemon_log,
-        &daemon_settings(&pools_file),
-        &api,
-    )?;
     let pool_path = format!("/v1/pools/{pool_hex}");
     let status = api
         .wait_for(&format!("{pool_path}/status"), 30, |code, status| {
@@ -809,6 +820,10 @@ fn run() -> Step<()> {
             && status["halted"] == false
             && status["committee"]["stage"] == 1,
         "the pool is open at stage one and the daemon has read the fee rate from both nodes",
+    )?;
+    check(
+        daemon.log_has("collateral monitor now watches pool"),
+        "the daemon's log shows its collateral monitor took the pool on",
     )?;
     let (_, committee_view) = api.get(&format!("{pool_path}/committee"))?;
     check(

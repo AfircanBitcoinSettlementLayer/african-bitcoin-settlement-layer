@@ -6,7 +6,7 @@ use std::{
     env,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,6 +29,7 @@ use absl_protocol::{
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
     judge_vote::{JudgeOutcome, SignedJudgeVoteV1},
+    operator_request::{OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, verify_operator_request},
     order_intent::SignedOrderIntentV1,
     payer_block::SignedPayerBlockV1,
     payer_registration::SignedPayerRegistrationV1,
@@ -39,6 +40,7 @@ use absl_protocol::{
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -52,16 +54,35 @@ use serde_json::json;
 /// Header carrying a hex `SignedRelayAccessV1` on private relay reads.
 pub const RELAY_ACCESS_HEADER: &str = "x-absl-relay-access";
 
+/// Route of the operator command that verifies and registers a pool.
+pub const OPERATOR_REGISTER_POOL_ROUTE: &str = "/v1/operator/pools";
+
+/// What the operator routes need beyond the ledger: the two-node verifier,
+/// the list of pools the collateral monitor picks up on its next run, and
+/// the pools file a new pool is saved to so it is still watched after a
+/// restart.
+pub struct OperatorContext {
+    verifier: Arc<BitcoinCoreQuorumVerifier>,
+    newly_registered: Arc<Mutex<Vec<PoolCollateralRequest>>>,
+    pools_file: PathBuf,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<SqliteSequencerStore>,
     signing_key: Arc<SecretKey>,
+    operator: Option<Arc<OperatorContext>>,
 }
 
 impl AppState {
+    /// A service without operator routes: no Bitcoin nodes are attached.
     #[must_use]
     pub fn new(store: Arc<SqliteSequencerStore>, signing_key: Arc<SecretKey>) -> Self {
-        Self { store, signing_key }
+        Self {
+            store,
+            signing_key,
+            operator: None,
+        }
     }
 }
 
@@ -110,6 +131,18 @@ struct KeyProfileFile {
 struct OutpointFile {
     txid: String,
     vout: u32,
+}
+
+/// Body of the operator's register-pool request. `pool` has the same shape
+/// as one entry of the pools file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterPoolBody {
+    pool: serde_json::Value,
+    fee_reserve_sats: u64,
+    /// Left out, the limit is the most the rules allow: half the net base.
+    #[serde(default)]
+    aggregate_cap_sats: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -163,7 +196,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "could not initialize shared collateral registry: {error:?}"
         ))
     })?);
-    let (verifier, monitor_requests, monitor_seats, recheck_interval) =
+    let (verifier, monitor_requests, monitor_seats, recheck_interval, pools_file) =
         bitcoin_monitor_config(registry.clone())?;
     if monitor_requests.is_empty() {
         eprintln!(
@@ -208,9 +241,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ),
         }
     }
+    let newly_registered = Arc::new(Mutex::new(Vec::new()));
     let state = AppState {
         store: store.clone(),
         signing_key: Arc::new(secret),
+        operator: Some(Arc::new(OperatorContext {
+            verifier: verifier.clone(),
+            newly_registered: newly_registered.clone(),
+            pools_file,
+        })),
     };
     let worker_key = state.signing_key.clone();
     let monitor_key = state.signing_key.clone();
@@ -237,6 +276,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             registry,
             monitor_store,
             monitor_requests,
+            newly_registered,
             recheck_interval,
             monitor_key,
         )
@@ -258,6 +298,7 @@ fn bitcoin_monitor_config(
         Vec<PoolCollateralRequest>,
         Vec<Vec<SignedCommitteeSeatV1>>,
         Duration,
+        PathBuf,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -301,24 +342,13 @@ fn bitcoin_monitor_config(
         )
         .map_err(|error| format!("Bitcoin verifier configuration: {}", error.reason_code()))?,
     );
-    let monitor_path = required_env("ABSL_COLLATERAL_POOLS_FILE")?;
-    let raw = std::fs::read_to_string(monitor_path)?;
+    let monitor_path = PathBuf::from(required_env("ABSL_COLLATERAL_POOLS_FILE")?);
+    let raw = std::fs::read_to_string(&monitor_path)?;
     let file: CollateralMonitorFile = serde_json::from_str(&raw)?;
     let parsed = file
         .pools
         .into_iter()
-        .map(|mut pool| {
-            let seats = std::mem::take(&mut pool.committee_seats)
-                .iter()
-                .map(|hex| {
-                    SignedCommitteeSeatV1::decode(
-                        &decode_hex(hex).map_err(|()| "committee seat is not valid hex")?,
-                    )
-                    .map_err(|_| "committee seat record is invalid")
-                })
-                .collect::<Result<Vec<_>, &'static str>>()?;
-            Ok((parse_pool_request(pool)?, seats))
-        })
+        .map(parse_pool_entry)
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     let (requests, seats): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
     let mut pool_ids = std::collections::BTreeSet::new();
@@ -334,7 +364,57 @@ fn bitcoin_monitor_config(
     if !(5..=60).contains(&seconds) {
         return Err("ABSL_COLLATERAL_RECHECK_SECS must be between 5 and 60".into());
     }
-    Ok((verifier, requests, seats, Duration::from_secs(seconds)))
+    Ok((
+        verifier,
+        requests,
+        seats,
+        Duration::from_secs(seconds),
+        monitor_path,
+    ))
+}
+
+/// One pools-file entry: the collateral request and its seat records.
+fn parse_pool_entry(
+    mut pool: CollateralPoolFile,
+) -> Result<(PoolCollateralRequest, Vec<SignedCommitteeSeatV1>), Box<dyn std::error::Error>> {
+    let seats = std::mem::take(&mut pool.committee_seats)
+        .iter()
+        .map(|hex| {
+            SignedCommitteeSeatV1::decode(
+                &decode_hex(hex).map_err(|()| "committee seat is not valid hex")?,
+            )
+            .map_err(|_| "committee seat record is invalid")
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    Ok((parse_pool_request(pool)?, seats))
+}
+
+/// Add one entry to the pools file, replacing the file in one step so a
+/// crash cannot leave it half written.
+fn append_pool_to_file(path: &std::path::Path, entry: &serde_json::Value) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let mut file: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let pools = file
+        .get_mut("pools")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("the pools file has no pools list")?;
+    if pools
+        .iter()
+        .any(|pool| pool.get("pool_id") == entry.get("pool_id"))
+    {
+        return Ok(());
+    }
+    pools.push(entry.clone());
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(
+        &temporary,
+        serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, path).map_err(|error| error.to_string())
 }
 
 fn parse_pool_request(
@@ -780,6 +860,7 @@ async fn revalidation_worker(
     registry: Arc<SqliteOutpointRegistry>,
     store: Arc<SqliteSequencerStore>,
     requests: Vec<PoolCollateralRequest>,
+    newly_registered: Arc<Mutex<Vec<PoolCollateralRequest>>>,
     interval: Duration,
     signing_key: Arc<SecretKey>,
 ) {
@@ -788,6 +869,22 @@ async fn revalidation_worker(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        // Pools the operator registered since the last run are watched from
+        // this run on.
+        if let Ok(mut added) = newly_registered.lock() {
+            for request in added.drain(..) {
+                if !requests
+                    .iter()
+                    .any(|known| known.pool_id == request.pool_id)
+                {
+                    eprintln!(
+                        "collateral monitor now watches pool {}",
+                        encode_hex(&request.pool_id)
+                    );
+                    requests.push(request);
+                }
+            }
+        }
         if !requests.is_empty() {
             let verifier_for_fees = verifier.clone();
             let store_for_fees = store.clone();
@@ -935,6 +1032,7 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .route("/v1/pools", post(register_pool))
+        .route(OPERATOR_REGISTER_POOL_ROUTE, post(operator_register_pool))
         .route("/v1/payers", post(register_payer))
         .route("/v1/providers", post(admit_provider))
         .route("/v1/pools/{pool_id}/committee", get(pool_committee))
@@ -1004,6 +1102,145 @@ async fn register_pool(
         .register_pool(registration)
         .map_err(map_store_error)?;
     Ok((StatusCode::CREATED, Json(json!({"registered": true}))))
+}
+
+/// Operator command: check a pool's seats, verify its collateral on both
+/// nodes, sign its registration with the sequencer key, and start watching
+/// it. The request must be signed with the sequencer key, so only the
+/// operator can make the sequencer sign.
+async fn operator_register_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let operator = state.operator.clone().ok_or_else(|| {
+        ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "this service has no Bitcoin nodes attached",
+        }
+        .into_response()
+    })?;
+    let unauthorized = || {
+        ApiError {
+            code: StatusCode::UNAUTHORIZED,
+            message: "the request is not signed by the sequencer key, or its time is too far off",
+        }
+        .into_response()
+    };
+    let malformed = |_| bad_request().into_response();
+    let issued_at = headers
+        .get(OPERATOR_TIME_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(unauthorized)?;
+    let signature = headers
+        .get(OPERATOR_SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| decode_fixed::<64>(value).ok())
+        .ok_or_else(unauthorized)?;
+    if !verify_operator_request(
+        OPERATOR_REGISTER_POOL_ROUTE,
+        issued_at,
+        &body,
+        &signature,
+        &state.store.sequencer_key(),
+        unix_time(),
+    ) {
+        return Err(unauthorized());
+    }
+    let parsed: RegisterPoolBody = serde_json::from_slice(&body).map_err(malformed)?;
+    let entry: CollateralPoolFile =
+        serde_json::from_value(parsed.pool.clone()).map_err(|_| bad_request().into_response())?;
+    let (request, seats) = parse_pool_entry(entry).map_err(|_| bad_request().into_response())?;
+    let store = state.store.clone();
+    let signing_key = state.signing_key.clone();
+    let verifier = operator.verifier.clone();
+    let task_request = request.clone();
+    let registration = tokio::task::spawn_blocking(move || {
+        // Left out, the order limit is the most the rules allow.
+        let cap = match parsed.aggregate_cap_sats {
+            Some(cap) => cap,
+            None => {
+                // Who holds the keys is settled before any Bitcoin lookup.
+                store.record_committee_seats(&task_request, &seats, unix_time())?;
+                let collateral = verifier
+                    .verify_pool_collateral(&task_request)
+                    .map_err(SequencerStoreError::BitcoinVerification)?
+                    .collateral_sats;
+                collateral
+                    .checked_sub(parsed.fee_reserve_sats)
+                    .ok_or(SequencerStoreError::CollateralNotVerified)?
+                    / 2
+            }
+        };
+        store.verify_and_register_pool(
+            &task_request,
+            parsed.fee_reserve_sats,
+            cap,
+            1,
+            [0; 32],
+            &seats,
+            unix_time(),
+            verifier.as_ref(),
+            &signing_key,
+        )
+    })
+    .await
+    .map_err(|_| {
+        ApiError {
+            code: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "registration task failed",
+        }
+        .into_response()
+    })?
+    // The caller is the operator, so the refusal is given in full.
+    .map_err(|error| {
+        let reason = match &error {
+            SequencerStoreError::BitcoinVerification(found) => {
+                format!("Bitcoin collateral check: {}", found.reason_code())
+            }
+            other => other.to_string(),
+        };
+        (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response()
+    })?;
+    if let Ok(mut added) = operator.newly_registered.lock() {
+        added.push(request.clone());
+    }
+    let saved = match append_pool_to_file(&operator.pools_file, &parsed.pool) {
+        Ok(()) => true,
+        Err(reason) => {
+            eprintln!(
+                "pool {} is registered and watched, but could not be saved to the pools file: {reason}; add it by hand or it will not be watched after a restart",
+                encode_hex(&request.pool_id)
+            );
+            false
+        }
+    };
+    eprintln!(
+        "operator registered pool {} with {} sats of collateral",
+        encode_hex(&request.pool_id),
+        registration.record.collateral_sats
+    );
+    let encoded = registration.encode().map_err(|_| {
+        ApiError {
+            code: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "could not encode the registration",
+        }
+        .into_response()
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "registered": true,
+            "pool_id": encode_hex(&request.pool_id),
+            "collateral_sats": registration.record.collateral_sats,
+            "fee_reserve_sats": registration.record.fee_reserve_sats,
+            "aggregate_cap_sats": registration.record.aggregate_cap_sats,
+            "saved_to_pools_file": saved,
+            "signed_pool_registration_hex": encode_hex(&encoded),
+        })),
+    )
+        .into_response())
 }
 
 /// Import a payer registration. The record must already carry this
