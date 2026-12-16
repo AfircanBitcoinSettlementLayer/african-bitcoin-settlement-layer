@@ -34,6 +34,7 @@ pub enum ProtocolError {
     InvalidRecipientCommitment,
     InvalidRelayAccess,
     InvalidPayerBlock,
+    InvalidLedgerHead,
     InvalidProviderAdmission,
     InvalidCommitteeSeat,
     InvalidJudgeVote,
@@ -97,6 +98,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidCommitteeSeat => {
                 "committee seat is malformed, reuses a key across roles, or is not doubly signed"
+            }
+            Self::InvalidLedgerHead => {
+                "ledger head is malformed, not signed by its sequencer key, or its countersignature is invalid"
             }
             Self::InvalidPayerBlock => {
                 "payer block record is malformed or not signed by its provider key"

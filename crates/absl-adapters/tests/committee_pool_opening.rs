@@ -3553,3 +3553,134 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
         .submit_intent(&fixture.intent(full.pool_id, PAYER, 72, 15_100), 15_105)
         .unwrap();
 }
+
+#[test]
+fn a_head_is_signed_when_the_record_moves_and_only_key_holders_can_countersign_it() {
+    use absl_protocol::ledger_head::{JudgeListV1, heads_conflict, judge_lists_commitment};
+    let (fixture, pool_id) = stage_two("ledger-heads");
+    let store = &fixture.store;
+    for seed in 52..=57 {
+        fixture.register_payer(seed);
+    }
+    let sign = |height: u32, now: u64| {
+        store
+            .advance_ledger_head(pool_id, height, now, &secret(SEQUENCER))
+            .unwrap()
+    };
+    assert!(store.ledger_head(pool_id).unwrap().is_none());
+
+    // The first head: a registered pool with nothing in it yet.
+    let empty = sign(1_000, 50).unwrap();
+    assert_eq!(
+        (
+            empty.record.block_sequence,
+            empty.record.event_count,
+            empty.record.judge_list_count
+        ),
+        (0, 0, 0)
+    );
+    // Nothing moved: no new head, however much later it is asked for.
+    assert!(sign(1_001, 60).is_none());
+    assert!(sign(1_050, 5_000).is_none());
+
+    // An order is accepted and appealed: one block, one event.
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let appealed = sign(1_060, appealed_at + 10).unwrap();
+    assert_eq!(
+        (appealed.record.block_sequence, appealed.record.event_count),
+        (1, 1)
+    );
+    assert_eq!(heads_conflict(&empty, &appealed), Ok(None));
+
+    // The appeal is seen and the judge list is fixed: the head commits to it
+    // at the height it was fixed, before any draw block exists.
+    store
+        .open_due_judging(CHAIN, 1_060, [1; 32], appealed_at + 20)
+        .unwrap();
+    let listed = sign(1_060, appealed_at + 30).unwrap();
+    let (_, rounds) = store
+        .judging_candidates(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.record.judge_list_count, 1);
+    assert_eq!(listed.record.chain_height, 1_060);
+    assert_eq!(
+        listed.record.judge_lists_commitment,
+        judge_lists_commitment(&[JudgeListV1 {
+            order_id: [61; 32],
+            round: 1,
+            candidates: rounds[0].1.clone(),
+        }])
+    );
+    assert_eq!(heads_conflict(&appealed, &listed), Ok(None));
+    // Drawing the judges adds no block, event or list: no new head.
+    store
+        .open_due_judging(CHAIN, 1_061, [2; 32], appealed_at + 40)
+        .unwrap();
+    assert!(sign(1_061, appealed_at + 50).is_none());
+
+    let (latest, countersigned) = store.ledger_head(pool_id).unwrap().unwrap();
+    assert_eq!(latest.head, listed);
+    assert!(latest.countersignatures.is_empty() && countersigned.is_none());
+
+    // A key holder countersigns with the operator key of its seat.
+    let listed_hash = listed.head_hash().unwrap();
+    let submit = |head_hash: [u8; 32], witness: ([u8; 32], [u8; 64])| {
+        store.submit_head_countersignature(
+            pool_id,
+            head_hash,
+            witness.0,
+            witness.1,
+            appealed_at + 60,
+        )
+    };
+    let held = submit(listed_hash, listed.countersign(&secret(31)).unwrap()).unwrap();
+    assert_eq!(held.countersignatures.len(), 1);
+    // Sent twice it is still one countersignature.
+    let held = submit(listed_hash, listed.countersign(&secret(31)).unwrap()).unwrap();
+    assert_eq!(held.countersignatures.len(), 1);
+    // Refused: a registered payer, the pool's own provider, a signature
+    // made over another head, and a head the service never signed.
+    for outsider in [52, 10] {
+        assert!(matches!(
+            submit(listed_hash, listed.countersign(&secret(outsider)).unwrap()),
+            Err(SequencerStoreError::InvalidHeadCountersignature)
+        ));
+    }
+    assert!(matches!(
+        submit(listed_hash, appealed.countersign(&secret(32)).unwrap()),
+        Err(SequencerStoreError::InvalidHeadCountersignature)
+    ));
+    assert!(matches!(
+        submit([9; 32], listed.countersign(&secret(32)).unwrap()),
+        Err(SequencerStoreError::UnknownLedgerHead)
+    ));
+    // An earlier head can still be countersigned by a key holder that is
+    // catching up.
+    submit(
+        appealed.head_hash().unwrap(),
+        appealed.countersign(&secret(33)).unwrap(),
+    )
+    .unwrap();
+    let held = submit(listed_hash, listed.countersign(&secret(32)).unwrap()).unwrap();
+    assert_eq!(held.countersignatures.len(), 2);
+
+    // The record moves on. The newest head has no countersignature yet; the
+    // last countersigned one is still shown beside it.
+    fixture.open_order(pool_id, 62, appealed_at + 100);
+    let moved = sign(1_070, appealed_at + 200).unwrap();
+    assert_eq!(moved.record.block_sequence, 2);
+    let (latest, countersigned) = store.ledger_head(pool_id).unwrap().unwrap();
+    assert_eq!(latest.head, moved);
+    assert!(latest.countersignatures.is_empty());
+    let countersigned = countersigned.unwrap();
+    assert_eq!(countersigned.head, listed);
+    assert_eq!(countersigned.countersignatures.len(), 2);
+    assert!(
+        fixture
+            .store
+            .pools_with_a_record()
+            .unwrap()
+            .contains(&pool_id)
+    );
+}

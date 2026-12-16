@@ -73,6 +73,7 @@ use absl_protocol::{
     },
     invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
     judge_vote::{JudgeOutcome, JudgeVoteV1, SignedJudgeVoteV1},
+    ledger_head::SignedLedgerHeadV1,
     operator_request::{OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request},
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
@@ -292,7 +293,7 @@ fn check(condition: bool, what: &str) -> Step<()> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/18] {title}");
+    println!("\n[{number:>2}/19] {title}");
 }
 
 /// 1000000 as "1,000,000".
@@ -1004,6 +1005,46 @@ fn run() -> Step<()> {
         )
     })?;
     check(true, "the daemon committed a block that accepts the order")?;
+    // The first key holder checks the record, countersigns the sequencer's
+    // signed head and keeps it.
+    let witness = |operator: &str, state: &Path| {
+        Command::new(&abslctl_binary)
+            .args(["witness-head", "--pool", &pool_hex, "--sequencer-key"])
+            .arg(hex(&sequencer_key))
+            .arg("--state")
+            .arg(state)
+            .args(["--daemon", &bind])
+            .env(
+                "ABSL_WITNESS_KEY_HEX",
+                hex(&keys.secret(operator).secret_bytes()),
+            )
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
+    };
+    let kept_head = |n: usize| work_dir.join(format!("absl-daemon-run-{started}-head-{n}.json"));
+    api.wait_for(
+        &format!("{pool_path}/head/signed"),
+        6 * DAEMON_TICK_SECONDS,
+        |code, head| code == 200 && head["block_sequence"] == 1,
+    )
+    .ok_or_else(|| {
+        format!(
+            "the daemon signed no head for the block; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    let first_witness = witness(&operators[0], &kept_head(1))?;
+    if !first_witness.status.success() {
+        return Err(format!(
+            "abslctl witness-head failed: {}",
+            String::from_utf8_lossy(&first_witness.stderr).trim()
+        ));
+    }
+    let early_head = std::fs::read_to_string(kept_head(1)).map_err(fail("kept head"))?;
+    check(
+        true,
+        "the daemon signed a head for the block; a key holder checked the record, countersigned the head and keeps it",
+    )?;
 
     // ------------------------------------------------------------------
     step(
@@ -1972,12 +2013,104 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         18,
+        "Key holders countersign the latest head; two heads that cannot both be true are a proof",
+    );
+    // Let the daemon sign a head for the record as it stands now.
+    std::thread::sleep(Duration::from_secs(2 * DAEMON_TICK_SECONDS + 2));
+    let (_, events_now) = api.get(&format!("{pool_path}/events"))?;
+    let event_count = events_now["events"].as_array().map_or(0, Vec::len);
+    let latest = api
+        .wait_for(
+            &format!("{pool_path}/head/signed"),
+            6 * DAEMON_TICK_SECONDS,
+            |code, head| code == 200 && head["event_count"] == event_count,
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon signed no head for the latest events; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    check(
+        latest["countersignatures"].as_array().map(Vec::len) == Some(0)
+            && latest["last_countersigned"]["block_sequence"] == 1,
+        "the record has moved on: the newest head has no countersignature yet, the early one still does",
+    )?;
+    // The first key holder again: the record must contain the head it kept.
+    let again = witness(&operators[0], &kept_head(1))?;
+    for line in String::from_utf8_lossy(&again.stdout).lines() {
+        println!("        | {line}");
+    }
+    let second = witness(&operators[1], &kept_head(2))?;
+    if !again.status.success() || !second.status.success() {
+        return Err(format!(
+            "abslctl witness-head failed: {} {}",
+            String::from_utf8_lossy(&again.stderr).trim(),
+            String::from_utf8_lossy(&second.stderr).trim()
+        ));
+    }
+    let (_, witnessed) = api.get(&format!("{pool_path}/head/signed"))?;
+    check(
+        witnessed["countersignatures"].as_array().map(Vec::len) == Some(2),
+        "two key holders checked the whole record against the heads they hold and countersigned the newest",
+    )?;
+    let stranger = witness("someone-else", &kept_head(9))?;
+    let (_, unchanged) = api.get(&format!("{pool_path}/head/signed"))?;
+    check(
+        !stranger.status.success()
+            && unchanged["countersignatures"].as_array().map(Vec::len) == Some(2),
+        "a key that holds no seat on the pool cannot add a countersignature",
+    )?;
+    // The run holds the sequencer key, so it can play a lying sequencer: a
+    // second head at the same block with another block hash.
+    let honest = SignedLedgerHeadV1::decode(&decode_hex(field(&witnessed, "head_hex")?)?)
+        .map_err(fail("signed head"))?;
+    let mut other = honest.record.clone();
+    other.block_hash = keys.bytes("another-record");
+    let forged = SignedLedgerHeadV1::sign(other, &sequencer).map_err(fail("forged head"))?;
+    let forged_file = work_dir.join(format!("absl-daemon-run-{started}-head-forged.txt"));
+    let early_file = work_dir.join(format!("absl-daemon-run-{started}-head-early.json"));
+    std::fs::write(
+        &forged_file,
+        hex(&forged.encode().map_err(fail("encode head"))?),
+    )
+    .map_err(fail("forged head file"))?;
+    std::fs::write(&early_file, &early_head).map_err(fail("early head file"))?;
+    let prove = |first: &Path, second: &Path| {
+        Command::new(&abslctl_binary)
+            .args(["prove-fault", "--sequencer-key"])
+            .arg(hex(&sequencer_key))
+            .arg("--first")
+            .arg(first)
+            .arg("--second")
+            .arg(second)
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
+    };
+    let proven = prove(&kept_head(1), &forged_file)?;
+    for line in String::from_utf8_lossy(&proven.stdout).lines() {
+        println!("        | {line}");
+    }
+    check(
+        proven.status.success(),
+        "the head a key holder kept and a second head signed for another record prove the fault, with no service involved",
+    )?;
+    check(
+        !prove(&early_file, &kept_head(1))?.status.success(),
+        "two honest heads, one early and one late, prove nothing: the later extends the earlier",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        19,
         "Anyone can check the record: abslctl check-pool, with no key and no trust in the daemon",
     );
     let check_with = |key: &[u8; 32]| {
         Command::new(&abslctl_binary)
             .args(["check-pool", "--pool", &pool_hex, "--sequencer-key"])
             .arg(hex(key))
+            .arg("--kept-head")
+            .arg(kept_head(1))
             .args(["--daemon", &bind])
             .output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
@@ -2006,6 +2139,7 @@ fn run() -> Step<()> {
             format!("{pool_path}/registration"),
             format!("{pool_path}/committee"),
             format!("{pool_path}/head"),
+            format!("{pool_path}/head/signed"),
             format!("{pool_path}/events"),
             format!("{pool_path}/status"),
             format!("{order_path}/judging"),
@@ -2026,6 +2160,7 @@ fn run() -> Step<()> {
             "sequencer_key": hex(&sequencer_key),
             "test_only_sequencer_secret_hex": hex(&sequencer.secret_bytes()),
             "order_id": hex(&order_id),
+            "early_kept_head": serde_json::from_str::<Value>(&early_head).map_err(fail("kept head"))?,
             "responses": responses,
         });
         std::fs::write(

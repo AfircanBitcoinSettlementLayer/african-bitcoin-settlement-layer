@@ -21,7 +21,7 @@ use absl_adapters::{
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
         FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RefundSigning,
-        RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason,
+        RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason, WitnessedHead,
     },
 };
 use absl_protocol::{
@@ -643,6 +643,34 @@ fn advance_judging(
 /// Once a refund confirms, the pool's registered collateral output is spent.
 /// The collateral monitor then halts the pool until its successor output is
 /// registered; that is deliberate and is not undone here.
+/// Sign a new head for every pool whose record has moved. Returns how many
+/// heads were signed.
+fn advance_heads(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    signing_key: &SecretKey,
+) -> Result<usize, &'static str> {
+    let pools = store
+        .pools_with_a_record()
+        .map_err(|_| "pools_not_listed")?;
+    if pools.is_empty() {
+        return Ok(0);
+    }
+    let (tip_height, _) = verifier.agreed_tip().map_err(|error| error.reason_code())?;
+    let now = unix_time();
+    let mut signed = 0;
+    for pool in pools {
+        if store
+            .advance_ledger_head(pool, tip_height, now, signing_key)
+            .map_err(|_| "ledger_head_not_signed")?
+            .is_some()
+        {
+            signed += 1;
+        }
+    }
+    Ok(signed)
+}
+
 fn advance_refunds(
     verifier: &BitcoinCoreQuorumVerifier,
     store: &SqliteSequencerStore,
@@ -1012,6 +1040,22 @@ async fn revalidation_worker(
                 Err(_) => eprintln!("refund tick task failed"),
             }
         }
+        {
+            // After the judging and refund runs, so a judge list fixed this
+            // turn is in a head signed at the same height.
+            let verifier_for_heads = verifier.clone();
+            let store_for_heads = store.clone();
+            let key_for_heads = signing_key.clone();
+            match tokio::task::spawn_blocking(move || {
+                advance_heads(&verifier_for_heads, &store_for_heads, &key_for_heads)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(reason)) => eprintln!("ledger head tick failed: {reason}"),
+                Err(_) => eprintln!("ledger head tick task failed"),
+            }
+        }
         if !requests.is_empty() {
             let verifier_for_successions = verifier.clone();
             let store_for_successions = store.clone();
@@ -1176,6 +1220,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/pools/{pool_id}/events", get(pool_events))
         .route("/v1/pools/{pool_id}/head", get(pool_head))
+        .route("/v1/pools/{pool_id}/head/signed", get(pool_signed_head))
+        .route(
+            "/v1/pools/{pool_id}/head/countersignatures",
+            post(submit_head_countersignature),
+        )
         .route("/v1/pools/{pool_id}/blocks/{sequence}", get(get_block))
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/block",
@@ -2044,6 +2093,78 @@ async fn pool_head(
     )))
 }
 
+fn witnessed_head_json(witnessed: &WitnessedHead) -> Result<serde_json::Value, ApiError> {
+    let head = &witnessed.head;
+    let record = &head.record;
+    Ok(json!({
+        "head_hex": encode_hex(&head.encode().map_err(|_| bad_request())?),
+        "head_hash": encode_hex(&head.head_hash().map_err(|_| bad_request())?),
+        "block_sequence": record.block_sequence,
+        "event_count": record.event_count,
+        "judge_list_count": record.judge_list_count,
+        "chain_height": record.chain_height,
+        "issued_at": record.issued_at,
+        "countersignatures": witnessed
+            .countersignatures
+            .iter()
+            .map(|(key, signature)| json!({
+                "witness_key_hex": encode_hex(key),
+                "signature_hex": encode_hex(signature),
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// The pool's latest sequencer-signed head with the key holders'
+/// countersignatures on it, and the latest head any key holder has
+/// countersigned.
+async fn pool_signed_head(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let (latest, countersigned) = state
+        .store
+        .ledger_head(pool)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no head has been signed for this pool yet",
+        })?;
+    let mut answer = witnessed_head_json(&latest)?;
+    answer["last_countersigned"] = match &countersigned {
+        Some(head) => witnessed_head_json(head)?,
+        None => serde_json::Value::Null,
+    };
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadCountersignatureBody {
+    head_hash_hex: String,
+    witness_key_hex: String,
+    signature_hex: String,
+}
+
+/// A key holder sends its countersignature on one of the pool's signed
+/// heads. The signature is the proof; no other authentication is used.
+async fn submit_head_countersignature(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<HeadCountersignatureBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let head_hash = decode_fixed::<32>(&body.head_hash_hex).map_err(|()| bad_request())?;
+    let witness_key = decode_fixed::<32>(&body.witness_key_hex).map_err(|()| bad_request())?;
+    let signature = decode_fixed::<64>(&body.signature_hex).map_err(|()| bad_request())?;
+    let witnessed = state
+        .store
+        .submit_head_countersignature(pool, head_hash, witness_key, signature, unix_time())
+        .map_err(map_store_error)?;
+    Ok((StatusCode::ACCEPTED, Json(witnessed_head_json(&witnessed)?)))
+}
+
 async fn get_block(
     State(state): State<AppState>,
     Path((pool_hex, sequence)): Path<(String, u64)>,
@@ -2553,6 +2674,14 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::TopUpWaitsForRefund => ApiError {
             code: StatusCode::CONFLICT,
             message: "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
+        },
+        SequencerStoreError::UnknownLedgerHead => ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "the pool has no signed head with this hash",
+        },
+        SequencerStoreError::InvalidHeadCountersignature => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "the countersignature is not one of this pool's key holders' over this head",
         },
         SequencerStoreError::TopUpNotOpen => ApiError {
             code: StatusCode::CONFLICT,

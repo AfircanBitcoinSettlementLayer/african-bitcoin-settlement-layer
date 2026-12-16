@@ -12,6 +12,7 @@ pub mod fiat_offer;
 pub mod invoice_binding;
 pub mod judge_vote;
 pub mod keys;
+pub mod ledger_head;
 pub mod operator_request;
 pub mod order_intent;
 pub mod payer_block;

@@ -13,7 +13,8 @@ use absl_protocol::{
     judge_vote::{JudgeOutcome, SignedJudgeDecisionV1},
     pool_block::SignedPoolBlockV1,
 };
-use abslctl::check::{Report, Source, check_pool};
+use absl_protocol::{ledger_head::SignedLedgerHeadV1, pool_lifecycle::SignedPoolLifecycleEventV1};
+use abslctl::check::{Report, Source, check_pool, check_pool_against};
 use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde_json::{Value, json};
 
@@ -403,5 +404,166 @@ fn a_list_that_names_a_key_holder_or_the_provider_is_rejected() {
         record
             .finding()
             .contains("names a key holder or the provider")
+    );
+}
+
+/// The signed head the stage-two record was saved with, and the earlier
+/// head a key holder kept from the start of that run.
+fn stage_two_heads(record: &Recorded) -> (SignedLedgerHeadV1, SignedLedgerHeadV1) {
+    let fixture: Value = serde_json::from_str(STAGE_TWO).unwrap();
+    let decode = |text: &Value| SignedLedgerHeadV1::decode(&unhex(text.as_str().unwrap())).unwrap();
+    (
+        decode(&record.responses[&record.path("head/signed")].1["head_hex"]),
+        decode(&fixture["early_kept_head"]["head_hex"]),
+    )
+}
+
+#[test]
+fn the_record_is_tied_to_a_head_that_key_holders_countersigned() {
+    let record = Recorded::load_from(STAGE_TWO);
+    let report = record.check().unwrap();
+    assert_eq!((report.head_countersigned_by, report.key_holders), (2, 5));
+    let (latest, early) = stage_two_heads(&record);
+    assert_eq!(report.head, Some(latest.clone()));
+    assert!(report.checked.iter().any(|line| line.starts_with("head:")));
+
+    // Heads kept outside the service, an early one and the latest, are both
+    // contained in the record.
+    let report = check_pool_against(
+        &record,
+        record.pool_id,
+        record.sequencer_key(),
+        &[early, latest],
+    )
+    .unwrap();
+    assert_eq!(
+        report
+            .checked
+            .iter()
+            .filter(|line| line.starts_with("kept head"))
+            .count(),
+        2
+    );
+
+    // A record with no published head still passes, and says what is missing.
+    let report = Recorded::load().check().unwrap();
+    assert!(report.head.is_none());
+    assert!(
+        report
+            .not_checked
+            .iter()
+            .any(|line| line.contains("no signed head is published"))
+    );
+}
+
+#[test]
+fn a_record_that_lost_its_newest_event_does_not_contain_its_own_signed_head() {
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let path = record.path("events");
+    record.change(&path, |events| {
+        events["events"].as_array_mut().unwrap().pop();
+    });
+    assert!(
+        record
+            .finding()
+            .contains("does not contain the head the service signed")
+    );
+}
+
+#[test]
+fn a_sequencer_that_hides_entries_is_caught_by_the_head_a_key_holder_kept() {
+    let honest = Recorded::load_from(STAGE_TWO);
+    let (kept, _) = stage_two_heads(&honest);
+
+    // The lying sequencer drops the newest event and signs a head for the
+    // shorter record. Shown alone, that record is sound.
+    let mut hiding = Recorded::load_from(STAGE_TWO);
+    let events_path = hiding.path("events");
+    hiding.change(&events_path, |events| {
+        events["events"].as_array_mut().unwrap().pop();
+    });
+    let events: Vec<Value> = hiding.responses[&events_path].1["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let last = SignedPoolLifecycleEventV1::decode(
+        &unhex(events.last().unwrap().as_str().unwrap()),
+        &hiding.sequencer_key(),
+    )
+    .unwrap();
+    let mut shorter = kept.record.clone();
+    shorter.event_count = events.len() as u64;
+    shorter.event_hash = last.event_hash().unwrap();
+    let shorter = SignedLedgerHeadV1::sign(shorter, &hiding.secret).unwrap();
+    let head_path = hiding.path("head/signed");
+    let shorter_hex = hex(&shorter.encode().unwrap());
+    hiding.change(&head_path, |head| {
+        *head = json!({
+            "head_hex": shorter_hex,
+            "countersignatures": [],
+            "last_countersigned": null,
+        });
+    });
+    hiding.check().unwrap();
+
+    // Checked against the head the key holder kept, it is caught.
+    let finding = check_pool_against(&hiding, hiding.pool_id, hiding.sequencer_key(), &[kept])
+        .expect_err("the hidden event must be found");
+    assert!(finding.contains("does not contain kept head 1"));
+    assert!(finding.contains("fewer events than the head"));
+}
+
+#[test]
+fn a_kept_head_for_another_record_is_not_contained_in_this_one() {
+    let record = Recorded::load_from(STAGE_TWO);
+    let (latest, _) = stage_two_heads(&record);
+    let mut other = latest.record.clone();
+    other.block_hash = [9; 32];
+    let other = SignedLedgerHeadV1::sign(other, &record.secret).unwrap();
+    let finding = check_pool_against(&record, record.pool_id, record.sequencer_key(), &[other])
+        .expect_err("a head of another record must be refused");
+    assert!(finding.contains("another block at the head's sequence"));
+    // A head signed by someone else proves nothing about this sequencer.
+    let stranger = SecretKey::from_slice(&[77; 32]).unwrap();
+    let mut theirs = latest.record.clone();
+    theirs.sequencer_key =
+        XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(&Secp256k1::new(), &stranger))
+            .0
+            .serialize();
+    let theirs = SignedLedgerHeadV1::sign(theirs, &stranger).unwrap();
+    let finding = check_pool_against(&record, record.pool_id, record.sequencer_key(), &[theirs])
+        .expect_err("a head under another key must be refused");
+    assert!(finding.contains("different sequencer key"));
+}
+
+#[test]
+fn a_countersignature_must_be_a_key_holders_own() {
+    let stranger = SecretKey::from_slice(&[77; 32]).unwrap();
+    let (latest, _) = stage_two_heads(&Recorded::load_from(STAGE_TWO));
+
+    // A valid signature, but by a key that holds no seat on the pool.
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let path = record.path("head/signed");
+    let (witness, signature) = latest.countersign(&stranger).unwrap();
+    record.change(&path, |head| {
+        head["countersignatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "witness_key_hex": hex(&witness),
+                "signature_hex": hex(&signature),
+            }));
+    });
+    assert!(record.finding().contains("holds no seat on this pool"));
+
+    // A key holder's name on a signature that is not its own.
+    let mut record = Recorded::load_from(STAGE_TWO);
+    record.change(&path, |head| {
+        flip(&mut head["countersignatures"][0]["signature_hex"], 3);
+    });
+    assert!(
+        record
+            .finding()
+            .contains("countersignature on the head is invalid")
     );
 }

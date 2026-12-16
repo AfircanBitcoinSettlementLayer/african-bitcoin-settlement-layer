@@ -26,6 +26,7 @@ use absl_protocol::{
     judge_vote::{
         JudgeDecisionV1, JudgeOutcome, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
     },
+    ledger_head::{JudgeListV1, SignedLedgerHeadV1, heads_conflict, judge_lists_commitment},
     pool_block::{PoolBlockDecision, SignedPoolBlockV1},
     pool_lifecycle::{
         PoolOrderActionKind, SignedPoolLifecycleEventV1, silent_provider_appeal_opens_at,
@@ -55,6 +56,12 @@ pub struct Report {
     pub appeals: u64,
     pub decisions: u64,
     pub votes: u64,
+    /// The pool's latest signed head, when one is published.
+    pub head: Option<SignedLedgerHeadV1>,
+    /// How many of the pool's key holders countersigned that head.
+    pub head_countersigned_by: u64,
+    /// How many key holders the pool has.
+    pub key_holders: u64,
 }
 
 type Finding<T> = Result<T, String>;
@@ -127,14 +134,33 @@ enum Stage {
 ///
 /// # Errors
 /// Returns the first thing found wrong, in plain words.
-#[allow(clippy::too_many_lines)]
 pub fn check_pool(
     source: &dyn Source,
     pool_id: [u8; 32],
     sequencer_key: [u8; 32],
 ) -> Finding<Report> {
+    check_pool_against(source, pool_id, sequencer_key, &[])
+}
+
+/// [`check_pool`], and also check the record against signed heads the caller
+/// holds from elsewhere, such as the head a key holder kept. A record that
+/// does not contain such a head is hiding entries or is another record.
+///
+/// # Errors
+/// Returns the first thing found wrong, in plain words.
+#[allow(clippy::too_many_lines)]
+pub fn check_pool_against(
+    source: &dyn Source,
+    pool_id: [u8; 32],
+    sequencer_key: [u8; 32],
+    kept_heads: &[SignedLedgerHeadV1],
+) -> Finding<Report> {
     let mut report = Report::default();
     let pool = format!("/v1/pools/{}", hex(&pool_id));
+    // The signed head is read first. The record is read after it, so an
+    // honest record always contains it, however fast the pool is moving.
+    let head_path = format!("{pool}/head/signed");
+    let (head_status, served_head) = source.get(&head_path)?;
 
     // ---- Registration -------------------------------------------------
     let registration = SignedPoolRegistrationV1::decode(&unhex(text(
@@ -721,11 +747,201 @@ pub fn check_pool(
         ));
     }
 
+    // ---- Signed heads ----------------------------------------------------
+    let mut lists: Vec<JudgeListV1> = Vec::new();
+    for (order_id, stage_now) in &stages {
+        if !matches!(stage_now, Stage::Appealed | Stage::ReleasedAfterAppeal) {
+            continue;
+        }
+        let path = format!("{pool}/orders/{}/judging/candidates", hex(order_id));
+        let (status, listed) = source.get(&path)?;
+        if status == 404 {
+            continue;
+        }
+        if status != 200 {
+            return Err(format!("GET {path} answered HTTP {status}"));
+        }
+        for entry in listed
+            .get("rounds")
+            .and_then(Value::as_array)
+            .ok_or("the candidates answer has no rounds")?
+        {
+            lists.push(JudgeListV1 {
+                order_id: *order_id,
+                round: entry
+                    .get("round")
+                    .and_then(Value::as_u64)
+                    .and_then(|round| u8::try_from(round).ok())
+                    .ok_or("a candidates round has no number")?,
+                candidates: entry
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .ok_or("a candidates round has no list")?
+                    .iter()
+                    .map(|key| fixed32(key.as_str().ok_or("a candidate is not text")?))
+                    .collect::<Finding<Vec<_>>>()?,
+            });
+        }
+    }
+    // A head is contained in the record when the record has, at the head's
+    // position, exactly what the head names. The record may have moved on.
+    let contains = |head: &SignedLedgerHeadV1, whose: &str| -> Finding<()> {
+        head.verify()
+            .map_err(|_| format!("{whose}: the signature is invalid"))?;
+        let at = &head.record;
+        if at.sequencer_key != sequencer_key {
+            return Err(format!("{whose} is signed by a different sequencer key"));
+        }
+        if at.pool_id != pool_id || at.chain_genesis_hash != registered.chain_genesis_hash {
+            return Err(format!("{whose} is for another pool or chain"));
+        }
+        let missing = |what: &str| {
+            format!(
+                "the record shown does not contain {whose}: {what}. The sequencer is hiding entries or showing another record"
+            )
+        };
+        let block_hash = match usize::try_from(at.block_sequence) {
+            Ok(0) => blocks.first().map(|block| block.block.previous_block_hash),
+            Ok(sequence) => Some(
+                blocks
+                    .get(sequence - 1)
+                    .ok_or_else(|| missing("it has fewer blocks than the head"))?
+                    .block
+                    .block_hash()
+                    .map_err(|_| "a block cannot be hashed".to_owned())?,
+            ),
+            Err(_) => return Err(missing("it has fewer blocks than the head")),
+        };
+        if block_hash.is_some_and(|hash| hash != at.block_hash) {
+            return Err(missing("it has another block at the head's sequence"));
+        }
+        if at.event_count > 0 {
+            let event = usize::try_from(at.event_count)
+                .ok()
+                .and_then(|count| events.get(count - 1))
+                .ok_or_else(|| missing("it has fewer events than the head"))?;
+            if event
+                .event_hash()
+                .map_err(|_| "an event cannot be hashed".to_owned())?
+                != at.event_hash
+            {
+                return Err(missing("it has another event at the head's position"));
+            }
+        }
+        let listed = lists.len() as u64;
+        if at.judge_list_count > listed {
+            return Err(missing("it has fewer judge lists than the head"));
+        }
+        if at.judge_list_count == listed
+            && judge_lists_commitment(&lists) != at.judge_lists_commitment
+        {
+            return Err(missing(
+                "its judge lists are not the ones the head commits to",
+            ));
+        }
+        Ok(())
+    };
+    // Count the key holders whose countersignature on a head is valid.
+    let countersigned = |head: &SignedLedgerHeadV1, view: &Value| -> Finding<u64> {
+        let mut witnesses = BTreeSet::new();
+        for entry in view
+            .get("countersignatures")
+            .and_then(Value::as_array)
+            .ok_or("the head answer has no countersignatures list")?
+        {
+            let witness = fixed32(text(entry, "witness_key_hex")?)?;
+            let signature: [u8; 64] = unhex(text(entry, "signature_hex")?)?
+                .try_into()
+                .map_err(|_| "a countersignature is not 64 bytes".to_owned())?;
+            if !seat_operators.contains(&witness) {
+                return Err(
+                    "a head is countersigned by a key that holds no seat on this pool".to_owned(),
+                );
+            }
+            head.verify_countersignature(&witness, &signature)
+                .map_err(|_| "a countersignature on the head is invalid".to_owned())?;
+            witnesses.insert(witness);
+        }
+        Ok(witnesses.len() as u64)
+    };
+    let describe = |head: &SignedLedgerHeadV1| {
+        format!(
+            "block {}, event {}, {} judge list(s), signed at Bitcoin height {}",
+            head.record.block_sequence,
+            head.record.event_count,
+            head.record.judge_list_count,
+            head.record.chain_height
+        )
+    };
+    report.key_holders = seat_operators.len() as u64;
+    let (status, served) = (head_status, served_head);
+    let mut served_heads: Vec<SignedLedgerHeadV1> = Vec::new();
+    if status == 200 {
+        let decode = |view: &Value| -> Finding<SignedLedgerHeadV1> {
+            SignedLedgerHeadV1::decode(&unhex(text(view, "head_hex")?)?)
+                .map_err(|_| "the signed head is not a valid record".to_owned())
+        };
+        let latest = decode(&served)?;
+        contains(&latest, "the head the service signed")?;
+        let by = countersigned(&latest, &served)?;
+        report.checked.push(format!(
+            "head: the sequencer signed {}; the record contains it; countersigned by {by} of {} key holders",
+            describe(&latest),
+            report.key_holders
+        ));
+        report.head_countersigned_by = by;
+        if let Some(view) = served
+            .get("last_countersigned")
+            .filter(|view| !view.is_null())
+        {
+            let witnessed = decode(view)?;
+            if witnessed != latest {
+                contains(&witnessed, "the last countersigned head")?;
+                let by = countersigned(&witnessed, view)?;
+                report.checked.push(format!(
+                    "head: the last one key holders countersigned is {}, by {by} of {}; the record contains it",
+                    describe(&witnessed),
+                    report.key_holders
+                ));
+                served_heads.push(witnessed);
+            }
+        }
+        served_heads.push(latest.clone());
+        report.head = Some(latest);
+    } else if status != 404 {
+        return Err(format!("GET {head_path} answered HTTP {status}"));
+    }
+    for (number, kept) in kept_heads.iter().enumerate() {
+        let whose = format!("kept head {}", number + 1);
+        contains(kept, &whose)?;
+        for served in &served_heads {
+            if let Some(fault) = heads_conflict(kept, served)
+                .map_err(|_| format!("{whose}: the signature is invalid"))?
+            {
+                return Err(format!(
+                    "{whose} and the head the service shows now cannot both be true ({fault:?}): the two signed heads are a proof that the sequencer showed two records"
+                ));
+            }
+        }
+        report.checked.push(format!(
+            "kept head {}: the record contains the head you hold ({})",
+            number + 1,
+            describe(kept)
+        ));
+    }
+
     // ---- What this cannot establish -------------------------------------
-    report.not_checked.push(
-        "that the record is complete and is the one others were shown: a sequencer could hide the newest entries or show two versions"
-            .to_owned(),
-    );
+    if report.head.is_none() && kept_heads.is_empty() {
+        report.not_checked.push(
+            "that the record is complete and is the one others were shown: a sequencer could hide the newest entries or show two versions, and no signed head is published to hold it to"
+                .to_owned(),
+        );
+    } else {
+        report.not_checked.push(
+            "that the record is complete past the heads checked here: entries added after a head and then hidden do not show. Ask a key holder for the head it holds and check against it with --kept-head"
+                .to_owned(),
+        );
+    }
     report.not_checked.push(
         "anything on Bitcoin: that the collateral exists, that the seats' keys are the keys in its script, that a draw value is a real block"
             .to_owned(),

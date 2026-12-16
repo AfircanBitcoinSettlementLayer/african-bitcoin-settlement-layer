@@ -148,6 +148,17 @@ Outside judges (stages two and three), a second vote, combined refunds, a
 top-up, fee bumping, a reorganization, a silent provider (the 46-minute path
 has only run with a simulated clock), and independently run nodes.
 
+## Signed heads in the run
+
+After the first block a key holder runs `abslctl witness-head`: it replays the
+record, countersigns the daemon's signed head and keeps it. Near the end two
+key holders countersign the newest head, each after checking the record still
+contains the head it kept; a key with no seat is refused. The run then plays a
+lying sequencer once, signing a second head for another record, and
+`abslctl prove-fault` proves the fault from the two heads alone. The last step
+runs `abslctl check-pool --kept-head` against the key holder's kept head. The
+run has nineteen steps.
+
 ## The same run at stage two
 
 ```

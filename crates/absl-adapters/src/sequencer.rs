@@ -165,6 +165,22 @@ CREATE TABLE IF NOT EXISTS sequencer_judge_draw_members (
     answered_at INTEGER CHECK(answered_at IS NULL OR answered_at > 0),
     PRIMARY KEY (pool_id, order_id, round, judge_key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_ledger_heads (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    number INTEGER NOT NULL CHECK(number > 0),
+    head_hash BLOB NOT NULL CHECK(length(head_hash) = 32),
+    encoded BLOB NOT NULL,
+    PRIMARY KEY (pool_id, number),
+    UNIQUE (pool_id, head_hash)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_head_countersignatures (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    head_hash BLOB NOT NULL CHECK(length(head_hash) = 32),
+    witness_key BLOB NOT NULL CHECK(length(witness_key) = 32),
+    signature BLOB NOT NULL CHECK(length(signature) = 64),
+    received_at INTEGER NOT NULL CHECK(received_at > 0),
+    PRIMARY KEY (pool_id, head_hash, witness_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_judge_candidates (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -400,6 +416,11 @@ pub enum SequencerStoreError {
     PoolBelowFloor,
     /// The pool already has a top-up out for signing.
     TopUpAlreadyOpen,
+    /// The pool has no signed head with this hash.
+    UnknownLedgerHead,
+    /// The countersignature is not a key holder's of this pool over this
+    /// head.
+    InvalidHeadCountersignature,
     /// A refund is to be paid from this collateral first; a top-up can be
     /// asked for once it is paid.
     TopUpWaitsForRefund,
@@ -562,6 +583,10 @@ impl std::fmt::Display for SequencerStoreError {
                 "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
             ),
             Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
+            Self::UnknownLedgerHead => f.write_str("the pool has no signed head with this hash"),
+            Self::InvalidHeadCountersignature => f.write_str(
+                "the countersignature is not one of this pool's key holders' over this head",
+            ),
             Self::InvalidTopUpSignature => f.write_str(
                 "the signature is not one of the pool's committee keys' over the top-up transaction",
             ),
@@ -5639,6 +5664,8 @@ fn accepted_block_committed_at(
     Ok(accepted.then_some(block.block.committed_at))
 }
 
+mod heads;
+pub use heads::WitnessedHead;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
 

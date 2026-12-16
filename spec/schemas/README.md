@@ -14,6 +14,7 @@
 - [`refund-payout-v1.md`](refund-payout-v1.md): what follows a decision: closing the order on no refund, the second vote and binding rule, the refund transaction and its signing.
 - [`pool-succession-v1.md`](pool-succession-v1.md): how the collateral left after a refund is registered as the pool, what happens to open orders, and the top-up.
 - [`fee-gauge-v1.md`](fee-gauge-v1.md): draft fee-reserve gauge: payout size model, feerate reading, and the admission rule.
+- [`ledger-head-v1.md`](ledger-head-v1.md): draft sequencer-signed ledger head, the key holders' countersignature, and when two heads prove the sequencer showed two records.
 - [`payer-block-v1.md`](payer-block-v1.md): draft provider-signed payer block, the per-payer limit, and the public pool status route.
 - [`relay-access-v1.md`](relay-access-v1.md): draft signed access record and the sequencer's private order relay routes (intent, invoice package, fiat offer, acceptance).
 - [`payer-registration-v1.md`](payer-registration-v1.md): draft registration for the single payer role; required before any order intent is queued.

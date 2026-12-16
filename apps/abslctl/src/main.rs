@@ -7,6 +7,11 @@
 //!                       [--daemon <host:port>]
 //! ```
 //!
+//! abslctl witness-head  --pool <pool id> --sequencer-key <public key>
+//!                       --state <file> [--daemon <host:port>]
+//! abslctl prove-fault   --sequencer-key <public key> --first <file>
+//!                       --second <file>
+//!
 //! `check-pool` needs no key and no trust in the service: it replays the
 //! pool's public record and checks it against the sequencer's public key.
 //!
@@ -23,10 +28,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use absl_protocol::operator_request::{
-    OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request,
+use absl_protocol::{
+    ledger_head::{SignedLedgerHeadV1, heads_conflict},
+    operator_request::{OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request},
 };
-use abslctl::check::{Source, check_pool};
+use abslctl::check::{Source, check_pool_against};
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
 
@@ -50,7 +56,7 @@ abslctl: operator commands for a running absl-sequencerd
   The sequencer key is read from ABSL_SEQUENCER_KEY_HEX.
 
   abslctl check-pool --pool <pool id> --sequencer-key <public key>
-                     [--daemon <host:port>]
+                     [--kept-head <file>] [--daemon <host:port>]
 
     Replays the pool's public record and checks it without trusting the
     service: every block, order event, vote and decision. Anyone can run it.
@@ -58,6 +64,24 @@ abslctl: operator commands for a running absl-sequencerd
     --pool           The pool's ID, 64 hex characters.
     --sequencer-key  The sequencer's public key, 64 hex characters. Get it
                      from somewhere other than the service you are checking.
+    --kept-head      A signed head held outside the service, such as a key
+                     holder's --state file. The record must contain it, or
+                     the service is hiding entries or showing another record.
+
+  abslctl witness-head --pool <pool id> --sequencer-key <public key>
+                       --state <file> [--daemon <host:port>]
+
+    For a key holder of the pool. Replays the record, checks that it contains
+    the head kept in --state from last time, countersigns the service's
+    latest signed head, sends the countersignature and keeps the head in
+    --state. It signs nothing if anything is wrong. The key holder's
+    operator key is read from ABSL_WITNESS_KEY_HEX.
+
+  abslctl prove-fault --sequencer-key <public key> --first <file>
+                      --second <file>
+
+    Checks whether two signed heads, each in a file as hex or as a --state
+    file, prove that the sequencer showed two records. Needs no service.
 ";
 
 fn main() -> ExitCode {
@@ -65,6 +89,8 @@ fn main() -> ExitCode {
     let result = match arguments.first().map(String::as_str) {
         Some("register-pool") => register_pool(&arguments[1..]),
         Some("check-pool") => check_pool_command(&arguments[1..]),
+        Some("witness-head") => witness_head_command(&arguments[1..]),
+        Some("prove-fault") => prove_fault_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -216,35 +242,53 @@ impl Source for Service {
     }
 }
 
-fn check_pool_command(arguments: &[String]) -> Result<(), String> {
-    let known = ["--pool", "--sequencer-key", "--daemon"];
-    if let Some(unknown) = arguments
+/// A 32-byte value given as 64 hex characters after `name`.
+fn key_flag(arguments: &[String], name: &str) -> Result<[u8; 32], String> {
+    flag(arguments, name)?
+        .ok_or_else(|| format!("{name} is required"))
+        .and_then(|value| {
+            decode_hex(value)
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or_else(|| format!("{name} must be 64 hex characters"))
+        })
+}
+
+fn refuse_unknown(arguments: &[String], known: &[&str]) -> Result<(), String> {
+    match arguments
         .iter()
         .find(|argument| argument.starts_with("--") && !known.contains(&argument.as_str()))
     {
-        return Err(format!("unknown option `{unknown}`\n\n{USAGE}"));
+        Some(unknown) => Err(format!("unknown option `{unknown}`\n\n{USAGE}")),
+        None => Ok(()),
     }
-    let key = |name: &str| -> Result<[u8; 32], String> {
-        flag(arguments, name)?
-            .ok_or_else(|| format!("{name} is required"))
-            .and_then(|value| {
-                decode_hex(value)
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .ok_or_else(|| format!("{name} must be 64 hex characters"))
-            })
-    };
-    let pool_id = key("--pool")?;
-    let sequencer_key = key("--sequencer-key")?;
-    let daemon = flag(arguments, "--daemon")?
+}
+
+fn daemon_flag(arguments: &[String]) -> Result<String, String> {
+    Ok(flag(arguments, "--daemon")?
         .map(str::to_owned)
         .or_else(|| std::env::var("ABSL_SEQUENCER_BIND").ok())
-        .unwrap_or_else(|| DEFAULT_DAEMON.to_owned());
+        .unwrap_or_else(|| DEFAULT_DAEMON.to_owned()))
+}
 
-    println!("Checking pool {}", hex(&pool_id));
-    println!("  service        {daemon}");
-    println!("  sequencer key  {}", hex(&sequencer_key));
-    let report = check_pool(&Service { daemon }, pool_id, sequencer_key)
-        .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
+/// A signed head read from a file: either the head as hex, or a key
+/// holder's state file, which holds it as `head_hex`.
+fn read_head(path: &str) -> Result<SignedLedgerHeadV1, String> {
+    let content =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    let text = match serde_json::from_str::<Value>(&content) {
+        Ok(state) => state
+            .get("head_hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{path} has no `head_hex`"))?
+            .to_owned(),
+        Err(_) => content.trim().to_owned(),
+    };
+    decode_hex(&text)
+        .and_then(|bytes| SignedLedgerHeadV1::decode(&bytes).ok())
+        .ok_or_else(|| format!("{path} does not hold a valid signed head"))
+}
+
+fn print_report(report: &abslctl::check::Report) {
     for line in &report.checked {
         println!("  ok: {line}");
     }
@@ -252,8 +296,154 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
     for line in &report.not_checked {
         println!("  - {line}");
     }
+}
+
+fn check_pool_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(
+        arguments,
+        &["--pool", "--sequencer-key", "--kept-head", "--daemon"],
+    )?;
+    let pool_id = key_flag(arguments, "--pool")?;
+    let sequencer_key = key_flag(arguments, "--sequencer-key")?;
+    let kept: Vec<SignedLedgerHeadV1> = match flag(arguments, "--kept-head")? {
+        Some(path) => vec![read_head(path)?],
+        None => Vec::new(),
+    };
+    let daemon = daemon_flag(arguments)?;
+
+    println!("Checking pool {}", hex(&pool_id));
+    println!("  service        {daemon}");
+    println!("  sequencer key  {}", hex(&sequencer_key));
+    let report = check_pool_against(&Service { daemon }, pool_id, sequencer_key, &kept)
+        .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
+    print_report(&report);
     println!("CHECK PASSED: the record shown is sound.");
     Ok(())
+}
+
+fn witness_head_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(
+        arguments,
+        &["--pool", "--sequencer-key", "--state", "--daemon"],
+    )?;
+    let pool_id = key_flag(arguments, "--pool")?;
+    let sequencer_key = key_flag(arguments, "--sequencer-key")?;
+    let state_path = flag(arguments, "--state")?.ok_or("--state is required")?;
+    let daemon = daemon_flag(arguments)?;
+    let secret = std::env::var("ABSL_WITNESS_KEY_HEX")
+        .ok()
+        .and_then(|text| decode_hex(text.trim()))
+        .and_then(|bytes| SecretKey::from_slice(&bytes).ok())
+        .ok_or("ABSL_WITNESS_KEY_HEX must hold the key holder's operator key, 64 hex characters")?;
+
+    let kept: Vec<SignedLedgerHeadV1> = if std::path::Path::new(state_path).exists() {
+        let head = read_head(state_path)?;
+        if head.record.pool_id != pool_id {
+            return Err(format!("{state_path} holds a head of another pool"));
+        }
+        vec![head]
+    } else {
+        Vec::new()
+    };
+    println!("Witnessing pool {}", hex(&pool_id));
+    println!("  service        {daemon}");
+    match kept.first() {
+        Some(head) => println!(
+            "  head kept      block {}, event {}",
+            head.record.block_sequence, head.record.event_count
+        ),
+        None => println!("  head kept      none yet: this is the first"),
+    }
+    let service = Service {
+        daemon: daemon.clone(),
+    };
+    let report = check_pool_against(&service, pool_id, sequencer_key, &kept)
+        .map_err(|finding| format!("NOT SIGNED: {finding}"))?;
+    for line in &report.checked {
+        println!("  ok: {line}");
+    }
+    let head = report
+        .head
+        .ok_or("NOT SIGNED: the service has not signed a head for this pool yet")?;
+    let (witness_key, signature) = head
+        .countersign(&secret)
+        .map_err(|_| "NOT SIGNED: this key cannot countersign the head".to_owned())?;
+    let head_hash = head.head_hash().map_err(|_| "the head cannot be hashed")?;
+    let head_hex = hex(&head.encode().map_err(|_| "the head cannot be encoded")?);
+    // Keep the head before sending anything: what was signed is never lost.
+    let state = json!({
+        "pool_id": hex(&pool_id),
+        "head_hex": head_hex,
+        "head_hash": hex(&head_hash),
+        "witness_key_hex": hex(&witness_key),
+        "signature_hex": hex(&signature),
+    });
+    let temporary = format!("{state_path}.new");
+    std::fs::write(
+        &temporary,
+        serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?,
+    )
+    .and_then(|()| std::fs::rename(&temporary, state_path))
+    .map_err(|error| format!("NOT SIGNED: cannot write {state_path}: {error}"))?;
+    let (status, answer) = post(
+        &daemon,
+        &format!("/v1/pools/{}/head/countersignatures", hex(&pool_id)),
+        &[],
+        &json!({
+            "head_hash_hex": hex(&head_hash),
+            "witness_key_hex": hex(&witness_key),
+            "signature_hex": hex(&signature),
+        })
+        .to_string(),
+    )?;
+    if status != 202 {
+        return Err(format!(
+            "the head is countersigned and kept in {state_path}, but the service refused the countersignature (HTTP {status}): {}",
+            answer["error"].as_str().unwrap_or("no reason given")
+        ));
+    }
+    println!(
+        "Countersigned: block {}, event {}, {} judge list(s).",
+        head.record.block_sequence, head.record.event_count, head.record.judge_list_count
+    );
+    println!(
+        "  held by        {} of this pool's key holders",
+        answer["countersignatures"].as_array().map_or(0, Vec::len)
+    );
+    println!("  kept in        {state_path}");
+    Ok(())
+}
+
+fn prove_fault_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--sequencer-key", "--first", "--second"])?;
+    let sequencer_key = key_flag(arguments, "--sequencer-key")?;
+    let first = read_head(flag(arguments, "--first")?.ok_or("--first is required")?)?;
+    let second = read_head(flag(arguments, "--second")?.ok_or("--second is required")?)?;
+    for (name, head) in [("first", &first), ("second", &second)] {
+        if head.record.sequencer_key != sequencer_key {
+            return Err(format!(
+                "NO PROOF: the {name} head is not signed by this sequencer key"
+            ));
+        }
+        println!(
+            "  {name:<6} head: pool {}, block {}, event {}, {} judge list(s)",
+            hex(&head.record.pool_id[..6]),
+            head.record.block_sequence,
+            head.record.event_count,
+            head.record.judge_list_count
+        );
+    }
+    match heads_conflict(&first, &second).map_err(|_| "NO PROOF: a head's signature is invalid")? {
+        Some(fault) => {
+            println!(
+                "FAULT PROVEN ({fault:?}): this sequencer key signed two heads for one pool that cannot both be true."
+            );
+            Ok(())
+        }
+        None => {
+            Err("NO PROOF: the two heads can both be true, or are for different pools".to_owned())
+        }
+    }
 }
 
 /// One HTTP POST with a JSON body; returns the status and the JSON answer.
