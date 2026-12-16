@@ -2922,3 +2922,344 @@ fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
     assert_eq!(third_tx.input[0].previous_output.vout, 2);
     assert_eq!(third.batch_orders, vec![(pool_id, [63; 32])]);
 }
+
+/// A stage-two pool whose first refund (order 61) is paid and whose leftover
+/// collateral is registered as the short pool, with order 62 appealed and
+/// still to be decided, and a top-up of the short pool out for signing.
+struct ShortPoolWithTopUp {
+    fixture: Fixture,
+    /// The pool the orders were opened in. It is retired.
+    first_pool: [u8; 32],
+    /// The collateral the short pool holds: output 1 of the first refund.
+    leftover: PoolCollateralRequest,
+    first_refund_txid: [u8; 32],
+    script: Vec<u8>,
+    top_up: absl_adapters::sequencer::TopUpSigning,
+    /// A time after everything above.
+    now: u64,
+}
+
+fn short_pool_with_top_up(name: &str) -> ShortPoolWithTopUp {
+    use absl_adapters::sequencer::{SuccessionReason, TopUpFunding};
+    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+    let (fixture, first_pool) = stage_two(name);
+    fixture.appealed_order(first_pool, 61, 100);
+    let appealed_at = fixture.appealed_order(first_pool, 62, 300);
+    let (collateral, script) = request(5);
+    let now = appealed_at + 100;
+    let refund = fixture.pay_refund(first_pool, 61, 100, &collateral, now);
+    let refund_tx: Transaction = deserialize(&refund).unwrap();
+    let leftover = successor_of(&collateral, &refund, 1);
+    fixture
+        .store
+        .register_successor_pool(
+            first_pool,
+            &leftover,
+            &refund,
+            SuccessionReason::RefundPaid,
+            0,
+            now + 40,
+            &fixture.verifier(1_979_000, script.clone()),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    let top_up = fixture
+        .store
+        .open_top_up(
+            &leftover,
+            &[TopUpFunding {
+                outpoint: PoolOutPointV1 {
+                    txid: [77; 32],
+                    vout: 0,
+                },
+                value_sats: 100_000,
+                script_pubkey: refund_script(),
+            }],
+            2_000_000,
+            Some(refund_script()),
+            5_000,
+            546,
+            now + 100,
+        )
+        .unwrap();
+    ShortPoolWithTopUp {
+        fixture,
+        first_pool,
+        leftover,
+        first_refund_txid: refund_tx.compute_txid().to_byte_array(),
+        script,
+        top_up,
+        now: now + 200,
+    }
+}
+
+impl ShortPoolWithTopUp {
+    /// Four of the five key holders rule that order 62 is refunded, and the
+    /// payer names where the refund goes.
+    fn decide_refund_of_order_62(&self) {
+        let draw = self
+            .fixture
+            .store
+            .open_judging(self.first_pool, [62; 32], [62; 32], self.now)
+            .unwrap();
+        assert_eq!(draw.step, JudgeStep::KeyHolders);
+        for judge in [31, 32, 33, 34] {
+            self.fixture
+                .vote(
+                    self.first_pool,
+                    62,
+                    judge,
+                    JudgeOutcome::Refund,
+                    self.now + 10,
+                )
+                .unwrap();
+        }
+        self.fixture
+            .store
+            .record_refund_destination(
+                &self.fixture.intent(self.first_pool, PAYER, 62, 300),
+                REFUND_SALT,
+                &refund_script(),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
+    use absl_adapters::sequencer::{SuccessionReason, TopUpFunding};
+    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+    let case = short_pool_with_top_up("refund-before-top-up");
+    let short_pool = case.leftover.pool_id;
+    let store = &case.fixture.store;
+    // Two key holders have already signed the top-up.
+    for seed in [1, 2] {
+        store
+            .submit_top_up_signature(
+                short_pool,
+                key(seed),
+                sign_refund(seed, case.top_up.sighash),
+            )
+            .unwrap();
+    }
+
+    // Order 62 is ruled a refund. The refund is built from the collateral
+    // the top-up was going to move, and the top-up is dropped.
+    case.decide_refund_of_order_62();
+    let refund = store
+        .open_refund_signing(
+            case.first_pool,
+            &case.leftover,
+            [62; 32],
+            20_000,
+            546,
+            case.now + 20,
+        )
+        .unwrap();
+    let refund_tx: Transaction = deserialize(&refund.raw_transaction).unwrap();
+    assert_eq!(
+        (
+            refund_tx.input[0].previous_output.txid.to_byte_array(),
+            refund_tx.input[0].previous_output.vout
+        ),
+        (case.first_refund_txid, 1)
+    );
+    assert_eq!(refund.refund_sats, 1_000);
+    let dropped = store.top_up(short_pool).unwrap().unwrap();
+    assert!(dropped.closed && dropped.broadcast_at.is_none());
+    // Nothing more can be done with the dropped top-up, and it can never
+    // reach the Bitcoin nodes.
+    assert!(matches!(
+        store.submit_top_up_signature(short_pool, key(3), sign_refund(3, case.top_up.sighash)),
+        Err(SequencerStoreError::TopUpNotOpen)
+    ));
+    assert!(matches!(
+        store.submit_top_up_witness(short_pool, 1, &[vec![1_u8; 72], vec![2_u8; 33]]),
+        Err(SequencerStoreError::TopUpNotOpen)
+    ));
+    assert!(store.top_ups_to_broadcast().unwrap().is_empty());
+
+    // While the refund is in flight the provider cannot start another top-up
+    // of the same collateral.
+    let funding = [TopUpFunding {
+        outpoint: PoolOutPointV1 {
+            txid: [77; 32],
+            vout: 0,
+        },
+        value_sats: 100_000,
+        script_pubkey: refund_script(),
+    }];
+    let ask = |request: &PoolCollateralRequest, now: u64| {
+        store.open_top_up(
+            request,
+            &funding,
+            2_000_000,
+            Some(refund_script()),
+            5_000,
+            546,
+            now,
+        )
+    };
+    assert!(matches!(
+        ask(&case.leftover, case.now + 30),
+        Err(SequencerStoreError::RefundAlreadyInFlight)
+    ));
+
+    // The refund is signed and paid; what is left becomes the pool.
+    let mut done = None;
+    for seed in [1, 2, 3, 4] {
+        done = Some(
+            store
+                .submit_refund_signature(
+                    case.first_pool,
+                    [62; 32],
+                    key(seed),
+                    sign_refund(seed, refund.sighash),
+                )
+                .unwrap(),
+        );
+    }
+    let done = done.unwrap();
+    assert!(
+        store
+            .record_refund_confirmed(
+                case.first_pool,
+                [62; 32],
+                done.txid,
+                6,
+                6,
+                case.now + 60,
+                &secret(SEQUENCER),
+            )
+            .unwrap()
+    );
+    let second_refund = done.signed_transaction.unwrap();
+    // 1,979,000 less the 1,000 refund and the 20,000 fee.
+    let shorter = successor_of(&case.leftover, &second_refund, 1);
+    let registered = store
+        .register_successor_pool(
+            short_pool,
+            &shorter,
+            &second_refund,
+            SuccessionReason::RefundPaid,
+            0,
+            case.now + 70,
+            &case.fixture.verifier(1_958_000, case.script.clone()),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    assert_eq!(registered.record.collateral_sats, 1_958_000);
+    // The provider's coins were never spent, so it can ask again, now for
+    // the pool that holds the collateral.
+    let again = ask(&shorter, case.now + 100).unwrap();
+    assert_eq!(
+        (again.collateral_sats, again.new_collateral_sats),
+        (1_958_000, 2_000_000)
+    );
+}
+
+#[test]
+fn a_refund_waits_for_a_top_up_that_is_already_with_the_bitcoin_nodes() {
+    use absl_adapters::sequencer::SuccessionReason;
+    use miniscript::bitcoin::{Transaction, consensus::deserialize};
+    let case = short_pool_with_top_up("refund-after-top-up");
+    let short_pool = case.leftover.pool_id;
+    let store = &case.fixture.store;
+    // The top-up is fully signed and broadcast.
+    for seed in 1..=4 {
+        store
+            .submit_top_up_signature(
+                short_pool,
+                key(seed),
+                sign_refund(seed, case.top_up.sighash),
+            )
+            .unwrap();
+    }
+    let signed = store
+        .submit_top_up_witness(short_pool, 1, &[vec![1_u8; 72], vec![2_u8; 33]])
+        .unwrap()
+        .signed_transaction
+        .unwrap();
+    store.record_top_up_broadcast(short_pool, case.now).unwrap();
+
+    // Order 62 is ruled a refund. The collateral it would spend is already
+    // being moved by a transaction that cannot be taken back, so the refund
+    // is not built yet. The top-up is left alone.
+    case.decide_refund_of_order_62();
+    let build = |collateral: &PoolCollateralRequest, now: u64| {
+        store.open_refund_signing(case.first_pool, collateral, [62; 32], 20_000, 546, now)
+    };
+    assert!(matches!(
+        build(&case.leftover, case.now + 20),
+        Err(SequencerStoreError::RefundAlreadyInFlight)
+    ));
+    // The daemon's timer takes the same answer without failing: it finds
+    // nothing it can build, however long the round has run.
+    for height in [5_000, 5_144, 5_300] {
+        assert_eq!(
+            store
+                .open_due_refund_signing(
+                    std::slice::from_ref(&case.leftover),
+                    height,
+                    case.now + 30
+                )
+                .unwrap(),
+            0
+        );
+    }
+    let waiting = store.top_up(short_pool).unwrap().unwrap();
+    assert!(!waiting.closed && waiting.broadcast_at.is_some());
+    assert!(
+        store
+            .refund_signing(case.first_pool, [62; 32])
+            .unwrap()
+            .is_none()
+    );
+
+    // The top-up confirms and the full pool is registered. The refund is
+    // then paid from the full pool's collateral, in full.
+    let full = successor_of(&case.leftover, &signed, 0);
+    store
+        .register_successor_pool(
+            short_pool,
+            &full,
+            &signed,
+            SuccessionReason::TopUp,
+            0,
+            case.now + 600,
+            &case.fixture.verifier(2_000_000, case.script.clone()),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    // The timer starts a refund round against the full pool and builds the
+    // refund when the round ends.
+    let on_timer = |height| {
+        store
+            .open_due_refund_signing(std::slice::from_ref(&full), height, case.now + 700)
+            .unwrap()
+    };
+    assert_eq!(on_timer(6_000), 0);
+    assert_eq!(on_timer(6_143), 0);
+    assert_eq!(on_timer(6_144), 1);
+    let refund = store
+        .refund_signing(case.first_pool, [62; 32])
+        .unwrap()
+        .unwrap();
+    let refund_tx: Transaction = deserialize(&refund.raw_transaction).unwrap();
+    let top_up_tx: Transaction = deserialize(&signed).unwrap();
+    assert_eq!(
+        (
+            refund_tx.input[0].previous_output.txid,
+            refund_tx.input[0].previous_output.vout
+        ),
+        (top_up_tx.compute_txid(), 0)
+    );
+    assert_eq!(refund.refund_sats, 1_000);
+    assert_eq!(refund_tx.output[0].value.to_sat(), 1_000);
+    // The rest, less the miner fee, stays as collateral.
+    assert_eq!(
+        refund_tx.output[1].value.to_sat(),
+        2_000_000 - 1_000 - refund.miner_fee_sats
+    );
+    assert_eq!(store.close_finished_top_ups(case.now + 700).unwrap(), 1);
+}
