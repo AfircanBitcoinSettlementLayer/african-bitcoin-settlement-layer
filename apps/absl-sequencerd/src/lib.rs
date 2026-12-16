@@ -2550,6 +2550,10 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
             code: StatusCode::CONFLICT,
             message: "the pool already has a top-up out for signing",
         },
+        SequencerStoreError::TopUpWaitsForRefund => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
+        },
         SequencerStoreError::TopUpNotOpen => ApiError {
             code: StatusCode::CONFLICT,
             message: "the pool has no top-up in progress",

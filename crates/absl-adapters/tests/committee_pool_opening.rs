@@ -3102,7 +3102,7 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
     };
     assert!(matches!(
         ask(&case.leftover, case.now + 30),
-        Err(SequencerStoreError::RefundAlreadyInFlight)
+        Err(SequencerStoreError::TopUpWaitsForRefund)
     ));
 
     // The refund is signed and paid; what is left becomes the pool.
@@ -3262,4 +3262,100 @@ fn a_refund_waits_for_a_top_up_that_is_already_with_the_bitcoin_nodes() {
         2_000_000 - 1_000 - refund.miner_fee_sats
     );
     assert_eq!(store.close_finished_top_ups(case.now + 700).unwrap(), 1);
+}
+
+#[test]
+fn no_top_up_can_start_or_be_broadcast_while_a_decided_refund_waits_out_its_round() {
+    use absl_adapters::sequencer::TopUpFunding;
+    let funding = [TopUpFunding {
+        outpoint: PoolOutPointV1 {
+            txid: [78; 32],
+            vout: 0,
+        },
+        value_sats: 100_000,
+        script_pubkey: refund_script(),
+    }];
+
+    // A top-up is fully signed but not yet with the Bitcoin nodes when order
+    // 62 is ruled a refund and the payer names its address. The refund's
+    // 144-block round starts.
+    let case = short_pool_with_top_up("refund-round-blocks-top-up");
+    let short_pool = case.leftover.pool_id;
+    let store = &case.fixture.store;
+    for seed in 1..=4 {
+        store
+            .submit_top_up_signature(
+                short_pool,
+                key(seed),
+                sign_refund(seed, case.top_up.sighash),
+            )
+            .unwrap();
+    }
+    store
+        .submit_top_up_witness(short_pool, 1, &[vec![1_u8; 72], vec![2_u8; 33]])
+        .unwrap();
+    assert_eq!(store.top_ups_to_broadcast().unwrap().len(), 1);
+    case.decide_refund_of_order_62();
+
+    // The signed top-up is not handed to the nodes: broadcast mid-round it
+    // would move the collateral and make the refund start its round again.
+    assert!(store.top_ups_to_broadcast().unwrap().is_empty());
+    let dropped = store.top_up(short_pool).unwrap().unwrap();
+    assert!(dropped.closed && dropped.broadcast_at.is_none());
+    // Nor can the provider start another one while the refund waits.
+    let ask = |now: u64| {
+        store.open_top_up(
+            &case.leftover,
+            &funding,
+            2_000_000,
+            Some(refund_script()),
+            5_000,
+            546,
+            now,
+        )
+    };
+    assert!(matches!(
+        ask(case.now + 30),
+        Err(SequencerStoreError::TopUpWaitsForRefund)
+    ));
+    let on_timer = |height| {
+        store
+            .open_due_refund_signing(std::slice::from_ref(&case.leftover), height, case.now + 40)
+            .unwrap()
+    };
+    assert_eq!(on_timer(7_000), 0);
+    assert!(matches!(
+        ask(case.now + 50),
+        Err(SequencerStoreError::TopUpWaitsForRefund)
+    ));
+    // The round ends on time, 144 blocks after it started, and the refund is
+    // built from the short pool's collateral.
+    assert_eq!(on_timer(7_143), 0);
+    assert_eq!(on_timer(7_144), 1);
+    assert!(
+        store
+            .refund_signing(case.first_pool, [62; 32])
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        ask(case.now + 60),
+        Err(SequencerStoreError::TopUpWaitsForRefund)
+    ));
+
+    // A top-up dropped by the timer itself: one still being signed when the
+    // timer first sees the waiting refund.
+    let case = short_pool_with_top_up("refund-round-drops-top-up");
+    let short_pool = case.leftover.pool_id;
+    let store = &case.fixture.store;
+    case.decide_refund_of_order_62();
+    assert!(!store.top_up(short_pool).unwrap().unwrap().closed);
+    store
+        .open_due_refund_signing(std::slice::from_ref(&case.leftover), 7_000, case.now + 40)
+        .unwrap();
+    assert!(store.top_up(short_pool).unwrap().unwrap().closed);
+    assert!(matches!(
+        store.submit_top_up_signature(short_pool, key(1), sign_refund(1, case.top_up.sighash)),
+        Err(SequencerStoreError::TopUpNotOpen)
+    ));
 }

@@ -400,6 +400,9 @@ pub enum SequencerStoreError {
     PoolBelowFloor,
     /// The pool already has a top-up out for signing.
     TopUpAlreadyOpen,
+    /// A refund is to be paid from this collateral first; a top-up can be
+    /// asked for once it is paid.
+    TopUpWaitsForRefund,
     /// The pool has no top-up in progress.
     TopUpNotOpen,
     /// The signature is not a committee key's over the top-up transaction.
@@ -555,6 +558,9 @@ impl std::fmt::Display for SequencerStoreError {
             Self::TopUpAlreadyOpen => {
                 f.write_str("the pool already has a top-up out for signing")
             }
+            Self::TopUpWaitsForRefund => f.write_str(
+                "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
+            ),
             Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
             Self::InvalidTopUpSignature => f.write_str(
                 "the signature is not one of the pool's committee keys' over the top-up transaction",
@@ -2499,6 +2505,10 @@ impl SqliteSequencerStore {
                     ));
             }
             for collateral_pool in ready.keys() {
+                // The refund's round is running: a top-up that has not
+                // reached the Bitcoin nodes is dropped now, so it cannot be
+                // broadcast mid-round and make the refund start over.
+                top_up::refund_must_wait_for_top_up(&connection, *collateral_pool)?;
                 let Some(request) = requests
                     .iter()
                     .find(|request| request.pool_id == *collateral_pool)
@@ -4608,6 +4618,32 @@ fn pool_succession(
 
 /// The pool that holds this pool's collateral now: the end of its chain of
 /// successors, or the pool itself if its collateral never moved.
+/// True when a refund has been decided, the payer has named where it goes,
+/// and it is to be paid from the collateral this pool holds, but its
+/// transaction is not built yet. From this moment the refund's round is
+/// running and nothing else may move the collateral.
+fn refund_waits_on(
+    connection: &Connection,
+    collateral_pool: PoolId,
+) -> Result<bool, SequencerStoreError> {
+    let mut statement = connection.prepare(
+        "SELECT d.pool_id, d.decision FROM sequencer_judge_decisions d JOIN sequencer_refund_destinations r ON r.pool_id=d.pool_id AND r.order_id=d.order_id WHERE NOT EXISTS(SELECT 1 FROM sequencer_refund_signing s WHERE s.pool_id=d.pool_id AND s.order_id=d.order_id)",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (pool, decision) in rows {
+        if SignedJudgeDecisionV1::decode(&decision)?.record.outcome == JudgeOutcome::Refund
+            && collateral_head(connection, fixed::<32>(&pool, "pool id")?)? == collateral_pool
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collateral_head(
     connection: &Connection,
     pool_id: PoolId,

@@ -130,8 +130,8 @@ impl SqliteSequencerStore {
         }
         let source = request.outpoints[0];
         // A refund has first call on the collateral.
-        if refund_spends_output(&transaction, &source)? {
-            return Err(SequencerStoreError::RefundAlreadyInFlight);
+        if refund_spends_output(&transaction, &source)? || refund_waits_on(&transaction, pool_id)? {
+            return Err(SequencerStoreError::TopUpWaitsForRefund);
         }
         if open_top_up_row(&transaction, pool_id)?.is_some() {
             return Err(SequencerStoreError::TopUpAlreadyOpen);
@@ -344,9 +344,19 @@ impl SqliteSequencerStore {
                 Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(pool, signed)| Ok((fixed::<32>(&pool, "top-up pool")?, signed)))
-            .collect()
+        drop(statement);
+        let mut ready = Vec::new();
+        for (pool, signed) in rows {
+            let pool_id = fixed::<32>(&pool, "top-up pool")?;
+            // A refund that is waiting on this collateral goes first: the
+            // top-up is dropped instead of being broadcast.
+            if refund_waits_on(&connection, pool_id)? {
+                refund_must_wait_for_top_up(&connection, pool_id)?;
+                continue;
+            }
+            ready.push((pool_id, signed));
+        }
+        Ok(ready)
     }
 
     /// Note that the pool's signed top-up was handed to the Bitcoin nodes.

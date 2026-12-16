@@ -57,7 +57,7 @@ Only the provider's own pool moves, and only the provider adds coins. The key ho
 
 Nobody is held if the 12 hours run out: the top-up closes and can be asked for again.
 
-**A refund goes first.** A top-up cannot be opened while a refund transaction spends the same collateral. If a refund becomes due while a top-up is out for signing, the top-up is dropped. If the top-up was already broadcast, the refund waits and is paid from the topped-up pool.
+**A refund goes first.** From the moment a refund is decided and the payer has named where it goes, its 144-block round is running and nothing else may move the collateral. No top-up can be asked for until that refund is paid (HTTP 409). A top-up that has not reached the Bitcoin nodes by then is dropped, even if it is fully signed, so it cannot be broadcast mid-round and make the refund start its round again; the provider's coins are not spent and it can ask again afterwards. Only a top-up that was already broadcast before the refund was ready is left alone: it cannot be taken back, so the refund waits for it to confirm and is paid in full from the topped-up pool.
 
 Once the top-up is six blocks deep the successor is registered with reason top-up, and it takes new orders.
 
