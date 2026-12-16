@@ -14,6 +14,11 @@
 //! The dispute is the common one: the provider reports the fiat as paid and
 //! the payer appeals inside the 30-minute window.
 //!
+//! With `ABSL_LIVE_STAGE=2` the same run is done at stage two: a pool of
+//! 2,000,000 sats, five key holders of whom four sign, six providers, and a
+//! case judged by three registered payers drawn by lot instead of by the key
+//! holders.
+//!
 //! The pool is registered with the operator command, `abslctl register-pool`,
 //! while the daemon runs: the daemon checks the seats, verifies the collateral
 //! on both nodes, signs the registration and starts watching the pool. Only
@@ -34,6 +39,7 @@
 //! - `ABSL_LIVE_DAEMON`       default: `absl-sequencerd` beside this example
 //! - `ABSL_LIVE_ABSLCTL`      default: `abslctl` beside the daemon
 //! - `ABSL_LIVE_DAEMON_BIND`  default `127.0.0.1:18090`
+//! - `ABSL_LIVE_STAGE`        default `1`; `2` runs stage two
 
 use std::{
     io::{Read, Write},
@@ -85,9 +91,8 @@ use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Stage one: a pool of exactly this size, three key holders, two sign.
-const POOL_SATS: u64 = 1_000_000;
-const KEY_HOLDERS: usize = 3;
+/// Registered payers who can be drawn as outside judges at stage two.
+const OUTSIDE_JUDGE_POOL: usize = 6;
 /// Tries per mining call. Signet blocks need real proof of work.
 const MINING_TRIES: &str = "2000000000";
 /// How often the daemon's collateral, judging and refund timer runs.
@@ -288,6 +293,30 @@ fn check(condition: bool, what: &str) -> Step<()> {
 
 fn step(number: u32, title: &str) {
     println!("\n[{number:>2}/18] {title}");
+}
+
+/// 1000000 as "1,000,000".
+fn sats(amount: u64) -> String {
+    let digits = amount.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn count(number: usize) -> &'static str {
+    match number {
+        2 => "two",
+        3 => "three",
+        4 => "four",
+        5 => "five",
+        6 => "six",
+        _ => "several",
+    }
 }
 
 fn unix_now() -> u64 {
@@ -507,6 +536,19 @@ fn run() -> Step<()> {
     let order_sats: u64 = setting("ABSL_LIVE_ORDER_SATS", "50000".to_owned())
         .parse()
         .map_err(|_| "ABSL_LIVE_ORDER_SATS is not a number".to_owned())?;
+    // Stage one: 1,000,000 sats, three key holders, two sign, and the key
+    // holders judge. Stage two: 2,000,000 sats, five key holders, four sign,
+    // and three registered payers drawn by lot judge.
+    let stage: u64 = setting("ABSL_LIVE_STAGE", "1".to_owned())
+        .parse()
+        .map_err(|_| "ABSL_LIVE_STAGE is not a number".to_owned())?;
+    let (pool_sats, key_holders, threshold): (u64, usize, usize) = match stage {
+        1 => (1_000_000, 3, 2),
+        2 => (2_000_000, 5, 4),
+        _ => return Err("ABSL_LIVE_STAGE must be 1 or 2".to_owned()),
+    };
+    let pool_text = sats(pool_sats);
+    let floor_text = sats(pool_sats / 2);
     let daemon_binary = match std::env::var("ABSL_LIVE_DAEMON") {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
         _ => std::env::current_exe()
@@ -591,12 +633,14 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         2,
-        "Fund the collateral: exactly 1,000,000 sats to the pool's Taproot script",
+        &format!(
+            "Stage {stage}: fund the collateral, exactly {pool_text} sats to the pool's Taproot script"
+        ),
     );
-    let committee: Vec<String> = (1..=KEY_HOLDERS)
+    let committee: Vec<String> = (1..=key_holders)
         .map(|n| format!("committee-{n}"))
         .collect();
-    let operators: Vec<String> = (1..=KEY_HOLDERS).map(|n| format!("operator-{n}")).collect();
+    let operators: Vec<String> = (1..=key_holders).map(|n| format!("operator-{n}")).collect();
     let provider_key = keys.public("provider");
     let payer_key = keys.public("payer");
     let profile = Block7KeyProfileV1 {
@@ -625,7 +669,7 @@ fn run() -> Step<()> {
         &[
             "sendtoaddress",
             &collateral_address.to_string(),
-            "0.01000000",
+            &format!("{}.{:08}", pool_sats / 100_000_000, pool_sats % 100_000_000),
         ],
     )?;
     let funding: Transaction =
@@ -634,9 +678,9 @@ fn run() -> Step<()> {
         .output
         .iter()
         .position(|output| {
-            output.script_pubkey == collateral_script && output.value.to_sat() == POOL_SATS
+            output.script_pubkey == collateral_script && output.value.to_sat() == pool_sats
         })
-        .ok_or("the funding transaction has no 1,000,000 sat collateral output")?;
+        .ok_or("the funding transaction has no collateral output of the stage's size")?;
     println!("        funding transaction: {funding_txid}:{funding_vout}");
     chain.mine(REFUND_CONFIRMATIONS)?;
     check(true, "the funding transaction is six blocks deep")?;
@@ -745,8 +789,46 @@ fn run() -> Step<()> {
     let (status, payer) = api.get(&format!("/v1/payers/{}", hex(&payer_key)))?;
     check(
         status == 200 && payer["standing"] == "active",
-        "four providers admitted and the payer active, all over HTTP",
+        &format!(
+            "{} providers admitted and the payer active, all over HTTP",
+            count(key_holders + 1)
+        ),
     )?;
+    // At stage two a case goes to registered payers drawn by lot, so other
+    // payers must exist.
+    let outside: Vec<String> = (1..=OUTSIDE_JUDGE_POOL)
+        .map(|n| format!("outside-payer-{n}"))
+        .collect();
+    if stage == 2 {
+        for label in &outside {
+            let registration = SignedPayerRegistrationV1::sign(
+                PayerRegistrationV1 {
+                    chain_genesis_hash: chain_id,
+                    payer_key: keys.public(label),
+                    registrar_key: sequencer_key,
+                    identity_commitment: keys.bytes(&format!("identity-{label}")),
+                    affiliated_provider_key: [0; 32],
+                    registered_at: started - 60,
+                    valid_until: started + 30 * 86_400,
+                },
+                &keys.secret(label),
+                &sequencer,
+            )
+            .map_err(fail("payer registration"))?;
+            api.post(
+                "/v1/payers",
+                &json!({"record_hex": hex(&registration.encode().map_err(fail("encode payer"))?)}),
+                201,
+            )?;
+        }
+        check(
+            true,
+            &format!(
+                "{} more payers registered: the people a stage-two case can be drawn from",
+                count(OUTSIDE_JUDGE_POOL)
+            ),
+        )?;
+    }
     // ------------------------------------------------------------------
     step(4, "Operator command, daemon running: abslctl register-pool");
     let seats: Vec<SignedCommitteeSeatV1> = operators
@@ -861,8 +943,10 @@ fn run() -> Step<()> {
         status["covered"] == true
             && status["collateral_verified"] == true
             && status["halted"] == false
-            && status["committee"]["stage"] == 1,
-        "the pool is open at stage one and the daemon has read the fee rate from both nodes",
+            && status["committee"]["stage"] == stage,
+        &format!(
+            "the pool is open at stage {stage} and the daemon has read the fee rate from both nodes"
+        ),
     )?;
     check(
         daemon.log_has("collateral monitor now watches pool"),
@@ -870,8 +954,11 @@ fn run() -> Step<()> {
     )?;
     let (_, committee_view) = api.get(&format!("{pool_path}/committee"))?;
     check(
-        committee_view["seats"].as_array().map(Vec::len) == Some(KEY_HOLDERS),
-        "the public committee route lists the three key holders",
+        committee_view["seats"].as_array().map(Vec::len) == Some(key_holders),
+        &format!(
+            "the public committee route lists the {} key holders",
+            count(key_holders)
+        ),
     )?;
 
     // ------------------------------------------------------------------
@@ -1162,11 +1249,58 @@ fn run() -> Step<()> {
             daemon.log_tail()
         )
     })?;
-    check(
-        draw["judged_by"] == "key_holders"
-            && draw["judges"].as_array().map(Vec::len) == Some(KEY_HOLDERS),
-        "the daemon drew the three key holders, as stage one requires",
-    )?;
+    let drawn: Vec<String> = draw["judges"]
+        .as_array()
+        .ok_or("the draw lists no judges")?
+        .iter()
+        .filter_map(|judge| {
+            judge
+                .as_str()
+                .or_else(|| judge["judge_key"].as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    // The labels of the three who vote, in the order they vote.
+    let judges: Vec<String> = if stage == 1 {
+        check(
+            draw["judged_by"] == "key_holders" && drawn.len() == key_holders,
+            "the daemon drew the three key holders, as stage one requires",
+        )?;
+        operators.clone()
+    } else {
+        let seat_holders: Vec<String> = operators
+            .iter()
+            .map(|label| hex(&keys.public(label)))
+            .collect();
+        let labels: Vec<String> = drawn
+            .iter()
+            .filter_map(|key| {
+                outside
+                    .iter()
+                    .find(|label| hex(&keys.public(label)) == *key)
+                    .cloned()
+            })
+            .collect();
+        check(
+            draw["judged_by"] == "outside_judges" && drawn.len() == 3 && labels.len() == 3,
+            "the daemon drew three registered payers by lot, as stage two requires",
+        )?;
+        check(
+            !drawn.contains(&hex(&payer_key))
+                && !drawn.contains(&hex(&provider_key))
+                && drawn.iter().all(|key| !seat_holders.contains(key)),
+            "none of the three is the payer in the dispute, the provider or a key holder",
+        )?;
+        println!(
+            "        drawn: {}",
+            labels
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        labels
+    };
     let round = draw["round"]
         .as_u64()
         .and_then(|round| u8::try_from(round).ok())
@@ -1196,13 +1330,65 @@ fn run() -> Step<()> {
             202,
         )
     };
+    if stage == 2 {
+        // A key holder signs the refund later but does not judge this case.
+        let at = unix_now();
+        let signed = SignedJudgeVoteV1::sign(
+            JudgeVoteV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                round,
+                judge_key: keys.public(&operators[0]),
+                outcome: JudgeOutcome::NoRefund,
+                reasons_commitment: keys.bytes("reasons-key-holder"),
+                issued_at: at,
+            },
+            &keys.secret(&operators[0]),
+        )
+        .map_err(fail("sign vote"))?;
+        let (refused, _) = api.request(
+            "POST",
+            &format!("{order_path}/judging/votes"),
+            None,
+            Some(&json!({"record_hex": hex(&signed.encode().map_err(fail("encode vote"))?)})),
+        )?;
+        let not_drawn = outside
+            .iter()
+            .find(|label| !judges.contains(label))
+            .ok_or("every outside payer was drawn")?;
+        let signed = SignedJudgeVoteV1::sign(
+            JudgeVoteV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                round,
+                judge_key: keys.public(not_drawn),
+                outcome: JudgeOutcome::NoRefund,
+                reasons_commitment: keys.bytes("reasons-not-drawn"),
+                issued_at: at,
+            },
+            &keys.secret(not_drawn),
+        )
+        .map_err(fail("sign vote"))?;
+        let (also_refused, _) = api.request(
+            "POST",
+            &format!("{order_path}/judging/votes"),
+            None,
+            Some(&json!({"record_hex": hex(&signed.encode().map_err(fail("encode vote"))?)})),
+        )?;
+        check(
+            refused >= 400 && also_refused >= 400,
+            "a vote from a key holder, or from a payer who was not drawn, is refused",
+        )?;
+    }
     check(
-        vote(&operators[0], JudgeOutcome::Refund)?["decision_hex"].is_null()
-            && vote(&operators[1], JudgeOutcome::NoRefund)?["decision_hex"].is_null(),
+        vote(&judges[0], JudgeOutcome::Refund)?["decision_hex"].is_null()
+            && vote(&judges[1], JudgeOutcome::NoRefund)?["decision_hex"].is_null(),
         "one vote each way decides nothing",
     )?;
     check(
-        vote(&operators[2], JudgeOutcome::Refund)?["decision_hex"].is_string(),
+        vote(&judges[2], JudgeOutcome::Refund)?["decision_hex"].is_string(),
         "the third vote returns the sequencer-signed decision",
     )?;
     let (_, judged) = api.get(&format!("{order_path}/judging"))?;
@@ -1262,8 +1448,12 @@ fn run() -> Step<()> {
         signing["refund_sats"], signing["signatures_needed"]
     );
     check(
-        signing["refund_sats"] == order_sats && signing["signatures_needed"] == 2,
-        "the daemon built a refund of the full amount that needs two of the three keys",
+        signing["refund_sats"] == order_sats && signing["signatures_needed"] == threshold,
+        &format!(
+            "the daemon built a refund of the full amount that needs {} of the {} keys",
+            count(threshold),
+            count(key_holders)
+        ),
     )?;
     // Blocks arriving mid-check may have paused the pool. It must come back
     // by itself and must not have been halted.
@@ -1285,13 +1475,23 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         12,
-        "Two key holders send signatures; the daemon broadcasts by itself",
+        &format!(
+            "The key holders send {} signatures; the daemon broadcasts by itself",
+            count(threshold)
+        ),
     );
+    // Every key holder but the second signs: one may always be missing.
+    let refund_signers: Vec<&String> = committee
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 1)
+        .map(|(_, label)| label)
+        .collect();
     let sighash: [u8; 32] = decode_hex(field(&signing, "sighash")?)?
         .try_into()
         .map_err(|_| "the sighash is not 32 bytes".to_owned())?;
     let mut complete = Value::Null;
-    for label in [&committee[0], &committee[2]] {
+    for label in refund_signers {
         let signature = secp
             .sign_schnorr_no_aux_rand(
                 &secp256k1::Message::from_digest(sighash),
@@ -1311,7 +1511,7 @@ fn run() -> Step<()> {
     println!("        refund transaction: {refund_txid_shown}");
     check(
         complete["complete"] == true && complete["signed_transaction_hex"].is_string(),
-        "two signatures complete the transaction",
+        &format!("{} signatures complete the transaction", count(threshold)),
     )?;
     let refund_txid = Txid::from_str(&refund_txid_shown)
         .map_err(fail("refund txid"))?
@@ -1393,7 +1593,7 @@ fn run() -> Step<()> {
         })?;
     let successor_hex = field(&old, "successor_pool_id")?.to_owned();
     println!("        successor pool id: {successor_hex}");
-    let leftover = POOL_SATS - order_sats - miner_fee;
+    let leftover = pool_sats - order_sats - miner_fee;
     let new = api
         .wait_for(
             &format!("/v1/pools/{successor_hex}/status"),
@@ -1403,13 +1603,13 @@ fn run() -> Step<()> {
         .ok_or("the successor pool has no status")?;
     check(
         new["collateral_sats"] == leftover,
-        &format!("its collateral is 1,000,000 less the refund and the fee: {leftover} sats"),
+        &format!("its collateral is {pool_text} less the refund and the fee: {leftover} sats"),
     )?;
     check(
         new["collateral_verified"] == true
             && new["below_stage_size"] == true
             && new["below_floor"] == false,
-        "it is verified, short of 1,000,000 but above the 500,000 floor",
+        &format!("it is verified, short of {pool_text} but above the {floor_text} floor"),
     )?;
     // Give the timer two more turns, then make sure it is still content.
     std::thread::sleep(Duration::from_secs(2 * DAEMON_TICK_SECONDS + 2));
@@ -1488,7 +1688,10 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         16,
-        "The provider chooses to top up: its own coins plus the collateral, signed by it and two key holders",
+        &format!(
+            "The provider chooses to top up: its own coins plus the collateral, signed by it and {} key holders",
+            count(threshold)
+        ),
     );
     // The provider's own coins: 100,000 sats at an address of its wallet.
     let provider_address = chain.wallet.new_address()?;
@@ -1551,16 +1754,16 @@ fn run() -> Step<()> {
     );
     check(
         top_up["collateral_sats"] == leftover
-            && top_up["new_collateral_sats"] == POOL_SATS
-            && top_up["signatures_needed"] == 2
+            && top_up["new_collateral_sats"] == pool_sats
+            && top_up["signatures_needed"] == threshold
             && top_up["provider_inputs"] == 1,
-        "the daemon built a top-up back to exactly 1,000,000 sats",
+        &format!("the daemon built a top-up back to exactly {pool_text} sats"),
     )?;
     let top_up_sighash: [u8; 32] = decode_hex(field(&top_up, "sighash")?)?
         .try_into()
         .map_err(|_| "the top-up sighash is not 32 bytes".to_owned())?;
     let mut held = Value::Null;
-    for label in [&committee[0], &committee[1]] {
+    for label in &committee[..threshold] {
         let signature = secp
             .sign_schnorr_no_aux_rand(
                 &secp256k1::Message::from_digest(top_up_sighash),
@@ -1577,9 +1780,12 @@ fn run() -> Step<()> {
         )?;
     }
     check(
-        held["signatures"].as_array().map(Vec::len) == Some(2)
+        held["signatures"].as_array().map(Vec::len) == Some(threshold)
             && held["signed_transaction_hex"].is_null(),
-        "two key holders have signed; the transaction still waits for the provider's own signature",
+        &format!(
+            "{} key holders have signed; the transaction still waits for the provider's own signature",
+            count(threshold)
+        ),
     )?;
     // The provider signs its own input with its wallet.
     let psbt = chain.wallet.call(
@@ -1676,8 +1882,8 @@ fn run() -> Step<()> {
         )
         .ok_or("the topped-up pool has no status")?;
     check(
-        full["collateral_sats"] == POOL_SATS && full["below_stage_size"] == false,
-        "the pool holds exactly 1,000,000 sats again",
+        full["collateral_sats"] == pool_sats && full["below_stage_size"] == false,
+        &format!("the pool holds exactly {pool_text} sats again"),
     )?;
     for (name, node) in [("node 1", &node1), ("node 2", &node2)] {
         let output = node
@@ -1688,8 +1894,8 @@ fn run() -> Step<()> {
             .map_err(fail("topped-up collateral"))?
             .ok_or("the topped-up collateral is not in the chain")?;
         check(
-            output.value_sats == POOL_SATS && output.script_pubkey == collateral_script.as_bytes(),
-            &format!("{name}: 1,000,000 sats sit at the pool's collateral script"),
+            output.value_sats == pool_sats && output.script_pubkey == collateral_script.as_bytes(),
+            &format!("{name}: {pool_text} sats sit at the pool's collateral script"),
         )?;
     }
     let full_limit = full["aggregate_cap_sats"]
@@ -1697,7 +1903,7 @@ fn run() -> Step<()> {
         .ok_or("no order limit")?;
     let full_reserve = full["fee_reserve_sats"].as_u64().ok_or("no fee reserve")?;
     check(
-        full_limit == (POOL_SATS - full_reserve) / 2 - order_sats,
+        full_limit == (pool_sats - full_reserve) / 2 - order_sats,
         &format!(
             "its order limit is {full_limit}: the second order, still open in the short pool, counts against it"
         ),

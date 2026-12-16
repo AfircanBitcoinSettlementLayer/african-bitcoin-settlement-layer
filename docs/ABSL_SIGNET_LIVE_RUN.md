@@ -147,3 +147,18 @@ lands; the run can be repeated.
 Outside judges (stages two and three), a second vote, combined refunds, a
 top-up, fee bumping, a reorganization, a silent provider (the 46-minute path
 has only run with a simulated clock), and independently run nodes.
+
+## The same run at stage two
+
+```
+ABSL_LIVE_STAGE=2 cargo run --release -p absl-sequencerd --example signet_daemon_run
+```
+
+The pool holds exactly 2,000,000 sats under five key holders, of whom four
+sign, in a network of six providers. The case is not judged by the key
+holders: the daemon draws three registered payers by lot from a block mined
+after it saw the appeal, never the payer in the dispute, the provider or a
+key holder. Two of the three decide. A vote from a key holder, or from a
+payer who was not drawn, is refused. The four key holders then sign the
+refund, and later the top-up, exactly as at stage one. The floor is
+1,000,000 sats.
