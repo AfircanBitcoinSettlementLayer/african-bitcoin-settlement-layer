@@ -159,6 +159,8 @@ sign, in a network of six providers. The case is not judged by the key
 holders: the daemon draws three registered payers by lot from a block mined
 after it saw the appeal, never the payer in the dispute, the provider or a
 key holder. Two of the three decide. A vote from a key holder, or from a
-payer who was not drawn, is refused. The four key holders then sign the
+payer who was not drawn, is refused. The list of who can be drawn is
+public before the draw block is mined, a payer registered after that is not
+added, and `abslctl check-pool` repeats the draw from the list. The four key holders then sign the
 refund, and later the top-up, exactly as at stage one. The floor is
 1,000,000 sats.

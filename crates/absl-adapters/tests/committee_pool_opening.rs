@@ -1364,6 +1364,98 @@ fn judges_are_drawn_from_a_block_mined_after_the_appeal_was_seen() {
 }
 
 #[test]
+fn who_can_be_drawn_is_fixed_when_the_appeal_is_seen_and_anyone_can_repeat_the_draw() {
+    use absl_engine::committee::draw_outside_judges;
+    let (fixture, pool_id) = stage_two("published-candidates");
+    for seed in 52..=57 {
+        fixture.register_payer(seed);
+    }
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let now = appealed_at + 100;
+    assert!(
+        fixture
+            .store
+            .judging_candidates(pool_id, [61; 32])
+            .unwrap()
+            .is_none()
+    );
+    // First sight of the appeal: nothing is drawn, but the list of who can
+    // be drawn is fixed and readable. The payer in the dispute is not on it.
+    fixture
+        .store
+        .open_due_judging(CHAIN, 1_000, [1; 32], now)
+        .unwrap();
+    let (seen, rounds) = fixture
+        .store
+        .judging_candidates(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, Some(1_000));
+    assert_eq!(rounds.len(), 1);
+    let first_list = rounds[0].1.clone();
+    assert_eq!(seeds_of_keys(&first_list), (52..=57).collect::<Vec<u8>>());
+
+    // Payers registered after that cannot be slipped into this draw.
+    for seed in 58..=60 {
+        fixture.register_payer(seed);
+    }
+    fixture
+        .store
+        .open_due_judging(CHAIN, 1_001, [2; 32], now + 120)
+        .unwrap();
+    let draw = fixture.store.judging(pool_id, [61; 32]).unwrap().unwrap();
+    let judges: Vec<[u8; 32]> = draw.judges.iter().map(|(key, _)| *key).collect();
+    assert_eq!(judges.len(), 3);
+    // Anyone holding the list and the block hash gets the same three.
+    assert_eq!(
+        draw_outside_judges(&[2; 32], &pool_id, &[61; 32], 1, &first_list, 3),
+        judges
+    );
+    let (_, rounds) = fixture
+        .store
+        .judging_candidates(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(rounds, vec![(1, first_list.clone())]);
+
+    // Nobody answers: the second group comes from the same first list, less
+    // the three already asked. The late payers are still not on it.
+    let second = fixture
+        .store
+        .advance_judging(pool_id, [61; 32], draw.deadline + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.step, JudgeStep::OutsideJudges { attempt: 2 });
+    let (_, rounds) = fixture
+        .store
+        .judging_candidates(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(rounds.len(), 2);
+    let second_list = rounds[1].1.clone();
+    let mut left: Vec<[u8; 32]> = first_list
+        .iter()
+        .copied()
+        .filter(|key| !judges.contains(key))
+        .collect();
+    left.sort_unstable();
+    assert_eq!(second_list, left);
+    let second_judges: Vec<[u8; 32]> = second.judges.iter().map(|(key, _)| *key).collect();
+    assert_eq!(
+        draw_outside_judges(&[2; 32], &pool_id, &[61; 32], 2, &second_list, 3),
+        second_judges
+    );
+}
+
+fn seeds_of_keys(keys: &[[u8; 32]]) -> Vec<u8> {
+    let mut seeds: Vec<u8> = (1..=u8::MAX)
+        .filter(|seed| keys.contains(&key(*seed)))
+        .collect();
+    seeds.sort_unstable();
+    seeds
+}
+
+#[test]
 fn a_registration_signed_elsewhere_cannot_open_a_pool_whose_seats_were_never_checked() {
     let fixture = Fixture::new("import-gate");
     for seed in [10, 31, 32, 33] {

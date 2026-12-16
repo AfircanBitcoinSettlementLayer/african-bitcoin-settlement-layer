@@ -1231,6 +1231,51 @@ fn run() -> Step<()> {
     std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 3));
     let (early, _) = api.get(&format!("{order_path}/judging"))?;
     check(early == 404, "no draw from a block that already existed")?;
+    if stage == 2 {
+        // Who can be drawn is public now, before the block that picks exists.
+        let (listed, candidates) = api.get(&format!("{order_path}/judging/candidates"))?;
+        let mut on_list: Vec<String> = candidates["rounds"][0]["candidates"]
+            .as_array()
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|key| key.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        on_list.sort();
+        let mut expected: Vec<String> = outside
+            .iter()
+            .map(|label| hex(&keys.public(label)))
+            .collect();
+        expected.sort();
+        check(
+            listed == 200 && candidates["seen_at_height"].is_u64() && on_list == expected,
+            &format!(
+                "the list of who can be drawn is public before the draw block exists: the {} other payers, nobody else",
+                count(OUTSIDE_JUDGE_POOL)
+            ),
+        )?;
+        // A payer registered now, after the list was fixed, cannot be drawn.
+        let late = SignedPayerRegistrationV1::sign(
+            PayerRegistrationV1 {
+                chain_genesis_hash: chain_id,
+                payer_key: keys.public("late-payer"),
+                registrar_key: sequencer_key,
+                identity_commitment: keys.bytes("identity-late-payer"),
+                affiliated_provider_key: [0; 32],
+                registered_at: started - 60,
+                valid_until: started + 30 * 86_400,
+            },
+            &keys.secret("late-payer"),
+            &sequencer,
+        )
+        .map_err(fail("payer registration"))?;
+        api.post(
+            "/v1/payers",
+            &json!({"record_hex": hex(&late.encode().map_err(fail("encode payer"))?)}),
+            201,
+        )?;
+    }
     let mut draw = None;
     for _ in 0..4 {
         chain.mine(1)?;
@@ -1284,6 +1329,12 @@ fn run() -> Step<()> {
         check(
             draw["judged_by"] == "outside_judges" && drawn.len() == 3 && labels.len() == 3,
             "the daemon drew three registered payers by lot, as stage two requires",
+        )?;
+        let (_, after) = api.get(&format!("{order_path}/judging/candidates"))?;
+        check(
+            after["rounds"][0]["candidates"].as_array().map(Vec::len) == Some(OUTSIDE_JUDGE_POOL)
+                && !drawn.contains(&hex(&keys.public("late-payer"))),
+            "a payer registered after the list was fixed was not added to it and was not drawn",
         )?;
         check(
             !drawn.contains(&hex(&payer_key))
@@ -1949,6 +2000,41 @@ fn run() -> Step<()> {
         !check_with(&keys.public("someone-else"))?.status.success(),
         "checked against any other sequencer key, the same record is rejected",
     )?;
+    // For the checker's own tests: save what the daemon published.
+    if let Ok(target) = std::env::var("ABSL_LIVE_SAVE_RECORD") {
+        let mut paths = vec![
+            format!("{pool_path}/registration"),
+            format!("{pool_path}/committee"),
+            format!("{pool_path}/head"),
+            format!("{pool_path}/events"),
+            format!("{pool_path}/status"),
+            format!("{order_path}/judging"),
+            format!("{order_path}/judging/candidates"),
+            format!("{order_path}/refund"),
+        ];
+        let (_, head) = api.get(&format!("{pool_path}/head"))?;
+        for sequence in 1..=head["sequence"].as_u64().unwrap_or(0) {
+            paths.push(format!("{pool_path}/blocks/{sequence}"));
+        }
+        let mut responses = serde_json::Map::new();
+        for path in paths {
+            let (status, body) = api.get(&path)?;
+            responses.insert(path, json!([status, body]));
+        }
+        let record = json!({
+            "pool_id": pool_hex,
+            "sequencer_key": hex(&sequencer_key),
+            "test_only_sequencer_secret_hex": hex(&sequencer.secret_bytes()),
+            "order_id": hex(&order_id),
+            "responses": responses,
+        });
+        std::fs::write(
+            &target,
+            serde_json::to_string_pretty(&record).map_err(fail("record"))?,
+        )
+        .map_err(fail("save record"))?;
+        println!("        record saved to {target}");
+    }
     drop(daemon);
     let _ = std::fs::remove_file(&scratch_registry);
 

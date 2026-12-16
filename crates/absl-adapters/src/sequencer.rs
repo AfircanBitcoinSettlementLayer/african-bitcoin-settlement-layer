@@ -50,10 +50,9 @@ pub use absl_engine::capacity::FEE_CEILING_SAT_PER_VB;
 pub use absl_engine::committee::{CommitteeRuleError, CommitteeStage, JudgeStep};
 use absl_engine::committee::{
     CommitteeSeat, KeyHolderRuling, SeatClass, check_committee_composition, check_network_size,
-    first_judge_step, judging_duty_holds_new_orders, key_holder_ruling,
+    draw_outside_judges, first_judge_step, judging_duty_holds_new_orders, key_holder_ruling,
     next_judge_step_after_no_answer, outside_judges_per_case, votes_to_decide,
 };
-use sha2::Digest as _;
 
 /// How long the judges of each round have to answer before the next step:
 /// 12 hours for every round, so a case is open through a night in any region.
@@ -66,7 +65,6 @@ pub const WORKING_REFUND_MINIMUM_OUTPUT_SATS: u64 = 546;
 /// Refunds that become ready within this many blocks of the first one are
 /// paid by one transaction. It is also the quiet period before a payout.
 pub const REFUND_ROUND_BLOCKS: u32 = 144;
-const JUDGE_DRAW_DOMAIN: &[u8] = b"ABSL/JUDGE-DRAW/1\0";
 /// A fee reading older than this is treated as unknown, and new orders stop.
 pub const FEE_OBSERVATION_MAX_AGE_SECONDS: u64 = 3_600;
 
@@ -166,6 +164,13 @@ CREATE TABLE IF NOT EXISTS sequencer_judge_draw_members (
     judge_key BLOB NOT NULL CHECK(length(judge_key) = 32),
     answered_at INTEGER CHECK(answered_at IS NULL OR answered_at > 0),
     PRIMARY KEY (pool_id, order_id, round, judge_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_judge_candidates (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    round INTEGER NOT NULL CHECK(round BETWEEN 1 AND 4),
+    payer_key BLOB NOT NULL CHECK(length(payer_key) = 32),
+    PRIMARY KEY (pool_id, order_id, round, payer_key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_judging_pending (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -1213,14 +1218,20 @@ impl SqliteSequencerStore {
         if already {
             return Err(SequencerStoreError::JudgingAlreadyOpen);
         }
-        let eligible = eligible_outside_judges(
-            &transaction,
-            &self.sequencer_key,
-            &context,
-            pool_id,
-            order_id,
-            now,
-        )?;
+        // The list fixed when the appeal was first seen, before the block that
+        // gives the draw value existed. Without one it is fixed now.
+        let mut eligible = judge_candidates(&transaction, pool_id, order_id, 1)?;
+        if eligible.is_empty() && outside_judges_per_case(context.stage) > 0 {
+            eligible = eligible_outside_judges(
+                &transaction,
+                &self.sequencer_key,
+                &context,
+                pool_id,
+                order_id,
+                now,
+            )?;
+            write_judge_candidates(&transaction, pool_id, order_id, 1, &eligible)?;
+        }
         let step = first_judge_step(
             context.stage,
             eligible.len(),
@@ -1298,6 +1309,27 @@ impl SqliteSequencerStore {
                         .optional()?;
                     match seen {
                         None => {
+                            // Fix who can be drawn now, before the block
+                            // that picks among them exists.
+                            if let Ok(context) = judging_context(&connection, pool_id, order_id)
+                                && outside_judges_per_case(context.stage) > 0
+                            {
+                                let eligible = eligible_outside_judges(
+                                    &connection,
+                                    &self.sequencer_key,
+                                    &context,
+                                    pool_id,
+                                    order_id,
+                                    now,
+                                )?;
+                                write_judge_candidates(
+                                    &connection,
+                                    pool_id,
+                                    order_id,
+                                    1,
+                                    &eligible,
+                                )?;
+                            }
                             connection.execute(
                                 "INSERT INTO sequencer_judging_pending(pool_id, order_id, seen_at_height) VALUES(?1, ?2, ?3)",
                                 params![pool_id.as_slice(), order_id.as_slice(), i64::from(tip_height)],
@@ -1324,6 +1356,43 @@ impl SqliteSequencerStore {
             }
         }
         Ok(opened)
+    }
+
+    /// Who could be drawn as an outside judge for an order, per round, and
+    /// the chain height at which the appeal was first seen. The first list is
+    /// fixed at that height, before the block that gives the draw value
+    /// exists. `None` when nothing is recorded for the order.
+    #[allow(clippy::type_complexity)]
+    pub fn judging_candidates(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<(Option<u32>, Vec<(u8, Vec<[u8; 32]>)>)>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let seen: Option<i64> = connection
+            .query_row(
+                "SELECT seen_at_height FROM sequencer_judging_pending WHERE pool_id=?1 AND order_id=?2",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut rounds = Vec::new();
+        for round in 1..=4_u8 {
+            let list = judge_candidates(&connection, pool_id, order_id, round)?;
+            if !list.is_empty() {
+                rounds.push((round, list));
+            }
+        }
+        if seen.is_none() && rounds.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            seen.and_then(|height| u32::try_from(height).ok()),
+            rounds,
+        )))
     }
 
     /// The current judging draw for an order, if one was opened.
@@ -2668,6 +2737,13 @@ impl SqliteSequencerStore {
             .collect::<Result<Vec<_>, _>>()?;
         drop(earlier);
         eligible.retain(|key| !drawn_before.iter().any(|drawn| drawn.as_slice() == key));
+        // Nobody who was not on the first list either: it was fixed before
+        // the draw value was known, and this round reuses that value.
+        let first_list = judge_candidates(&transaction, pool_id, order_id, 1)?;
+        eligible.retain(|key| first_list.contains(key));
+        if matches!(next, JudgeStep::OutsideJudges { .. }) {
+            write_judge_candidates(&transaction, pool_id, order_id, draw.round + 1, &eligible)?;
+        }
         let step = match next {
             JudgeStep::OutsideJudges { .. }
                 if eligible.len() < outside_judges_per_case(context.stage) =>
@@ -4834,27 +4910,18 @@ fn write_judge_draw(
     entropy: [u8; 32],
     now: u64,
     context: &JudgingContext,
-    mut eligible: Vec<[u8; 32]>,
+    eligible: Vec<[u8; 32]>,
 ) -> Result<JudgeDraw, SequencerStoreError> {
     let judges: Vec<[u8; 32]> = match step {
         JudgeStep::KeyHolders | JudgeStep::KeyHoldersSecondVote => context.seat_operators.clone(),
-        JudgeStep::OutsideJudges { .. } => {
-            // Order the eligible judges by a hash nobody could steer without
-            // choosing the entropy, and take the first few.
-            eligible.sort_by_key(|key| {
-                let mut hash = sha2::Sha256::new();
-                hash.update(JUDGE_DRAW_DOMAIN);
-                hash.update(entropy);
-                hash.update(pool_id);
-                hash.update(order_id);
-                hash.update([round]);
-                hash.update(key);
-                let digest: [u8; 32] = hash.finalize().into();
-                digest
-            });
-            eligible.truncate(outside_judges_per_case(context.stage));
-            eligible
-        }
+        JudgeStep::OutsideJudges { .. } => draw_outside_judges(
+            &entropy,
+            &pool_id,
+            &order_id,
+            round,
+            &eligible,
+            outside_judges_per_case(context.stage),
+        ),
     };
     let deadline = now
         .checked_add(JUDGE_ANSWER_WINDOW_SECONDS)
@@ -4897,6 +4964,48 @@ fn write_judge_draw(
         deadline,
         judges: judges.into_iter().map(|key| (key, None)).collect(),
     })
+}
+
+/// The published list of who could be drawn in one round, in key order.
+fn judge_candidates(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    round: u8,
+) -> Result<Vec<[u8; 32]>, SequencerStoreError> {
+    let mut statement = connection.prepare(
+        "SELECT payer_key FROM sequencer_judge_candidates WHERE pool_id=?1 AND order_id=?2 AND round=?3 ORDER BY payer_key",
+    )?;
+    let rows = statement
+        .query_map(
+            params![pool_id.as_slice(), order_id.as_slice(), i64::from(round)],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.iter()
+        .map(|key| fixed::<32>(key, "payer key"))
+        .collect()
+}
+
+fn write_judge_candidates(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    round: u8,
+    candidates: &[[u8; 32]],
+) -> Result<(), SequencerStoreError> {
+    for key in candidates {
+        connection.execute(
+            "INSERT OR IGNORE INTO sequencer_judge_candidates(pool_id, order_id, round, payer_key) VALUES(?1, ?2, ?3, ?4)",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                i64::from(round),
+                key.as_slice()
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// The latest draw for an order with its entropy and whether it is closed.

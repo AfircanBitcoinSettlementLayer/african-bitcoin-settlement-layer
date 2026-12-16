@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use absl_engine::{
     committee::{
         CommitteeSeat, CommitteeStage, KeyHolderRuling, SeatClass, check_committee_composition,
-        key_holder_ruling, votes_to_decide,
+        draw_outside_judges, key_holder_ruling, outside_judges_per_case, votes_to_decide,
     },
     lifecycle::PAID_APPEAL_WINDOW_SECONDS,
 };
@@ -593,6 +593,71 @@ pub fn check_pool(
                         "order {name}: an outside judge holds one of the pool's keys or is its provider"
                     ));
                 }
+                // Repeat the draw from the published list.
+                let stage = stage.ok_or("an outside-judge decision on a pool with no committee")?;
+                let entropy = fixed32(text(&judging, "draw_entropy")?)?;
+                let listed = fetch(
+                    source,
+                    &format!("{pool}/orders/{}/judging/candidates", hex(order_id)),
+                )
+                .map_err(|_| {
+                    format!("order {name}: the list of who could be drawn is not published")
+                })?;
+                let mut lists: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
+                for entry in listed
+                    .get("rounds")
+                    .and_then(Value::as_array)
+                    .ok_or("the candidates answer has no rounds")?
+                {
+                    let round = entry
+                        .get("round")
+                        .and_then(Value::as_u64)
+                        .ok_or("a candidates round has no number")?;
+                    let keys = entry
+                        .get("candidates")
+                        .and_then(Value::as_array)
+                        .ok_or("a candidates round has no list")?
+                        .iter()
+                        .map(|key| fixed32(key.as_str().ok_or("a candidate is not text")?))
+                        .collect::<Finding<Vec<_>>>()?;
+                    lists.insert(round, keys);
+                }
+                let candidates = lists.get(&u64::from(ruling.round)).ok_or_else(|| {
+                    format!("order {name}: no list is published for the round that decided")
+                })?;
+                if candidates
+                    .iter()
+                    .any(|key| seat_operators.contains(key) || *key == registered.provider_key)
+                {
+                    return Err(format!(
+                        "order {name}: the list of who could be drawn names a key holder or the provider"
+                    ));
+                }
+                if ruling.round > 1 {
+                    let first = lists.get(&1).ok_or_else(|| {
+                        format!("order {name}: the first list of who could be drawn is missing")
+                    })?;
+                    if candidates.iter().any(|key| !first.contains(key)) {
+                        return Err(format!(
+                            "order {name}: a later list names someone who was not on the first list"
+                        ));
+                    }
+                }
+                let mut asked = judges.clone();
+                asked.sort_unstable();
+                if draw_outside_judges(
+                    &entropy,
+                    &pool_id,
+                    order_id,
+                    ruling.round,
+                    candidates,
+                    outside_judges_per_case(stage),
+                ) != asked
+                {
+                    return Err(format!(
+                        "order {name}: the judges asked are not the ones the draw picks from the published list"
+                    ));
+                }
                 outside_draws += 1;
             }
             JudgingBody::KeyHolders | JudgingBody::KeyHoldersSecondVote => {
@@ -650,6 +715,11 @@ pub fn check_pool(
         "judging: {} appeals, {} decided; {} votes, each signed by a judge who was asked; every decision follows from its votes",
         report.appeals, report.decisions, report.votes
     ));
+    if outside_draws > 0 {
+        report.checked.push(format!(
+            "draws: {outside_draws} outside-judge draw(s) repeated from the published list of who could be drawn; the judges asked are the ones it picks"
+        ));
+    }
 
     // ---- What this cannot establish -------------------------------------
     report.not_checked.push(
@@ -667,7 +737,7 @@ pub fn check_pool(
     }
     if outside_draws > 0 {
         report.not_checked.push(format!(
-            "that the {outside_draws} outside-judge draw(s) picked the right judges: the list of who could be drawn is not published yet"
+            "that the list behind the {outside_draws} outside-judge draw(s) is complete and was fixed before the draw block: a payer can look for its own key, and only someone who read the list before that block can vouch for the timing"
         ));
     }
     report.not_checked.push(

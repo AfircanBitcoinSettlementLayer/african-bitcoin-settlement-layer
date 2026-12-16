@@ -1131,6 +1131,10 @@ pub fn router(state: AppState) -> Router {
             get(order_judging),
         )
         .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/judging/candidates",
+            get(order_judging_candidates),
+        )
+        .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/votes",
             post(submit_judge_vote),
         )
@@ -1734,6 +1738,37 @@ async fn pool_registration(
 }
 
 /// Public: who was asked to judge an appealed order, and by when.
+/// Who could be drawn as an outside judge, published as soon as the appeal
+/// is seen and before the block that picks among them exists.
+async fn order_judging_candidates(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let (seen_at_height, rounds) = state
+        .store
+        .judging_candidates(pool_id, order_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no appeal has been seen for this order",
+        })?;
+    let rounds: Vec<_> = rounds
+        .iter()
+        .map(|(round, keys)| {
+            json!({
+                "round": round,
+                "candidates": keys.iter().map(|key| encode_hex(key)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "seen_at_height": seen_at_height,
+        "rounds": rounds,
+    })))
+}
+
 async fn order_judging(
     State(state): State<AppState>,
     Path((pool_hex, order_hex)): Path<(String, String)>,

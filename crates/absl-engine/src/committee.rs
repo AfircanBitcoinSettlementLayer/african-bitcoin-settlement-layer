@@ -272,6 +272,47 @@ pub const fn outside_judges_per_case(stage: CommitteeStage) -> usize {
     }
 }
 
+/// Domain of the hash that orders the candidates of an outside-judge draw.
+pub const JUDGE_DRAW_DOMAIN: &[u8] = b"ABSL/JUDGE-DRAW/1\0";
+
+/// Draw the outside judges of one round from the published list of who could
+/// be drawn. The candidates are ordered by a hash of the draw value, the pool,
+/// the order, the round and their own key, and the first `count` are taken.
+/// Nobody can steer the result without choosing the draw value, and anyone who
+/// holds the list can repeat it. The input order of `candidates` does not
+/// matter; a key listed twice counts once. The judges are returned in key
+/// order.
+#[must_use]
+pub fn draw_outside_judges(
+    entropy: &[u8; 32],
+    pool_id: &[u8; 32],
+    order_id: &[u8; 32],
+    round: u8,
+    candidates: &[[u8; 32]],
+    count: usize,
+) -> Vec<[u8; 32]> {
+    use sha2::Digest;
+    let mut ranked: Vec<([u8; 32], [u8; 32])> = candidates
+        .iter()
+        .map(|key| {
+            let mut hash = sha2::Sha256::new();
+            hash.update(JUDGE_DRAW_DOMAIN);
+            hash.update(entropy);
+            hash.update(pool_id);
+            hash.update(order_id);
+            hash.update([round]);
+            hash.update(key);
+            let rank: [u8; 32] = hash.finalize().into();
+            (rank, *key)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup();
+    let mut judges: Vec<[u8; 32]> = ranked.into_iter().take(count).map(|(_, key)| key).collect();
+    judges.sort_unstable();
+    judges
+}
+
 /// Votes for the same outcome that decide a case: a strict majority of the
 /// judges asked. Two of three, three of five, five of nine.
 #[must_use]

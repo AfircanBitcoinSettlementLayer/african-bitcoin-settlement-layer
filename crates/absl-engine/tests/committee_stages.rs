@@ -303,3 +303,43 @@ fn a_refund_needs_the_signers_and_a_split_goes_to_a_second_vote_before_it_binds(
     // Impossible counts settle nothing.
     assert_eq!(key_holder_ruling(3, 2, 3, 3, false), Undecided);
 }
+
+#[test]
+fn an_outside_judge_draw_depends_only_on_the_list_and_the_draw_value() {
+    use absl_engine::committee::draw_outside_judges;
+    let list: Vec<[u8; 32]> = (1..=9_u8).map(|n| [n; 32]).collect();
+    let draw = draw_outside_judges(&[7; 32], &[1; 32], &[2; 32], 1, &list, 3);
+    assert_eq!(draw.len(), 3);
+    assert!(draw.windows(2).all(|pair| pair[0] < pair[1]));
+    // The order the list is given in, or a key listed twice, changes nothing.
+    let mut shuffled: Vec<[u8; 32]> = list.iter().rev().copied().collect();
+    shuffled.push([4; 32]);
+    assert_eq!(
+        draw_outside_judges(&[7; 32], &[1; 32], &[2; 32], 1, &shuffled, 3),
+        draw
+    );
+    // Another draw value, pool, order or round gives another ranking.
+    let others = [
+        draw_outside_judges(&[8; 32], &[1; 32], &[2; 32], 1, &list, 9),
+        draw_outside_judges(&[7; 32], &[3; 32], &[2; 32], 1, &list, 9),
+        draw_outside_judges(&[7; 32], &[1; 32], &[4; 32], 1, &list, 9),
+        draw_outside_judges(&[7; 32], &[1; 32], &[2; 32], 2, &list, 9),
+    ];
+    // Asked for all nine, every draw returns the whole list.
+    assert!(others.iter().all(|all| *all == list));
+    let picks: Vec<Vec<[u8; 32]>> = [
+        ([8; 32], [1; 32], [2; 32], 1),
+        ([7; 32], [1; 32], [2; 32], 2),
+    ]
+    .iter()
+    .map(|(entropy, pool, order, round)| {
+        draw_outside_judges(entropy, pool, order, *round, &list, 3)
+    })
+    .collect();
+    assert!(picks.iter().any(|pick| *pick != draw));
+    // Fewer candidates than seats: everyone on the list, no more.
+    assert_eq!(
+        draw_outside_judges(&[7; 32], &[1; 32], &[2; 32], 1, &list[..2], 3).len(),
+        2
+    );
+}

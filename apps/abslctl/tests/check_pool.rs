@@ -18,6 +18,9 @@ use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde_json::{Value, json};
 
 const FIXTURE: &str = include_str!("fixtures/stage_one_refund_record.json");
+/// The same kind of record from a stage-two run: three outside judges drawn
+/// by lot from six registered payers.
+const STAGE_TWO: &str = include_str!("fixtures/stage_two_refund_record.json");
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -54,7 +57,11 @@ impl Source for Recorded {
 
 impl Recorded {
     fn load() -> Self {
-        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        Self::load_from(FIXTURE)
+    }
+
+    fn load_from(text: &str) -> Self {
+        let fixture: Value = serde_json::from_str(text).unwrap();
         let responses = fixture["responses"]
             .as_object()
             .unwrap()
@@ -92,6 +99,10 @@ impl Recorded {
 
     fn judging_path(&self) -> String {
         self.path(&format!("orders/{}/judging", self.order))
+    }
+
+    fn candidates_path(&self) -> String {
+        self.path(&format!("orders/{}/judging/candidates", self.order))
     }
 
     /// Change one published answer.
@@ -312,4 +323,85 @@ fn a_refund_recorded_for_less_than_the_order_is_rejected() {
     let mut record = Recorded::load();
     record.change(&refund, |answer| answer["paid_at"] = Value::Null);
     assert!(record.finding().contains("before the service recorded"));
+}
+
+#[test]
+fn an_outside_judge_draw_is_repeated_from_the_published_list() {
+    let record = Recorded::load_from(STAGE_TWO);
+    let report = record.check().unwrap();
+    assert!(
+        report
+            .checked
+            .iter()
+            .any(|line| line.starts_with("draws: 1"))
+    );
+    // What the list cannot show is stated.
+    assert!(
+        report
+            .not_checked
+            .iter()
+            .any(|line| line.contains("fixed before the draw block"))
+    );
+}
+
+#[test]
+fn judges_the_published_list_does_not_pick_are_rejected() {
+    let judges: Vec<String> = Recorded::load_from(STAGE_TWO).responses
+        [&Recorded::load_from(STAGE_TWO).judging_path()]
+        .1["judges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|judge| judge["judge_key"].as_str().unwrap().to_owned())
+        .collect();
+
+    // A list without one of the judges who were asked.
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let path = record.candidates_path();
+    record.change(&path, |listed| {
+        listed["rounds"][0]["candidates"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|key| key.as_str() != Some(judges[0].as_str()));
+    });
+    assert!(record.finding().contains("not the ones the draw picks"));
+
+    // Another draw value: the same list picks other judges.
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let path = record.judging_path();
+    record.change(&path, |judging| {
+        judging["draw_entropy"] = json!(hex(&[9; 32]));
+    });
+    assert!(record.finding().contains("not the ones the draw picks"));
+
+    // No list at all.
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let path = record.candidates_path();
+    record.responses.remove(&path);
+    assert!(record.finding().contains("is not published"));
+}
+
+#[test]
+fn a_list_that_names_a_key_holder_or_the_provider_is_rejected() {
+    let mut record = Recorded::load_from(STAGE_TWO);
+    let committee = record.responses[&record.path("committee")].1.clone();
+    let seat = absl_protocol::committee_seat::SignedCommitteeSeatV1::decode(&unhex(
+        committee["seats"][0]["seat_hex"]
+            .as_str()
+            .or_else(|| committee["seats"][0]["record_hex"].as_str())
+            .unwrap(),
+    ))
+    .unwrap();
+    let path = record.candidates_path();
+    record.change(&path, |listed| {
+        listed["rounds"][0]["candidates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(hex(&seat.record.operator_key)));
+    });
+    assert!(
+        record
+            .finding()
+            .contains("names a key holder or the provider")
+    );
 }
