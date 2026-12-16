@@ -114,7 +114,11 @@ The daemon checks the seats, verifies the collateral on both nodes, signs the
 registration, starts watching the pool on its next timer run and saves it to
 its pools file. The request is signed with the sequencer key; an unsigned one
 is refused. Only funding and mining are done outside the daemon, with
-`bitcoin-cli`. The run ends by checking the pool's whole public record with
+`bitcoin-cli`. After the refund the
+run shows the short pool accept a second order, then has the provider top it
+up by choice: its wallet signs its own input, two key holders sign the
+collateral input, and the daemon broadcasts the transaction and registers the
+full pool. The run ends by checking the first pool's whole public record with
 `abslctl check-pool`, which holds no key and does not trust the daemon. The daemon's log and ledger database are written beside the
 node directories.
 

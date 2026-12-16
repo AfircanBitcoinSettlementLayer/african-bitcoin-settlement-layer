@@ -937,8 +937,8 @@ fn run() -> Step<()> {
         "the old pool is retired and points at its successor",
     )?;
     check(
-        new.collateral_verified && new.below_stage_size && !new.halted,
-        "the successor is verified but below 1,000,000, so it waits for a top-up",
+        new.collateral_verified && new.below_stage_size && !new.below_floor && !new.halted,
+        "the successor is verified and short of 1,000,000; above 500,000 it keeps taking orders",
     )?;
     chain
         .verifier

@@ -2245,7 +2245,7 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
 fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_it() {
     use absl_adapters::{
         bitcoin_tx::{StageUpRequestV1, TopUpInputV1, build_top_up_transaction_v1},
-        sequencer::SuccessionReason,
+        sequencer::{SuccessionReason, TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding},
     };
     use miniscript::bitcoin::{
         OutPoint, ScriptBuf, Transaction, Txid,
@@ -2352,8 +2352,8 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     ));
 
     // The old pool is retired and points at its successor. The successor has
-    // the same committee and seats, but is below stage two's fixed size, so
-    // neither takes new orders.
+    // the same committee and seats. It is below stage two's size but above
+    // half of it, so it keeps running with a smaller order limit.
     let old = fixture
         .store
         .pool_status(pool_id, paid_at)
@@ -2367,7 +2367,7 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         .unwrap()
         .unwrap();
     assert_eq!(new.committee_stage, Some(CommitteeStage::Two));
-    assert!(new.below_stage_size && new.collateral_verified);
+    assert!(new.below_stage_size && !new.below_floor && new.collateral_verified);
     assert_eq!(new.successor_pool_id, None);
     assert_eq!(fixture.store.committee_seats(short_pool).unwrap().len(), 5);
     assert_eq!(fixture.store.collateral_pool(pool_id).unwrap(), short_pool);
@@ -2377,12 +2377,11 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
             .submit_intent(&fixture.intent(pool_id, PAYER, 70, paid_at), paid_at + 5),
         Err(SequencerStoreError::PoolRetired)
     ));
-    assert!(matches!(
-        fixture
-            .store
-            .submit_intent(&fixture.intent(short_pool, PAYER, 71, paid_at), paid_at + 5),
-        Err(SequencerStoreError::PoolBelowStageSize)
-    ));
+    // The provider is not asked to top up: the short pool takes a new order.
+    fixture
+        .store
+        .submit_intent(&fixture.intent(short_pool, PAYER, 71, paid_at), paid_at + 5)
+        .unwrap();
 
     // The provider tops the pool back up to exactly 2,000,000, under the
     // same committee script, paying the fee from its own input.
@@ -2409,7 +2408,131 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     };
     assert!(build_top_up_transaction_v1(&top_up_request(1_990_000)).is_err());
     assert!(build_top_up_transaction_v1(&top_up_request(1_979_000)).is_err());
-    let top_up = serialize(&build_top_up_transaction_v1(&top_up_request(2_000_000)).unwrap());
+    let unsigned_top_up =
+        serialize(&build_top_up_transaction_v1(&top_up_request(2_000_000)).unwrap());
+
+    // The provider asks for the top-up and it goes out for signing. Only the
+    // pool that holds the collateral now can be topped up, and only to the
+    // stage's size.
+    let funding = [TopUpFunding {
+        outpoint: PoolOutPointV1 {
+            txid: [77; 32],
+            vout: 0,
+        },
+        value_sats: 100_000,
+        script_pubkey: refund_script(),
+    }];
+    let asked_at = paid_at + 100;
+    let ask = |request: &PoolCollateralRequest, target: u64| {
+        fixture.store.open_top_up(
+            request,
+            &funding,
+            target,
+            Some(refund_script()),
+            5_000,
+            546,
+            asked_at,
+        )
+    };
+    assert!(matches!(
+        ask(&collateral, 2_000_000),
+        Err(SequencerStoreError::PoolRetired)
+    ));
+    assert!(matches!(
+        ask(&leftover, 1_990_000),
+        Err(SequencerStoreError::TopUpTransaction(_))
+    ));
+    assert!(fixture.store.top_up(short_pool).unwrap().is_none());
+    let out = ask(&leftover, 2_000_000).unwrap();
+    assert_eq!(out.raw_transaction, unsigned_top_up);
+    assert_eq!(
+        (
+            out.signatures_needed,
+            out.provider_inputs,
+            out.miner_fee_sats
+        ),
+        (4, 1, 5_000)
+    );
+    assert_eq!(out.deadline, asked_at + TOP_UP_SIGNING_WINDOW_SECONDS);
+    assert!(matches!(
+        ask(&leftover, 2_000_000),
+        Err(SequencerStoreError::TopUpAlreadyOpen)
+    ));
+    // A signature must be a committee key's over this transaction.
+    assert!(matches!(
+        fixture
+            .store
+            .submit_top_up_signature(short_pool, key(99), sign_refund(99, out.sighash)),
+        Err(SequencerStoreError::InvalidTopUpSignature)
+    ));
+    assert!(matches!(
+        fixture
+            .store
+            .submit_top_up_signature(short_pool, key(1), sign_refund(1, [8; 32])),
+        Err(SequencerStoreError::InvalidTopUpSignature)
+    ));
+    // Four of the five key holders sign. Without the provider's own
+    // signature on its input the transaction is still not complete.
+    let mut held = out.clone();
+    for seed in 1..=4 {
+        held = fixture
+            .store
+            .submit_top_up_signature(short_pool, key(seed), sign_refund(seed, out.sighash))
+            .unwrap();
+    }
+    assert_eq!(held.signatures.len(), 4);
+    assert!(held.signed_transaction.is_none());
+    assert!(fixture.store.top_ups_to_broadcast().unwrap().is_empty());
+    // The provider's witness goes on its own input, never on the collateral.
+    let provider_witness = vec![vec![1_u8; 72], vec![2_u8; 33]];
+    for wrong_input in [0, 2] {
+        assert!(matches!(
+            fixture
+                .store
+                .submit_top_up_witness(short_pool, wrong_input, &provider_witness),
+            Err(SequencerStoreError::InvalidTopUpWitness)
+        ));
+    }
+    let complete = fixture
+        .store
+        .submit_top_up_witness(short_pool, 1, &provider_witness)
+        .unwrap();
+    let top_up = complete.signed_transaction.clone().unwrap();
+    let signed_top_up: Transaction = deserialize(&top_up).unwrap();
+    // Same transaction id as the unsigned one; the collateral input carries
+    // one item per committee key, the script and the control block.
+    assert_eq!(signed_top_up.compute_txid().to_byte_array(), out.txid);
+    assert_eq!(signed_top_up.input[0].witness.len(), 5 + 2);
+    assert_eq!(
+        signed_top_up.input[0]
+            .witness
+            .iter()
+            .filter(|item| item.len() == 64)
+            .count(),
+        4
+    );
+    assert_eq!(signed_top_up.input[1].witness.to_vec(), provider_witness);
+    assert_eq!(
+        fixture.store.top_ups_to_broadcast().unwrap(),
+        vec![(short_pool, top_up.clone())]
+    );
+    fixture
+        .store
+        .record_top_up_broadcast(short_pool, asked_at + 60)
+        .unwrap();
+    assert!(fixture.store.top_ups_to_broadcast().unwrap().is_empty());
+    // Once it is with the Bitcoin nodes nothing about it can be changed.
+    assert!(matches!(
+        fixture
+            .store
+            .submit_top_up_witness(short_pool, 1, &provider_witness),
+        Err(SequencerStoreError::InvalidTopUpWitness)
+    ));
+    assert_eq!(
+        fixture.store.close_finished_top_ups(asked_at + 70).unwrap(),
+        0
+    );
+
     let full = successor_of(&leftover, &top_up, 0);
     let topped_at = paid_at + 1_000;
     // A top-up is checked in full: the nodes must show exactly the fixed size.
@@ -2453,6 +2576,9 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         .unwrap()
         .unwrap();
     assert!(!status.below_stage_size);
+    // The top-up is finished with once its pool has a successor.
+    assert_eq!(fixture.store.close_finished_top_ups(topped_at).unwrap(), 1);
+    assert!(fixture.store.top_up(short_pool).unwrap().unwrap().closed);
     // The topped-up pool takes orders again.
     fixture
         .store

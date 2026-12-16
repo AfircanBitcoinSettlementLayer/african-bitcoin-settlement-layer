@@ -64,6 +64,9 @@ pub const OPERATOR_REGISTER_POOL_ROUTE: &str = "/v1/operator/pools";
 pub struct OperatorContext {
     verifier: Arc<BitcoinCoreQuorumVerifier>,
     newly_registered: Arc<Mutex<Vec<PoolCollateralRequest>>>,
+    /// Every pool the collateral monitor watches, successors included, as of
+    /// its last run.
+    watched: Arc<Mutex<Vec<PoolCollateralRequest>>>,
     pools_file: PathBuf,
 }
 
@@ -242,12 +245,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let newly_registered = Arc::new(Mutex::new(Vec::new()));
+    let watched = Arc::new(Mutex::new(with_recorded_successors(
+        &store,
+        monitor_requests.clone(),
+    )));
     let state = AppState {
         store: store.clone(),
         signing_key: Arc::new(secret),
         operator: Some(Arc::new(OperatorContext {
             verifier: verifier.clone(),
             newly_registered: newly_registered.clone(),
+            watched: watched.clone(),
             pools_file,
         })),
     };
@@ -277,6 +285,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             monitor_store,
             monitor_requests,
             newly_registered,
+            watched,
             recheck_interval,
             monitor_key,
         )
@@ -761,6 +770,53 @@ fn with_recorded_successors(
     requests
 }
 
+/// Hand fully signed top-ups to the Bitcoin nodes, and close the ones that
+/// are finished with. A top-up the nodes refuse goes back to the provider:
+/// its witnesses are dropped so that correct ones can be sent.
+fn advance_top_ups(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+) {
+    let now = unix_time();
+    for (pool_id, signed) in store.top_ups_to_broadcast().unwrap_or_default() {
+        let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
+            continue;
+        };
+        match verifier.broadcast_top_up(request, &signed) {
+            Ok(RefundChainState::Seen { .. }) => {
+                if store.record_top_up_broadcast(pool_id, now).is_ok() {
+                    eprintln!("top-up of pool {} broadcast", encode_hex(&pool_id));
+                }
+            }
+            Ok(RefundChainState::NotSeen) => {}
+            Ok(RefundChainState::SpentByAnotherTransaction { .. }) => eprintln!(
+                "top-up of pool {} cannot be broadcast: the collateral was spent by another transaction",
+                encode_hex(&pool_id)
+            ),
+            // With both nodes answering, an error on sending means the node
+            // refused the transaction itself.
+            Err(error) if verifier.agreed_tip().is_ok() => {
+                let _ = store.reopen_refused_top_up(pool_id);
+                eprintln!(
+                    "top-up of pool {} was refused by the Bitcoin node ({}); the provider's witnesses were dropped and must be sent again",
+                    encode_hex(&pool_id),
+                    error.reason_code()
+                );
+            }
+            Err(error) => eprintln!(
+                "top-up of pool {} not broadcast: {}",
+                encode_hex(&pool_id),
+                error.reason_code()
+            ),
+        }
+    }
+    match store.close_finished_top_ups(now) {
+        Ok(0) | Err(_) => {}
+        Ok(closed) => eprintln!("top-ups: {closed} closed"),
+    }
+}
+
 /// Register the successor of every pool whose collateral was spent by a paid
 /// refund or by a top-up that both nodes show at least
 /// [`REFUND_CONFIRMATIONS`] deep. Returns the new pools' collateral
@@ -861,6 +917,7 @@ async fn revalidation_worker(
     store: Arc<SqliteSequencerStore>,
     requests: Vec<PoolCollateralRequest>,
     newly_registered: Arc<Mutex<Vec<PoolCollateralRequest>>>,
+    watched: Arc<Mutex<Vec<PoolCollateralRequest>>>,
     interval: Duration,
     signing_key: Arc<SecretKey>,
 ) {
@@ -973,6 +1030,26 @@ async fn revalidation_worker(
                 requests.extend(added);
             }
         }
+        if !requests.is_empty() {
+            let verifier_for_top_ups = verifier.clone();
+            let store_for_top_ups = store.clone();
+            let requests_for_top_ups = requests.clone();
+            if tokio::task::spawn_blocking(move || {
+                advance_top_ups(
+                    &verifier_for_top_ups,
+                    &store_for_top_ups,
+                    &requests_for_top_ups,
+                );
+            })
+            .await
+            .is_err()
+            {
+                eprintln!("top-up tick task failed");
+            }
+        }
+        if let Ok(mut known) = watched.lock() {
+            known.clone_from(&requests);
+        }
         for request in &requests {
             // A pool whose collateral has moved on is retired: its output is
             // spent for good and its successor is watched instead.
@@ -1037,6 +1114,18 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/providers", post(admit_provider))
         .route("/v1/pools/{pool_id}/committee", get(pool_committee))
         .route("/v1/pools/{pool_id}/registration", get(pool_registration))
+        .route(
+            "/v1/pools/{pool_id}/top-up",
+            get(pool_top_up).post(request_top_up),
+        )
+        .route(
+            "/v1/pools/{pool_id}/top-up/signatures",
+            post(submit_top_up_signature),
+        )
+        .route(
+            "/v1/pools/{pool_id}/top-up/witnesses",
+            post(submit_top_up_witnesses),
+        )
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging",
             get(order_judging),
@@ -1300,6 +1389,327 @@ async fn pool_committee(
         })
         .collect();
     Ok(Json(json!({"pool_id": pool_hex, "seats": seats})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopUpInputBody {
+    /// Transaction id as Bitcoin Core prints it.
+    txid: String,
+    vout: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopUpRequestBody {
+    inputs: Vec<TopUpInputBody>,
+    /// Left out, the pool is topped up to its stage's size.
+    #[serde(default)]
+    new_collateral_sats: Option<u64>,
+    /// Where what is left of the provider's inputs goes.
+    #[serde(default)]
+    change_script_pubkey_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopUpWitnessBody {
+    index: u32,
+    witness: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopUpWitnessesBody {
+    inputs: Vec<TopUpWitnessBody>,
+}
+
+fn top_up_json(top_up: &absl_adapters::sequencer::TopUpSigning) -> serde_json::Value {
+    json!({
+        "pool_id": encode_hex(&top_up.pool_id),
+        "txid": encode_hex(&top_up.txid.iter().rev().copied().collect::<Vec<_>>()),
+        "raw_transaction_hex": encode_hex(&top_up.raw_transaction),
+        "sighash": encode_hex(&top_up.sighash),
+        "collateral_sats": top_up.collateral_sats,
+        "new_collateral_sats": top_up.new_collateral_sats,
+        "miner_fee_sats": top_up.miner_fee_sats,
+        "provider_inputs": top_up.provider_inputs,
+        "signatures_needed": top_up.signatures_needed,
+        "signatures": top_up
+            .signatures
+            .iter()
+            .map(|(key, signature)| {
+                json!({"committee_key": encode_hex(key), "signature": encode_hex(signature)})
+            })
+            .collect::<Vec<_>>(),
+        "provider_witnesses_held": top_up.witnesses_held,
+        "opened_at": top_up.opened_at,
+        "sign_by": top_up.deadline,
+        "signed_transaction_hex": top_up.signed_transaction.as_deref().map(encode_hex),
+        "broadcast_at": top_up.broadcast_at,
+        "closed": top_up.closed,
+    })
+}
+
+/// Check that a request to `route` is signed by the pool's provider key.
+fn provider_signed(
+    state: &AppState,
+    pool_id: [u8; 32],
+    route: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(), ApiError> {
+    let unauthorized = ApiError {
+        code: StatusCode::UNAUTHORIZED,
+        message: "the request is not signed by the pool's provider key, or its time is too far off",
+    };
+    let registration = state
+        .store
+        .pool_registration(pool_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "unknown pool",
+        })?;
+    let issued_at = headers
+        .get(OPERATOR_TIME_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let signature = headers
+        .get(OPERATOR_SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| decode_fixed::<64>(value).ok());
+    match (issued_at, signature) {
+        (Some(issued_at), Some(signature))
+            if verify_operator_request(
+                route,
+                issued_at,
+                body,
+                &signature,
+                &registration.record.provider_key,
+                unix_time(),
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(unauthorized),
+    }
+}
+
+/// The provider asks to top its pool up. It names its own coins to add; the
+/// service looks them up on both nodes, sets the miner fee from the fee
+/// reading, builds the transaction and puts it out for signing. The request
+/// is signed with the pool's provider key.
+async fn request_top_up(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request().into_response())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/top-up"),
+        &headers,
+        &body,
+    )
+    .map_err(IntoResponse::into_response)?;
+    let operator = state.operator.clone().ok_or_else(|| {
+        ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "this service has no Bitcoin nodes attached",
+        }
+        .into_response()
+    })?;
+    let parsed: TopUpRequestBody =
+        serde_json::from_slice(&body).map_err(|_| bad_request().into_response())?;
+    let mut outpoints = Vec::with_capacity(parsed.inputs.len());
+    for input in &parsed.inputs {
+        let mut txid =
+            decode_fixed::<32>(&input.txid).map_err(|()| bad_request().into_response())?;
+        txid.reverse();
+        outpoints.push(PoolOutPointV1 {
+            txid,
+            vout: input.vout,
+        });
+    }
+    let change = parsed
+        .change_script_pubkey_hex
+        .as_deref()
+        .map(decode_hex)
+        .transpose()
+        .map_err(|()| bad_request().into_response())?;
+    let request = operator
+        .watched
+        .lock()
+        .ok()
+        .and_then(|watched| {
+            watched
+                .iter()
+                .find(|request| request.pool_id == pool_id)
+                .cloned()
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "the collateral monitor is not watching this pool yet; try again after its next run"})),
+            )
+                .into_response()
+        })?;
+    let store = state.store.clone();
+    let verifier = operator.verifier.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        use absl_adapters::{
+            bitcoin_descriptor::build_block7_state_descriptors_v1,
+            bitcoin_tx::top_up_vbytes,
+            sequencer::{TopUpFunding, WORKING_REFUND_MINIMUM_OUTPUT_SATS},
+        };
+        let key_holders = request.key_profile.committee_keys.len();
+        let rules = absl_adapters::sequencer::CommitteeStage::for_key_holders(key_holders)
+            .ok_or("the pool has no staged committee")?
+            .rules();
+        let funding = outpoints
+            .iter()
+            .map(|outpoint| {
+                verifier
+                    .agreed_confirmed_output(*outpoint)
+                    .map(|found| TopUpFunding {
+                        outpoint: *outpoint,
+                        value_sats: found.value_sats,
+                        script_pubkey: found.script_pubkey,
+                    })
+                    .map_err(|error| {
+                        format!(
+                            "an input is not a confirmed unspent output on both nodes: {}",
+                            error.reason_code()
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let vbytes = request
+            .key_profile
+            .clone()
+            .validate()
+            .ok()
+            .and_then(|profile| {
+                build_block7_state_descriptors_v1(&profile, request.nums_tweaks).ok()
+            })
+            .and_then(|descriptors| {
+                top_up_vbytes(
+                    descriptors.c.leaves.first()?,
+                    key_holders,
+                    rules.threshold,
+                    funding.len(),
+                )
+            })
+            .ok_or("the pool's collateral script could not be rebuilt")?;
+        let feerate = store
+            .payout_feerate_sat_per_vb(request.chain_genesis_hash)
+            .map_err(|error| error.to_string())?;
+        store
+            .open_top_up(
+                &request,
+                &funding,
+                parsed
+                    .new_collateral_sats
+                    .unwrap_or(rules.min_collateral_sats),
+                change,
+                vbytes.saturating_mul(feerate),
+                WORKING_REFUND_MINIMUM_OUTPUT_SATS,
+                unix_time(),
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| {
+        ApiError {
+            code: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "top-up task failed",
+        }
+        .into_response()
+    })?
+    // The caller is the pool's provider, so the refusal is given in full.
+    .map_err(|reason| (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response())?;
+    eprintln!(
+        "top-up of pool {pool_hex} to {} sats is out for signing",
+        opened.new_collateral_sats
+    );
+    Ok((StatusCode::CREATED, Json(top_up_json(&opened))).into_response())
+}
+
+/// Public: the pool's latest top-up: the transaction, what each key holder
+/// signs, and who has signed.
+async fn pool_top_up(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let top_up = state
+        .store
+        .top_up(pool_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "this pool has no top-up",
+        })?;
+    Ok(Json(top_up_json(&top_up)))
+}
+
+/// A key holder submits its committee key's signature on the top-up
+/// transaction. The signature is the proof; no other authentication is used.
+async fn submit_top_up_signature(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<RefundSignatureBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let committee_key = decode_fixed::<32>(&body.committee_key_hex).map_err(|()| bad_request())?;
+    let signature = decode_fixed::<64>(&body.signature_hex).map_err(|()| bad_request())?;
+    let top_up = state
+        .store
+        .submit_top_up_signature(pool_id, committee_key, signature)
+        .map_err(map_store_error)?;
+    Ok((StatusCode::ACCEPTED, Json(top_up_json(&top_up))))
+}
+
+/// The provider submits the witnesses for its own inputs of the top-up, as
+/// its wallet produced them. The request is signed with the provider key.
+async fn submit_top_up_witnesses(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/top-up/witnesses"),
+        &headers,
+        &body,
+    )?;
+    let parsed: TopUpWitnessesBody = serde_json::from_slice(&body).map_err(|_| bad_request())?;
+    if parsed.inputs.is_empty() {
+        return Err(bad_request());
+    }
+    let mut top_up = None;
+    for input in &parsed.inputs {
+        let witness = input
+            .witness
+            .iter()
+            .map(|item| decode_hex(item))
+            .collect::<Result<Vec<_>, ()>>()
+            .map_err(|()| bad_request())?;
+        top_up = Some(
+            state
+                .store
+                .submit_top_up_witness(pool_id, input.index, &witness)
+                .map_err(map_store_error)?,
+        );
+    }
+    let top_up = top_up.ok_or_else(bad_request)?;
+    Ok((StatusCode::ACCEPTED, Json(top_up_json(&top_up))))
 }
 
 /// Public: the pool's signed registration, so anyone can check the record
@@ -1829,6 +2239,7 @@ async fn pool_status(
         "no_appeal_rate_bps": status.no_appeal_rate_bps,
         "held_for_judging": status.held_for_judging,
         "below_stage_size": status.below_stage_size,
+        "below_floor": status.below_floor,
         "successor_pool_id": status.successor_pool_id.as_ref().map(|id| encode_hex(id)),
         "committee": status.committee_stage.map(|stage| {
             let rules = stage.rules();
@@ -1837,6 +2248,7 @@ async fn pool_status(
                 "key_holders": rules.key_holders,
                 "signatures_needed": rules.threshold,
                 "min_collateral_sats": rules.min_collateral_sats,
+                "floor_collateral_sats": rules.running_floor_sats(),
                 "max_collateral_sats": rules.max_collateral_sats,
             })
         }),
@@ -2095,9 +2507,25 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
             code: StatusCode::CONFLICT,
             message: "the case is already decided",
         },
-        SequencerStoreError::PoolBelowStageSize => ApiError {
+        SequencerStoreError::PoolBelowFloor => ApiError {
             code: StatusCode::CONFLICT,
-            message: "pool collateral is below its stage's fixed size after a refund; new orders wait for the provider's top-up",
+            message: "pool collateral is below half its stage's size after refunds; new orders wait for the provider's top-up",
+        },
+        SequencerStoreError::TopUpAlreadyOpen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the pool already has a top-up out for signing",
+        },
+        SequencerStoreError::TopUpNotOpen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the pool has no top-up in progress",
+        },
+        SequencerStoreError::InvalidTopUpSignature => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "the signature is not one of the pool's committee keys' over the top-up transaction",
+        },
+        SequencerStoreError::InvalidTopUpWitness => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the witness is not for one of the provider's inputs, or the top-up was already broadcast",
         },
         SequencerStoreError::PoolRetired => ApiError {
             code: StatusCode::CONFLICT,

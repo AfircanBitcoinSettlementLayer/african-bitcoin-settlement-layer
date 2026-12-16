@@ -205,13 +205,38 @@ pub fn committee_spend_sighash(
     source_script_pubkey: &ScriptBuf,
     leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
 ) -> Option<[u8; 32]> {
+    if transaction.input.len() != 1 {
+        return None;
+    }
+    let prevout = TxOut {
+        value: Amount::from_sat(source_value_sats),
+        script_pubkey: source_script_pubkey.clone(),
+    };
+    script_spend_sighash(transaction, &[prevout], leaf)
+}
+
+/// The message each committee key signs when `leaf` spends input 0 of a
+/// transaction that may have further inputs, as a top-up does. `prevouts`
+/// are the outputs being spent, one per input and in input order: the
+/// signature hash commits to every one of them and to every output, so a
+/// signature cannot be moved to a transaction that adds, drops or changes
+/// anything.
+#[must_use]
+pub fn script_spend_sighash(
+    transaction: &Transaction,
+    prevouts: &[TxOut],
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+) -> Option<[u8; 32]> {
     use miniscript::bitcoin::{
         TapLeafHash, TapSighashType,
         hashes::Hash,
         sighash::{Prevouts, SighashCache},
         taproot::LeafVersion,
     };
-    if transaction.input.len() != 1 || leaf.script_hex.len() % 2 != 0 {
+    if transaction.input.is_empty()
+        || transaction.input.len() != prevouts.len()
+        || leaf.script_hex.len() % 2 != 0
+    {
         return None;
     }
     let script = (0..leaf.script_hex.len() / 2)
@@ -219,14 +244,10 @@ pub fn committee_spend_sighash(
         .collect::<Option<Vec<u8>>>()?;
     let leaf_hash =
         TapLeafHash::from_script(&ScriptBuf::from_bytes(script), LeafVersion::TapScript);
-    let prevout = TxOut {
-        value: Amount::from_sat(source_value_sats),
-        script_pubkey: source_script_pubkey.clone(),
-    };
     SighashCache::new(transaction)
         .taproot_script_spend_signature_hash(
             0,
-            &Prevouts::All(&[prevout]),
+            &Prevouts::All(prevouts),
             leaf_hash,
             TapSighashType::Default,
         )
@@ -250,6 +271,22 @@ pub fn assemble_committee_spend(
     leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
     signatures: &[([u8; 32], [u8; 64])],
 ) -> Option<Transaction> {
+    if transaction.input.len() != 1 {
+        return None;
+    }
+    let mut signed = transaction.clone();
+    signed.input[0].witness = committee_spend_witness(leaf, signatures)?;
+    Some(signed)
+}
+
+/// The witness for a script-path spend of a committee `leaf`: one item per
+/// key of the leaf in reverse order (a signature, or empty where that key
+/// did not sign), then the leaf script and its control block.
+#[must_use]
+pub fn committee_spend_witness(
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+    signatures: &[([u8; 32], [u8; 64])],
+) -> Option<miniscript::bitcoin::Witness> {
     fn bytes(hex: &str) -> Option<Vec<u8>> {
         if hex.len() % 2 != 0 {
             return None;
@@ -257,9 +294,6 @@ pub fn assemble_committee_spend(
         (0..hex.len() / 2)
             .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
             .collect()
-    }
-    if transaction.input.len() != 1 {
-        return None;
     }
     let script = ScriptBuf::from_bytes(bytes(&leaf.script_hex)?);
     let control_block = bytes(&leaf.control_block_hex)?;
@@ -281,9 +315,7 @@ pub fn assemble_committee_spend(
     }
     witness.push(script.as_bytes());
     witness.push(control_block);
-    let mut signed = transaction.clone();
-    signed.input[0].witness = witness;
-    Some(signed)
+    Some(witness)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +432,52 @@ pub fn committee_payout_vbytes(
     let base = 4 + 1 + 36 + 1 + 4 + varint(outputs) + output_bytes + 4;
     // marker and flag, stack count, 6 signatures, 3 empty items, script, control block
     let witness = 2 + 1 + 6 * (1 + 65) + 3 + varint(script) + script + varint(control) + control;
+    u64::try_from((base * 4 + witness).div_ceil(4)).ok()
+}
+
+/// An upper estimate of a top-up transaction's virtual size: the collateral
+/// input spent through a committee `leaf` with `threshold` signatures out of
+/// `key_holders`, `provider_inputs` inputs of the provider's (sized as the
+/// larger common kind, P2WPKH), the collateral output, and a change output.
+/// `None` if the leaf's hex is malformed.
+#[must_use]
+pub fn top_up_vbytes(
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+    key_holders: usize,
+    threshold: usize,
+    provider_inputs: usize,
+) -> Option<u64> {
+    fn varint(value: usize) -> usize {
+        match value {
+            0..=0xfc => 1,
+            0xfd..=0xffff => 3,
+            _ => 5,
+        }
+    }
+    if leaf.script_hex.len() % 2 != 0
+        || leaf.control_block_hex.len() % 2 != 0
+        || threshold > key_holders
+    {
+        return None;
+    }
+    let script = leaf.script_hex.len() / 2;
+    let control = leaf.control_block_hex.len() / 2;
+    let inputs = 1 + provider_inputs;
+    // version, input count, inputs, output count, a Taproot output and a
+    // change output of the same size, locktime
+    let base = 4 + varint(inputs) + inputs * (36 + 1 + 4) + 1 + 2 * (8 + 1 + 34) + 4;
+    // marker and flag; the collateral input's stack: a 65-byte slot per
+    // signature, an empty item per key that did not sign, script, control
+    // block; then each provider input: signature and public key.
+    let witness = 2
+        + 1
+        + threshold * (1 + 65)
+        + (key_holders - threshold)
+        + varint(script)
+        + script
+        + varint(control)
+        + control
+        + provider_inputs * (1 + 1 + 73 + 1 + 33);
     u64::try_from((base * 4 + witness).div_ceil(4)).ok()
 }
 

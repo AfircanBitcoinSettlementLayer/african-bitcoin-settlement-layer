@@ -241,6 +241,37 @@ CREATE TABLE IF NOT EXISTS sequencer_refund_rounds (
     collateral_pool_id BLOB PRIMARY KEY CHECK(length(collateral_pool_id) = 32),
     first_seen_height INTEGER NOT NULL CHECK(first_seen_height >= 0)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_top_ups (
+    txid BLOB PRIMARY KEY CHECK(length(txid) = 32),
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    raw_transaction BLOB NOT NULL,
+    sighash BLOB NOT NULL CHECK(length(sighash) = 32),
+    leaf_script_hex TEXT NOT NULL,
+    control_block_hex TEXT NOT NULL,
+    collateral_sats INTEGER NOT NULL CHECK(collateral_sats > 0),
+    new_collateral_sats INTEGER NOT NULL CHECK(new_collateral_sats > collateral_sats),
+    miner_fee_sats INTEGER NOT NULL CHECK(miner_fee_sats > 0),
+    provider_inputs INTEGER NOT NULL CHECK(provider_inputs > 0),
+    signatures_needed INTEGER NOT NULL CHECK(signatures_needed > 0),
+    opened_at INTEGER NOT NULL CHECK(opened_at > 0),
+    deadline INTEGER NOT NULL CHECK(deadline > opened_at),
+    signed_transaction BLOB,
+    broadcast_at INTEGER,
+    closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS sequencer_top_ups_by_pool ON sequencer_top_ups(pool_id, opened_at);
+CREATE TABLE IF NOT EXISTS sequencer_top_up_signatures (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
+    signature BLOB NOT NULL CHECK(length(signature) = 64),
+    PRIMARY KEY (txid, committee_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_top_up_witnesses (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    input_index INTEGER NOT NULL CHECK(input_index > 0),
+    witness BLOB NOT NULL,
+    PRIMARY KEY (txid, input_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_judging_duty (
     payer_key BLOB PRIMARY KEY CHECK(length(payer_key) = 32),
     missed_since_served INTEGER NOT NULL CHECK(missed_since_served >= 0)
@@ -361,7 +392,17 @@ pub enum SequencerStoreError {
     InvalidRefundSignature,
     CollateralRequestMismatch,
     RefundTransaction(crate::bitcoin_tx::FixedPayoutError),
-    PoolBelowStageSize,
+    PoolBelowFloor,
+    /// The pool already has a top-up out for signing.
+    TopUpAlreadyOpen,
+    /// The pool has no top-up in progress.
+    TopUpNotOpen,
+    /// The signature is not a committee key's over the top-up transaction.
+    InvalidTopUpSignature,
+    /// The witness is for no input of the provider's, or the top-up was
+    /// already broadcast.
+    InvalidTopUpWitness,
+    TopUpTransaction(crate::bitcoin_tx::StageUpError),
     PoolRetired,
     InvalidSuccession,
     SuccessorAlreadyRegistered,
@@ -503,9 +544,22 @@ impl std::fmt::Display for SequencerStoreError {
             Self::RefundTransaction(error) => {
                 write!(f, "refund transaction could not be built: {error:?}")
             }
-            Self::PoolBelowStageSize => f.write_str(
-                "pool collateral is below its stage's fixed size after a refund; new orders wait for the provider's top-up",
+            Self::PoolBelowFloor => f.write_str(
+                "pool collateral is below half its stage's size after refunds; new orders wait for the provider's top-up",
             ),
+            Self::TopUpAlreadyOpen => {
+                f.write_str("the pool already has a top-up out for signing")
+            }
+            Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
+            Self::InvalidTopUpSignature => f.write_str(
+                "the signature is not one of the pool's committee keys' over the top-up transaction",
+            ),
+            Self::InvalidTopUpWitness => f.write_str(
+                "the witness is not for one of the provider's inputs, or the top-up was already broadcast",
+            ),
+            Self::TopUpTransaction(error) => {
+                write!(f, "top-up transaction could not be built: {error:?}")
+            }
             Self::PoolRetired => f.write_str(
                 "pool collateral has moved to a successor pool; new orders go there",
             ),
@@ -662,6 +716,9 @@ pub struct PoolStatus {
     /// True when the collateral is below the stage's fixed size, as it is
     /// after a refund until the provider tops it up. New orders are refused.
     pub below_stage_size: bool,
+    /// True when the pool holds less than half its stage's size. New orders
+    /// are refused until the provider tops it up.
+    pub below_floor: bool,
     /// Set once this pool's collateral has moved on: the pool that holds it
     /// now. This pool takes no new orders.
     pub successor_pool_id: Option<PoolId>,
@@ -1737,6 +1794,10 @@ impl SqliteSequencerStore {
         }
         let source = request.outpoints[0];
         if refund_spends_output(&transaction, &source)? {
+            return Err(SequencerStoreError::RefundAlreadyInFlight);
+        }
+        // A refund goes before a top-up of the same collateral.
+        if top_up::refund_must_wait_for_top_up(&transaction, collateral_pool)? {
             return Err(SequencerStoreError::RefundAlreadyInFlight);
         }
         let collateral_script = ScriptBuf::from_bytes(
@@ -3052,8 +3113,8 @@ impl SqliteSequencerStore {
         if pool_succession(&transaction, intent.pool_id)?.is_some() {
             return Err(SequencerStoreError::PoolRetired);
         }
-        if pool_below_stage_size(&transaction, &registration.record)? {
-            return Err(SequencerStoreError::PoolBelowStageSize);
+        if pool_below_floor(&transaction, &registration.record)? {
+            return Err(SequencerStoreError::PoolBelowFloor);
         }
         // A provider that holds a key to someone else's pool and ignores a
         // case there takes no new orders in its own pool until it votes.
@@ -3954,6 +4015,7 @@ impl SqliteSequencerStore {
                 .and_then(CommitteeStage::for_key_holders),
             held_for_judging: operator_has_judging_hold(&connection, &record.provider_key)?,
             below_stage_size: pool_below_stage_size(&connection, record)?,
+            below_floor: pool_below_floor(&connection, record)?,
             successor_pool_id: pool_succession(&connection, pool_id)?
                 .map(|succession| succession.successor_pool_id),
             fee_gauge: FeeGauge {
@@ -4484,11 +4546,31 @@ fn collateral_head(
     Err(SequencerStoreError::Corrupt("pool succession chain"))
 }
 
-/// True when an active pool holds less than its stage's fixed size.
+/// True when an active pool holds less than its stage's size. It keeps
+/// running with a smaller order limit unless it is also below the floor.
 fn pool_below_stage_size(
     connection: &Connection,
     record: &absl_protocol::pool_registration::PoolRegistrationV1,
 ) -> Result<bool, SequencerStoreError> {
+    Ok(pool_stage(connection, record)?
+        .is_some_and(|stage| record.collateral_sats < stage.rules().min_collateral_sats))
+}
+
+/// True when an active pool holds less than half its stage's size. It takes
+/// no new orders until it is topped up.
+fn pool_below_floor(
+    connection: &Connection,
+    record: &absl_protocol::pool_registration::PoolRegistrationV1,
+) -> Result<bool, SequencerStoreError> {
+    Ok(pool_stage(connection, record)?
+        .is_some_and(|stage| record.collateral_sats < stage.rules().running_floor_sats()))
+}
+
+/// The committee stage recorded for a pool, if it has a staged committee.
+fn pool_stage(
+    connection: &Connection,
+    record: &absl_protocol::pool_registration::PoolRegistrationV1,
+) -> Result<Option<CommitteeStage>, SequencerStoreError> {
     let key_holders: Option<i64> = connection
         .query_row(
             "SELECT key_holders FROM collateral_pool_committees WHERE genesis_hash=?1 AND pool_id=?2",
@@ -4498,8 +4580,7 @@ fn pool_below_stage_size(
         .optional()?;
     Ok(key_holders
         .and_then(|key_holders| usize::try_from(key_holders).ok())
-        .and_then(CommitteeStage::for_key_holders)
-        .is_some_and(|stage| record.collateral_sats < stage.rules().min_collateral_sats))
+        .and_then(CommitteeStage::for_key_holders))
 }
 
 /// True when a refund transaction, paid or not, already spends this output.
@@ -5411,4 +5492,62 @@ fn accepted_block_committed_at(
             && entry.decision == absl_protocol::pool_block::PoolBlockDecision::Accepted
     });
     Ok(accepted.then_some(block.block.committed_at))
+}
+
+mod top_up;
+pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pool opens at its stage's full size, keeps running when refunds
+    /// leave it short, and stops taking new orders below half.
+    #[test]
+    fn a_short_pool_keeps_running_until_it_falls_below_half_its_stage_size() {
+        let store = SqliteSequencerStore::in_memory([9; 32]).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let pool = |pool_id: u8, key_holders: i64, collateral_sats: u64| {
+            connection
+                .execute(
+                    "INSERT INTO collateral_pool_committees(genesis_hash, pool_id, key_holders) VALUES(?1, ?2, ?3)",
+                    params![[1_u8; 32].as_slice(), [pool_id; 32].as_slice(), key_holders],
+                )
+                .unwrap();
+            PoolRegistrationV1 {
+                chain_genesis_hash: [1; 32],
+                pool_id: [pool_id; 32],
+                provider_key: [2; 32],
+                collateral_policy_hash: [3; 32],
+                outpoint_set_commitment: [4; 32],
+                collateral_verification_ref: [5; 32],
+                collateral_sats,
+                fee_reserve_sats: 0,
+                aggregate_cap_sats: 0,
+                sequencer_key: [9; 32],
+                registry_sequence: 1,
+                previous_registration_hash: [0; 32],
+            }
+        };
+        let state = |record: &PoolRegistrationV1| {
+            (
+                pool_below_stage_size(&connection, record).unwrap(),
+                pool_below_floor(&connection, record).unwrap(),
+            )
+        };
+        // Stage one: 1,000,000 to open, 500,000 to keep running.
+        assert_eq!(state(&pool(10, 3, 1_000_000)), (false, false));
+        assert_eq!(state(&pool(11, 3, 949_446)), (true, false));
+        assert_eq!(state(&pool(12, 3, 500_000)), (true, false));
+        assert_eq!(state(&pool(13, 3, 499_999)), (true, true));
+        // Stages two and three: 2,000,000 to open, 1,000,000 to keep running.
+        assert_eq!(state(&pool(14, 5, 1_000_000)), (true, false));
+        assert_eq!(state(&pool(15, 5, 999_999)), (true, true));
+        assert_eq!(state(&pool(16, 9, 5_000_000)), (false, false));
+        assert_eq!(state(&pool(17, 9, 999_999)), (true, true));
+        // A pool with no staged committee has no floor.
+        let mut legacy = pool(18, 3, 10);
+        legacy.pool_id = [99; 32];
+        assert_eq!(state(&legacy), (false, false));
+    }
 }

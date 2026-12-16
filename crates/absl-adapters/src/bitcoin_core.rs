@@ -552,17 +552,65 @@ impl BitcoinCoreQuorumVerifier {
         request: &PoolCollateralRequest,
         signed_transaction: &[u8],
     ) -> Result<RefundChainState, BitcoinVerificationError> {
+        self.broadcast_collateral_spend(request, signed_transaction, false)
+    }
+
+    /// Broadcast a fully signed top-up. Its first input must be `request`'s
+    /// single collateral output; the inputs after it are the provider's.
+    /// Otherwise it behaves as [`Self::broadcast_refund`].
+    pub fn broadcast_top_up(
+        &self,
+        request: &PoolCollateralRequest,
+        signed_transaction: &[u8],
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
+        self.broadcast_collateral_spend(request, signed_transaction, true)
+    }
+
+    /// The value and script of an output both nodes show as unspent and in
+    /// a block. Used for the coins a provider adds in a top-up: the key
+    /// holders' signatures commit to these exact values.
+    pub fn agreed_confirmed_output(
+        &self,
+        outpoint: PoolOutPointV1,
+    ) -> Result<CoreUtxo, BitcoinVerificationError> {
+        let first = self
+            .primary
+            .get_txout(outpoint)?
+            .ok_or(BitcoinVerificationError::MissingOrSpentOutpoint)?;
+        let second = self
+            .secondary
+            .get_txout(outpoint)?
+            .ok_or(BitcoinVerificationError::MissingOrSpentOutpoint)?;
+        if first.value_sats != second.value_sats || first.script_pubkey != second.script_pubkey {
+            return Err(BitcoinVerificationError::NodeDisagreement);
+        }
+        if first.confirmations == 0 || second.confirmations == 0 {
+            return Err(BitcoinVerificationError::InsufficientConfirmations);
+        }
+        Ok(first)
+    }
+
+    fn broadcast_collateral_spend(
+        &self,
+        request: &PoolCollateralRequest,
+        signed_transaction: &[u8],
+        provider_inputs_allowed: bool,
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
         let transaction: Transaction = consensus::deserialize(signed_transaction)
             .map_err(|_| BitcoinVerificationError::InvalidRequest)?;
         let [outpoint] = request.outpoints.as_slice() else {
             return Err(BitcoinVerificationError::InvalidRequest);
         };
-        let [input] = transaction.input.as_slice() else {
+        let Some(input) = transaction.input.first() else {
             return Err(BitcoinVerificationError::InvalidRequest);
         };
         if input.previous_output.txid.to_byte_array() != outpoint.txid
             || input.previous_output.vout != outpoint.vout
-            || input.witness.is_empty()
+            || transaction
+                .input
+                .iter()
+                .any(|input| input.witness.is_empty())
+            || (transaction.input.len() != 1 && !provider_inputs_allowed)
         {
             return Err(BitcoinVerificationError::InvalidRequest);
         }

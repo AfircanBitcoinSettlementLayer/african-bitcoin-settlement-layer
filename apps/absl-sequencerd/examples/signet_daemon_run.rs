@@ -6,6 +6,11 @@
 //! round, the broadcast, closing the order and registering the successor
 //! pool. Nothing is simulated in time; the run waits for the daemon.
 //!
+//! After the refund the pool is short. The run shows it keep taking orders,
+//! then has the provider top it up by choice: the provider's wallet signs its
+//! own input, two key holders sign the collateral input, and the daemon
+//! broadcasts the transaction and registers the full pool.
+//!
 //! The dispute is the common one: the provider reports the fiat as paid and
 //! the payer appeals inside the 30-minute window.
 //!
@@ -62,6 +67,7 @@ use absl_protocol::{
     },
     invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
     judge_vote::{JudgeOutcome, JudgeVoteV1, SignedJudgeVoteV1},
+    operator_request::{OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request},
     order_intent::{OrderIntentV1, SignedOrderIntentV1},
     payer_registration::{PayerRegistrationV1, SignedPayerRegistrationV1},
     pool_block::SignedPoolBlockV1,
@@ -281,7 +287,7 @@ fn check(condition: bool, what: &str) -> Step<()> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/15] {title}");
+    println!("\n[{number:>2}/18] {title}");
 }
 
 fn unix_now() -> u64 {
@@ -368,15 +374,52 @@ impl Api {
         header: Option<(&str, &str)>,
         body: Option<&Value>,
     ) -> Step<(u16, Value)> {
-        let body = body.map(Value::to_string).unwrap_or_default();
+        let headers: Vec<(&str, String)> = header
+            .map(|(name, value)| (name, value.to_owned()))
+            .into_iter()
+            .collect();
+        self.send(
+            method,
+            path,
+            &headers,
+            &body.map(Value::to_string).unwrap_or_default(),
+        )
+    }
+
+    /// POST a request signed with `secret` over the route, the time and the
+    /// exact body: how the operator and a pool's provider authorize
+    /// themselves.
+    fn post_signed(&self, path: &str, body: &Value, secret: &SecretKey) -> Step<(u16, Value)> {
+        let text = body.to_string();
+        let issued_at = unix_now();
+        let signature = sign_operator_request(path, issued_at, text.as_bytes(), secret);
+        self.send(
+            "POST",
+            path,
+            &[
+                (OPERATOR_TIME_HEADER, issued_at.to_string()),
+                (OPERATOR_SIGNATURE_HEADER, hex(&signature)),
+            ],
+            &text,
+        )
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &str,
+    ) -> Step<(u16, Value)> {
         let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
             .map_err(fail("connect to daemon"))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .map_err(fail("daemon socket"))?;
-        let extra = header.map_or(String::new(), |(name, value)| {
-            format!("{name}: {value}\r\n")
-        });
+        let extra: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1363,8 +1406,10 @@ fn run() -> Step<()> {
         &format!("its collateral is 1,000,000 less the refund and the fee: {leftover} sats"),
     )?;
     check(
-        new["collateral_verified"] == true && new["below_stage_size"] == true,
-        "it is verified but below 1,000,000, so it waits for a top-up",
+        new["collateral_verified"] == true
+            && new["below_stage_size"] == true
+            && new["below_floor"] == false,
+        "it is verified, short of 1,000,000 but above the 500,000 floor",
     )?;
     // Give the timer two more turns, then make sure it is still content.
     std::thread::sleep(Duration::from_secs(2 * DAEMON_TICK_SECONDS + 2));
@@ -1382,6 +1427,294 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         15,
+        "The short pool keeps running: the payer sends a second order and it is accepted",
+    );
+    let successor_id: [u8; 32] = decode_hex(&successor_hex)?
+        .try_into()
+        .map_err(|_| "the successor pool id is not 32 bytes".to_owned())?;
+    let short_path = format!("/v1/pools/{successor_hex}");
+    api.wait_for(&format!("{short_path}/status"), 30, |_, status| {
+        status["covered"] == true
+    })
+    .ok_or_else(|| {
+        format!(
+            "the short pool is not open for orders; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    let second_order = keys.bytes("order-2");
+    let second_at = unix_now();
+    let second_intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: successor_id,
+            order_id: second_order,
+            sats_amount: order_sats,
+            refund_commitment: refund_commitment(
+                &chain_id,
+                &keys.bytes("refund-salt-2"),
+                refund_script.as_bytes(),
+            )
+            .map_err(fail("refund commitment"))?,
+            wallet_nonce: keys.bytes("wallet-nonce-2"),
+        },
+        second_at - 1,
+        second_at + 150,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("second order intent"))?;
+    api.post(
+        "/v1/intents",
+        &json!({"record_hex": hex(&second_intent.encode().map_err(fail("encode intent"))?)}),
+        202,
+    )?;
+    println!("        queued; waiting for the daemon's one-minute block...");
+    api.wait_for(
+        &format!("{short_path}/orders/{}/block", hex(&second_order)),
+        90,
+        |code, answer| code == 200 && answer["status"] == "accepted",
+    )
+    .ok_or_else(|| {
+        format!(
+            "the short pool did not accept the order; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    check(
+        true,
+        "the provider was not asked to top up: the short pool accepted a new order",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        16,
+        "The provider chooses to top up: its own coins plus the collateral, signed by it and two key holders",
+    );
+    // The provider's own coins: 100,000 sats at an address of its wallet.
+    let provider_address = chain.wallet.new_address()?;
+    let provider_script = Address::from_str(&provider_address)
+        .map_err(fail("provider address"))?
+        .require_network(Network::Signet)
+        .map_err(fail("provider address network"))?
+        .script_pubkey();
+    let provider_funding_txid = chain
+        .wallet
+        .call(true, &["sendtoaddress", &provider_address, "0.00100000"])?;
+    let provider_funding: Transaction =
+        deserialize(&chain.wallet.raw_transaction(&provider_funding_txid)?)
+            .map_err(fail("provider funding tx"))?;
+    let provider_vout = provider_funding
+        .output
+        .iter()
+        .position(|output| {
+            output.script_pubkey == provider_script && output.value.to_sat() == 100_000
+        })
+        .ok_or("the provider's funding transaction has no 100,000 sat output")?;
+    chain.mine(1)?;
+    let change_script = Address::from_str(&chain.wallet.new_address()?)
+        .map_err(fail("change address"))?
+        .require_network(Network::Signet)
+        .map_err(fail("change address network"))?
+        .script_pubkey();
+    let top_up_route = format!("{short_path}/top-up");
+    let top_up_request = json!({
+        "inputs": [{"txid": provider_funding_txid, "vout": provider_vout}],
+        "change_script_pubkey_hex": hex(change_script.as_bytes()),
+    });
+    let (unsigned, _) = api.request("POST", &top_up_route, None, Some(&top_up_request))?;
+    let (by_stranger, _) =
+        api.post_signed(&top_up_route, &top_up_request, &keys.secret("someone-else"))?;
+    check(
+        unsigned == 401 && by_stranger == 401,
+        "only the pool's provider can ask for a top-up",
+    )?;
+    // The monitor must have taken the short pool on before it can be topped up.
+    let mut asked = (0, Value::Null);
+    for _ in 0..6 {
+        asked = api.post_signed(&top_up_route, &top_up_request, &keys.secret("provider"))?;
+        if asked.0 != 409 {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS));
+    }
+    let (asked_status, top_up) = asked;
+    if asked_status != 201 {
+        return Err(format!(
+            "the top-up request answered {asked_status} {top_up}; daemon log:\n{}",
+            daemon.log_tail()
+        ));
+    }
+    let top_up_fee = top_up["miner_fee_sats"].as_u64().ok_or("no top-up fee")?;
+    println!(
+        "        top-up: {} -> {} sats, miner fee {top_up_fee} sats, {} signatures needed",
+        top_up["collateral_sats"], top_up["new_collateral_sats"], top_up["signatures_needed"]
+    );
+    check(
+        top_up["collateral_sats"] == leftover
+            && top_up["new_collateral_sats"] == POOL_SATS
+            && top_up["signatures_needed"] == 2
+            && top_up["provider_inputs"] == 1,
+        "the daemon built a top-up back to exactly 1,000,000 sats",
+    )?;
+    let top_up_sighash: [u8; 32] = decode_hex(field(&top_up, "sighash")?)?
+        .try_into()
+        .map_err(|_| "the top-up sighash is not 32 bytes".to_owned())?;
+    let mut held = Value::Null;
+    for label in [&committee[0], &committee[1]] {
+        let signature = secp
+            .sign_schnorr_no_aux_rand(
+                &secp256k1::Message::from_digest(top_up_sighash),
+                &Keypair::from_secret_key(&secp, &keys.secret(label)),
+            )
+            .serialize();
+        held = api.post(
+            &format!("{top_up_route}/signatures"),
+            &json!({
+                "committee_key_hex": hex(&keys.public(label)),
+                "signature_hex": hex(&signature),
+            }),
+            202,
+        )?;
+    }
+    check(
+        held["signatures"].as_array().map(Vec::len) == Some(2)
+            && held["signed_transaction_hex"].is_null(),
+        "two key holders have signed; the transaction still waits for the provider's own signature",
+    )?;
+    // The provider signs its own input with its wallet.
+    let psbt = chain.wallet.call(
+        false,
+        &["converttopsbt", field(&top_up, "raw_transaction_hex")?],
+    )?;
+    let psbt = chain.wallet.call(false, &["utxoupdatepsbt", &psbt])?;
+    let processed: Value =
+        serde_json::from_str(&chain.wallet.call(true, &["walletprocesspsbt", &psbt])?)
+            .map_err(fail("wallet answer"))?;
+    let decoded: Value = serde_json::from_str(
+        &chain
+            .wallet
+            .call(false, &["decodepsbt", field(&processed, "psbt")?])?,
+    )
+    .map_err(fail("decoded PSBT"))?;
+    let signed_input = &decoded["inputs"][1];
+    let provider_witness: Vec<String> = match signed_input["final_scriptwitness"].as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        // An older wallet leaves the signature unassembled.
+        None => signed_input["partial_signatures"]
+            .as_object()
+            .and_then(|signatures| signatures.iter().next())
+            .and_then(|(public_key, signature)| {
+                Some(vec![signature.as_str()?.to_owned(), public_key.clone()])
+            })
+            .ok_or_else(|| format!("the wallet did not sign its input: {signed_input}"))?,
+    };
+    let (witness_status, with_witness) = api.post_signed(
+        &format!("{top_up_route}/witnesses"),
+        &json!({"inputs": [{"index": 1, "witness": provider_witness}]}),
+        &keys.secret("provider"),
+    )?;
+    check(
+        witness_status == 202 && with_witness["signed_transaction_hex"].is_string(),
+        "with the provider's signature the transaction is complete",
+    )?;
+    let top_up_txid_shown = field(&with_witness, "txid")?.to_owned();
+    println!("        top-up transaction: {top_up_txid_shown}");
+    let top_up_txid = Txid::from_str(&top_up_txid_shown)
+        .map_err(fail("top-up txid"))?
+        .to_byte_array();
+    api.wait_for(&top_up_route, 6 * DAEMON_TICK_SECONDS, |_, top_up| {
+        top_up["broadcast_at"].is_u64()
+    })
+    .ok_or_else(|| {
+        format!(
+            "the daemon did not broadcast the top-up; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    let short_outpoint = PoolOutPointV1 {
+        txid: refund_txid,
+        vout: 1,
+    };
+    let in_both = chain.settle(|| {
+        let first = node1.get_spending_transaction(short_outpoint).ok()??;
+        let second = node2.get_spending_transaction(short_outpoint).ok()??;
+        (first.txid == top_up_txid && second.txid == top_up_txid).then_some(())
+    });
+    check(
+        in_both.is_some(),
+        "both nodes accepted the top-up: the key holders' and the provider's signatures are valid together",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        17,
+        "Six confirmations: the daemon registers the full pool again",
+    );
+    chain.mine(REFUND_CONFIRMATIONS)?;
+    let short = api
+        .wait_for(
+            &format!("{short_path}/status"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, status| status["successor_pool_id"].is_string(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon registered no pool for the top-up; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    let full_hex = field(&short, "successor_pool_id")?.to_owned();
+    println!("        full pool id: {full_hex}");
+    let full = api
+        .wait_for(
+            &format!("/v1/pools/{full_hex}/status"),
+            4 * DAEMON_TICK_SECONDS,
+            |code, _| code == 200,
+        )
+        .ok_or("the topped-up pool has no status")?;
+    check(
+        full["collateral_sats"] == POOL_SATS && full["below_stage_size"] == false,
+        "the pool holds exactly 1,000,000 sats again",
+    )?;
+    for (name, node) in [("node 1", &node1), ("node 2", &node2)] {
+        let output = node
+            .get_txout(PoolOutPointV1 {
+                txid: top_up_txid,
+                vout: 0,
+            })
+            .map_err(fail("topped-up collateral"))?
+            .ok_or("the topped-up collateral is not in the chain")?;
+        check(
+            output.value_sats == POOL_SATS && output.script_pubkey == collateral_script.as_bytes(),
+            &format!("{name}: 1,000,000 sats sit at the pool's collateral script"),
+        )?;
+    }
+    let full_limit = full["aggregate_cap_sats"]
+        .as_u64()
+        .ok_or("no order limit")?;
+    let full_reserve = full["fee_reserve_sats"].as_u64().ok_or("no fee reserve")?;
+    check(
+        full_limit == (POOL_SATS - full_reserve) / 2 - order_sats,
+        &format!(
+            "its order limit is {full_limit}: the second order, still open in the short pool, counts against it"
+        ),
+    )?;
+    let (_, closed_top_up) = api.get(&top_up_route)?;
+    check(
+        closed_top_up["closed"] == true,
+        "the top-up is closed now that its pool has a successor",
+    )?;
+    check(
+        !daemon.log_has("task failed"),
+        "none of the daemon's timer runs crashed",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        18,
         "Anyone can check the record: abslctl check-pool, with no key and no trust in the daemon",
     );
     let check_with = |key: &[u8; 32]| {
@@ -1419,6 +1752,8 @@ fn run() -> Step<()> {
     println!("  refund paid           {order_sats} sats to {refund_address}");
     println!("  miner fee             {miner_fee} sats");
     println!("  successor collateral  {leftover} sats");
+    println!("  top-up transaction    {top_up_txid_shown}");
+    println!("  top-up miner fee      {top_up_fee} sats, paid by the provider");
     println!("  ledger database       {}", database.display());
     println!("  daemon log            {}", daemon_log.display());
     Ok(())

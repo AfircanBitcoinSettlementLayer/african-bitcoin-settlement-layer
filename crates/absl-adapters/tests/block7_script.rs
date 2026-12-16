@@ -547,6 +547,13 @@ mod p1_refund {
     /// signature in the witness against the transaction. Returns how many
     /// valid signatures satisfied the leaf, or `None` if the spend is invalid.
     fn valid_signatures(signed: &Transaction, prevout: &TxOut) -> Option<usize> {
+        valid_signatures_among(signed, std::slice::from_ref(prevout))
+    }
+
+    /// The same for input 0 of a transaction with further inputs. `prevouts`
+    /// are what every input spends, in input order.
+    fn valid_signatures_among(signed: &Transaction, prevouts: &[TxOut]) -> Option<usize> {
+        let prevout = &prevouts[0];
         let secp = Secp256k1::new();
         let interpreter = miniscript::interpreter::Interpreter::from_txdata(
             &prevout.script_pubkey,
@@ -556,9 +563,8 @@ mod p1_refund {
             signed.lock_time,
         )
         .ok()?;
-        let prevouts = [prevout.clone()];
         let mut count = 0;
-        for step in interpreter.iter(&secp, signed, 0, &Prevouts::All(&prevouts)) {
+        for step in interpreter.iter(&secp, signed, 0, &Prevouts::All(prevouts)) {
             if let miniscript::interpreter::SatisfiedConstraint::PublicKey { .. } = step.ok()? {
                 count += 1;
             }
@@ -681,6 +687,114 @@ mod p1_refund {
                     .is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_top_up_is_a_valid_bitcoin_spend_of_the_collateral_at_every_stage() {
+        use absl_adapters::bitcoin_tx::{
+            StageUpRequestV1, TopUpInputV1, build_top_up_transaction_v1, committee_spend_witness,
+            script_spend_sighash,
+        };
+        for (key_holders, threshold) in [(3_u8, 2_usize), (5, 4), (9, 6)] {
+            let profile = Block7KeyProfileV1 {
+                committee_keys: (1..=key_holders).map(xonly_key).collect(),
+                ..signet_profile()
+            }
+            .validate()
+            .unwrap();
+            let mut tweaks = [[0; 32]; 3];
+            tweaks[0][31] = 1;
+            tweaks[1][31] = 2;
+            tweaks[2][31] = 3;
+            let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+            let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
+            let leaf = &descriptors.c.leaves[0];
+            let full = if key_holders == 3 {
+                1_000_000
+            } else {
+                2_000_000
+            };
+            let short = full - 50_554;
+            let provider_script =
+                ScriptBuf::from_bytes(hex("0014abababababababababababababababababababab"));
+            let request = StageUpRequestV1 {
+                collateral_outpoint: OutPoint {
+                    txid: Txid::from_byte_array([42; 32]),
+                    vout: 1,
+                },
+                collateral_value_sats: short,
+                from_key_holders: usize::from(key_holders),
+                to_key_holders: usize::from(key_holders),
+                new_collateral_script_pubkey: collateral_script.clone(),
+                new_collateral_sats: full,
+                top_up_inputs: vec![TopUpInputV1 {
+                    outpoint: OutPoint {
+                        txid: Txid::from_byte_array([77; 32]),
+                        vout: 0,
+                    },
+                    value_sats: 100_000,
+                }],
+                change_script_pubkey: Some(provider_script.clone()),
+                miner_fee_sats: 1_000,
+                minimum_output_sats: 546,
+            };
+            let unsigned = build_top_up_transaction_v1(&request).unwrap();
+            // The collateral comes out at the stage's full size, and the fee
+            // and change are the provider's.
+            assert_eq!(unsigned.output[0].value, Amount::from_sat(full));
+            assert_eq!(
+                unsigned.output[1].value,
+                Amount::from_sat(100_000 - 50_554 - 1_000)
+            );
+            let prevouts = [
+                TxOut {
+                    value: Amount::from_sat(short),
+                    script_pubkey: collateral_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: provider_script.clone(),
+                },
+            ];
+            let sighash = script_spend_sighash(&unsigned, &prevouts, leaf).unwrap();
+            let signatures: Vec<_> = (1..=key_holders)
+                .take(threshold)
+                .map(|seed| sign(seed, sighash))
+                .collect();
+            let mut signed = unsigned.clone();
+            signed.input[0].witness = committee_spend_witness(leaf, &signatures).unwrap();
+            assert_eq!(
+                valid_signatures_among(&signed, &prevouts),
+                Some(threshold),
+                "{key_holders} key holders"
+            );
+            let mut one_short = unsigned.clone();
+            one_short.input[0].witness = committee_spend_witness(leaf, &signatures[1..]).unwrap();
+            assert_eq!(valid_signatures_among(&one_short, &prevouts), None);
+
+            // The key holders' signatures commit to the whole transaction:
+            // less collateral out, another input of the provider's, or a
+            // different amount on that input all invalidate them.
+            let mut less_collateral = unsigned.clone();
+            less_collateral.output[0].value = Amount::from_sat(full - 1);
+            let mut other_input = unsigned.clone();
+            other_input.input[1].previous_output.vout = 1;
+            for changed in [less_collateral, other_input] {
+                assert_ne!(
+                    script_spend_sighash(&changed, &prevouts, leaf),
+                    Some(sighash)
+                );
+                let mut forged = changed.clone();
+                forged.input[0].witness = committee_spend_witness(leaf, &signatures).unwrap();
+                assert_eq!(valid_signatures_among(&forged, &prevouts), None);
+            }
+            let mut other_amount = prevouts.clone();
+            other_amount[1].value = Amount::from_sat(100_001);
+            assert_ne!(
+                script_spend_sighash(&unsigned, &other_amount, leaf),
+                Some(sighash)
+            );
         }
     }
 

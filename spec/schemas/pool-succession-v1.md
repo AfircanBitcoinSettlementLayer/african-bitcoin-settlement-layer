@@ -34,13 +34,30 @@ Because of that, the successor's order limit is its usual half of the net base *
 
 ## 3. A pool that is short
 
-At stages 1 and 2 a pool must hold exactly its fixed size. After a refund the successor holds less. It is registered, its collateral is verified and monitored, and it backs the orders that were already open, but **it takes no new orders** until it is topped up. Its public status shows `below_stage_size`.
+A pool opens at its stage's full size. After a refund the successor holds less. The provider is not asked to top it up: the refund already came out of its own collateral. The short pool is registered, verified and monitored, and **it keeps taking orders**. Its order limit is computed from the collateral it has left, so it is smaller, and every order is still backed in full. Its public status shows `below_stage_size`.
 
-The periodic recheck no longer applies the stage minimum: the amount in a fixed output cannot change, so the minimum was decided at registration, and rechecking it would halt a pool that is legitimately short.
+There is a floor at **half the stage's size**: 500,000 sats at stage 1 and 1,000,000 at stages 2 and 3. A pool below its floor takes no new orders until it is topped up, and its status shows `below_floor`. Orders already open stay backed.
+
+The periodic recheck does not apply the stage minimum: the amount in a fixed output cannot change, so the size was decided at registration, and rechecking it would halt a pool that is legitimately short.
 
 ## 4. The top-up transaction
 
+A top-up is the provider's choice, at any time, to get its full order limit back. At stages 1 and 2 it always restores the stage's exact size.
+
 Input 0 is the pool's collateral; the provider's inputs follow. Output 0 is the collateral under the **same** committee script at the stage's required size; output 1, if present, is the provider's change. The fee comes from the provider's inputs. `build_top_up_transaction_v1` and `check_top_up_transaction_v1` refuse a top-up that adds nothing, changes the committee, or misses the stage's size.
+
+### Signing
+
+Only the provider's own pool moves, and only the provider adds coins. The key holders take part because the old collateral is locked by their keys.
+
+1. The provider asks for the top-up with a request signed by its provider key, naming its own outputs to add and a change script. The service looks each output up on both nodes (it must be unspent, in a block, and a witness program), sets the miner fee from the fee reading, builds the transaction, and puts it out for signing for 12 hours.
+2. Each key holder signs the BIP341 signature hash of input 0 for the committee-only leaf. That hash commits to every input's amount and script and to every output, so a signature cannot be moved to a transaction that adds, drops or changes anything.
+3. The provider signs its own inputs with its wallet and sends those witnesses. This is also how it consents: no top-up can be completed without it.
+4. With the committee's threshold and every provider witness held, the service assembles the transaction and hands it to both nodes. If a node refuses it, the provider's witnesses are dropped and can be sent again; the key holders' signatures were verified on arrival and are kept.
+
+Nobody is held if the 12 hours run out: the top-up closes and can be asked for again.
+
+**A refund goes first.** A top-up cannot be opened while a refund transaction spends the same collateral. If a refund becomes due while a top-up is out for signing, the top-up is dropped. If the top-up was already broadcast, the refund waits and is paid from the topped-up pool.
 
 Once the top-up is six blocks deep the successor is registered with reason top-up, and it takes new orders.
 

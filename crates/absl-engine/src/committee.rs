@@ -41,6 +41,17 @@ pub struct StageRules {
     pub outside_judges_first: bool,
 }
 
+impl StageRules {
+    /// The least collateral a pool may hold and still take new orders. A
+    /// pool opens at the stage's full size; refunds it has paid may then
+    /// leave it short, and it keeps running with a smaller order limit. Below
+    /// half the stage's size it takes no new orders until it is topped up.
+    #[must_use]
+    pub const fn running_floor_sats(&self) -> u64 {
+        self.min_collateral_sats / 2
+    }
+}
+
 impl CommitteeStage {
     pub const ALL: [Self; 3] = [Self::One, Self::Two, Self::Three];
 
