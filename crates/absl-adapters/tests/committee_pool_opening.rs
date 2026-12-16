@@ -149,6 +149,8 @@ fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralReque
 }
 
 struct Fixture {
+    /// What the next order is for. 1,000 sats unless a test sets it.
+    order_sats: std::cell::Cell<u64>,
     store: SqliteSequencerStore,
     registry: Arc<SqliteOutpointRegistry>,
     path: std::path::PathBuf,
@@ -162,6 +164,7 @@ impl Fixture {
         ));
         let _ = std::fs::remove_file(&path);
         Self {
+            order_sats: std::cell::Cell::new(1_000),
             store: SqliteSequencerStore::open(&path, key(SEQUENCER)).unwrap(),
             registry: Arc::new(SqliteOutpointRegistry::open(&path).unwrap()),
             path,
@@ -274,7 +277,7 @@ impl Fixture {
                 chain_genesis_hash: CHAIN,
                 pool_id,
                 order_id: [order; 32],
-                sats_amount: 1_000,
+                sats_amount: self.order_sats.get(),
                 refund_commitment: refund_commitment(&CHAIN, &REFUND_SALT, &refund_script())
                     .unwrap(),
                 wallet_nonce: [order.wrapping_add(100); 32],
@@ -346,7 +349,7 @@ impl Fixture {
             block_sequence,
             queue_sequence,
             [order; 32],
-            1_000,
+            self.order_sats.get(),
             self.intent(pool_id, PAYER, order, at)
                 .request_commitment()
                 .unwrap(),
@@ -3358,4 +3361,195 @@ fn no_top_up_can_start_or_be_broadcast_while_a_decided_refund_waits_out_its_roun
         store.submit_top_up_signature(short_pool, key(1), sign_refund(1, case.top_up.sighash)),
         Err(SequencerStoreError::TopUpNotOpen)
     ));
+}
+
+#[test]
+fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
+    use absl_adapters::sequencer::{SuccessionReason, TopUpFunding};
+    let (fixture, first_pool) = stage_one("below-floor");
+    let store = &fixture.store;
+    let (collateral, script) = request(3);
+
+    // At stage one two of the three key holders rule for a refund and sign
+    // it. The refund is paid from the collateral `head` describes and what
+    // is left is registered as the next pool. Returns that pool.
+    let refund = |order_pool: [u8; 32],
+                  order: u8,
+                  sats: u64,
+                  opened_at: u64,
+                  head: &PoolCollateralRequest,
+                  left: u64,
+                  now: u64| {
+        store
+            .open_judging(order_pool, [order; 32], [order; 32], now)
+            .unwrap();
+        for judge in [31, 32] {
+            fixture
+                .vote(order_pool, order, judge, JudgeOutcome::Refund, now + 10)
+                .unwrap();
+        }
+        fixture.order_sats.set(sats);
+        store
+            .record_refund_destination(
+                &fixture.intent(order_pool, PAYER, order, opened_at),
+                REFUND_SALT,
+                &refund_script(),
+            )
+            .unwrap();
+        let signing = store
+            .open_refund_signing(order_pool, head, [order; 32], 20_000, 546, now + 20)
+            .unwrap();
+        assert_eq!(signing.refund_sats, sats);
+        let mut done = None;
+        for seed in [1, 2] {
+            done = Some(
+                store
+                    .submit_refund_signature(
+                        order_pool,
+                        [order; 32],
+                        key(seed),
+                        sign_refund(seed, signing.sighash),
+                    )
+                    .unwrap(),
+            );
+        }
+        let done = done.unwrap();
+        assert!(
+            store
+                .record_refund_confirmed(
+                    order_pool,
+                    [order; 32],
+                    done.txid,
+                    6,
+                    6,
+                    now + 30,
+                    &secret(SEQUENCER),
+                )
+                .unwrap()
+        );
+        let paid = done.signed_transaction.unwrap();
+        let next = successor_of(head, &paid, 1);
+        let registered = store
+            .register_successor_pool(
+                head.pool_id,
+                &next,
+                &paid,
+                SuccessionReason::RefundPaid,
+                0,
+                now + 40,
+                &fixture.verifier(left, script.clone()),
+                &secret(SEQUENCER),
+            )
+            .unwrap();
+        assert_eq!(registered.record.collateral_sats, left);
+        next
+    };
+    let status = |pool: [u8; 32], now: u64| store.pool_status(pool, now).unwrap().unwrap();
+
+    // Refund one: 200,000 sats. 1,000,000 less the refund and the 20,000 fee.
+    fixture.order_sats.set(200_000);
+    fixture.appealed_order(first_pool, 61, 100);
+    let second = refund(first_pool, 61, 200_000, 100, &collateral, 780_000, 3_000);
+    let at_780 = status(second.pool_id, 3_100);
+    assert!(at_780.below_stage_size && !at_780.below_floor);
+
+    // The short pool keeps taking orders, with a smaller limit. Refund two:
+    // 150,000 sats.
+    fixture.order_sats.set(150_000);
+    fixture.appealed_order(second.pool_id, 62, 4_000);
+    let third = refund(second.pool_id, 62, 150_000, 4_000, &second, 610_000, 7_000);
+    let at_610 = status(third.pool_id, 7_100);
+    assert!(at_610.below_stage_size && !at_610.below_floor);
+    assert!(at_610.aggregate_cap_sats < at_780.aggregate_cap_sats);
+    assert!(at_780.aggregate_cap_sats < status(first_pool, 50).aggregate_cap_sats);
+
+    // A small order is opened and stays open, then a third order of 110,000.
+    // Both are appealed.
+    fixture.order_sats.set(1_000);
+    let small = fixture.open_order(third.pool_id, 70, 8_000);
+    fixture.order_sats.set(110_000);
+    let large = fixture.open_order(third.pool_id, 63, 9_000);
+    fixture.order_sats.set(1_000);
+    fixture.appeal(third.pool_id, 70, 8_000, small, 8_000 + 2_790);
+    fixture.order_sats.set(110_000);
+    fixture.appeal(third.pool_id, 63, 9_000, large, 9_000 + 2_790);
+
+    // Refund three takes the pool to 480,000: below half of 1,000,000.
+    let fourth = refund(third.pool_id, 63, 110_000, 9_000, &third, 480_000, 12_000);
+    let below = status(fourth.pool_id, 12_100);
+    assert!(below.below_floor && below.below_stage_size);
+    // It is still verified collateral and nothing is halted or paused.
+    assert!(below.collateral_verified && !below.halted && !below.paused);
+    // It takes no new order, however small.
+    fixture.order_sats.set(1_000);
+    assert!(matches!(
+        store.submit_intent(&fixture.intent(fourth.pool_id, PAYER, 71, 12_100), 12_105),
+        Err(SequencerStoreError::PoolBelowFloor)
+    ));
+
+    // The order that was already open is still protected: it is judged and
+    // refunded in full from the pool below its floor.
+    let fifth = refund(third.pool_id, 70, 1_000, 8_000, &fourth, 459_000, 13_000);
+    assert!(status(fifth.pool_id, 13_100).below_floor);
+    let old = status(third.pool_id, 13_100);
+    assert_eq!((old.orders_refunded, old.open_exposure_sats), (2, 0));
+
+    // Only the provider's top-up reopens it: back to exactly 1,000,000.
+    let top_up = store
+        .open_top_up(
+            &fifth,
+            &[TopUpFunding {
+                outpoint: PoolOutPointV1 {
+                    txid: [77; 32],
+                    vout: 0,
+                },
+                value_sats: 600_000,
+                script_pubkey: refund_script(),
+            }],
+            1_000_000,
+            Some(refund_script()),
+            5_000,
+            546,
+            14_000,
+        )
+        .unwrap();
+    assert_eq!(
+        (top_up.collateral_sats, top_up.new_collateral_sats),
+        (459_000, 1_000_000)
+    );
+    for seed in [1, 2] {
+        store
+            .submit_top_up_signature(fifth.pool_id, key(seed), sign_refund(seed, top_up.sighash))
+            .unwrap();
+    }
+    let signed = store
+        .submit_top_up_witness(fifth.pool_id, 1, &[vec![1_u8; 72], vec![2_u8; 33]])
+        .unwrap()
+        .signed_transaction
+        .unwrap();
+    store
+        .record_top_up_broadcast(fifth.pool_id, 14_100)
+        .unwrap();
+    let full = successor_of(&fifth, &signed, 0);
+    store
+        .register_successor_pool(
+            fifth.pool_id,
+            &full,
+            &signed,
+            SuccessionReason::TopUp,
+            0,
+            15_000,
+            &fixture.verifier(1_000_000, script.clone()),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    let reopened = status(full.pool_id, 15_100);
+    assert!(!reopened.below_floor && !reopened.below_stage_size);
+    assert_eq!(
+        reopened.aggregate_cap_sats,
+        status(first_pool, 50).aggregate_cap_sats
+    );
+    store
+        .submit_intent(&fixture.intent(full.pool_id, PAYER, 72, 15_100), 15_105)
+        .unwrap();
 }
