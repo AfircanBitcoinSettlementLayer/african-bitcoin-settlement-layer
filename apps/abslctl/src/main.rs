@@ -1,9 +1,14 @@
-//! Operator command line for a running `absl-sequencerd`.
+//! Operator and checker command line for a running `absl-sequencerd`.
 //!
 //! ```text
 //! abslctl register-pool --pool <entry.json> --fee-reserve <sats>
 //!                       [--order-limit <sats>] [--daemon <host:port>]
+//! abslctl check-pool    --pool <pool id> --sequencer-key <public key>
+//!                       [--daemon <host:port>]
 //! ```
+//!
+//! `check-pool` needs no key and no trust in the service: it replays the
+//! pool's public record and checks it against the sequencer's public key.
 //!
 //! `register-pool` asks the running service to check the pool's committee
 //! seats, verify its collateral on both Bitcoin nodes, sign the registration
@@ -21,6 +26,7 @@ use std::{
 use absl_protocol::operator_request::{
     OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request,
 };
+use abslctl::check::{Source, check_pool};
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
 
@@ -42,12 +48,23 @@ abslctl: operator commands for a running absl-sequencerd
                    or 127.0.0.1:8090.
 
   The sequencer key is read from ABSL_SEQUENCER_KEY_HEX.
+
+  abslctl check-pool --pool <pool id> --sequencer-key <public key>
+                     [--daemon <host:port>]
+
+    Replays the pool's public record and checks it without trusting the
+    service: every block, order event, vote and decision. Anyone can run it.
+
+    --pool           The pool's ID, 64 hex characters.
+    --sequencer-key  The sequencer's public key, 64 hex characters. Get it
+                     from somewhere other than the service you are checking.
 ";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = match arguments.first().map(String::as_str) {
         Some("register-pool") => register_pool(&arguments[1..]),
+        Some("check-pool") => check_pool_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -188,8 +205,70 @@ fn register_pool(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The running service, read over HTTP.
+struct Service {
+    daemon: String,
+}
+
+impl Source for Service {
+    fn get(&self, path: &str) -> Result<(u16, Value), String> {
+        request("GET", &self.daemon, path, &[], "")
+    }
+}
+
+fn check_pool_command(arguments: &[String]) -> Result<(), String> {
+    let known = ["--pool", "--sequencer-key", "--daemon"];
+    if let Some(unknown) = arguments
+        .iter()
+        .find(|argument| argument.starts_with("--") && !known.contains(&argument.as_str()))
+    {
+        return Err(format!("unknown option `{unknown}`\n\n{USAGE}"));
+    }
+    let key = |name: &str| -> Result<[u8; 32], String> {
+        flag(arguments, name)?
+            .ok_or_else(|| format!("{name} is required"))
+            .and_then(|value| {
+                decode_hex(value)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or_else(|| format!("{name} must be 64 hex characters"))
+            })
+    };
+    let pool_id = key("--pool")?;
+    let sequencer_key = key("--sequencer-key")?;
+    let daemon = flag(arguments, "--daemon")?
+        .map(str::to_owned)
+        .or_else(|| std::env::var("ABSL_SEQUENCER_BIND").ok())
+        .unwrap_or_else(|| DEFAULT_DAEMON.to_owned());
+
+    println!("Checking pool {}", hex(&pool_id));
+    println!("  service        {daemon}");
+    println!("  sequencer key  {}", hex(&sequencer_key));
+    let report = check_pool(&Service { daemon }, pool_id, sequencer_key)
+        .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
+    for line in &report.checked {
+        println!("  ok: {line}");
+    }
+    println!("Not checked by this command:");
+    for line in &report.not_checked {
+        println!("  - {line}");
+    }
+    println!("CHECK PASSED: the record shown is sound.");
+    Ok(())
+}
+
 /// One HTTP POST with a JSON body; returns the status and the JSON answer.
 fn post(
+    daemon: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &str,
+) -> Result<(u16, Value), String> {
+    request("POST", daemon, path, headers, body)
+}
+
+/// One HTTP request; returns the status and the JSON answer.
+fn request(
+    method: &str,
     daemon: &str,
     path: &str,
     headers: &[(&str, String)],
@@ -212,7 +291,7 @@ fn post(
         .collect();
     write!(
         stream,
-        "POST {path} HTTP/1.1\r\nHost: {daemon}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {daemon}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .map_err(|error| format!("cannot send to the service: {error}"))?;

@@ -4028,6 +4028,50 @@ impl SqliteSequencerStore {
         Ok(Some(status))
     }
 
+    /// A pool's signed registration, as the sequencer stored it.
+    pub fn pool_registration(
+        &self,
+        pool_id: PoolId,
+    ) -> Result<Option<SignedPoolRegistrationV1>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let encoded: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
+                params![pool_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        encoded
+            .map(|bytes| SignedPoolRegistrationV1::decode(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    /// The value the latest judging draw for an order was made from: the
+    /// hash of the Bitcoin block the sequencer took as the draw block.
+    pub fn judging_draw_entropy(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let entropy: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT entropy FROM sequencer_judge_draws WHERE pool_id=?1 AND order_id=?2 ORDER BY round DESC LIMIT 1",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        entropy
+            .map(|bytes| fixed::<32>(&bytes, "draw entropy"))
+            .transpose()
+    }
+
     pub fn pool_ids(&self) -> Result<Vec<PoolId>, SequencerStoreError> {
         let connection = self
             .connection

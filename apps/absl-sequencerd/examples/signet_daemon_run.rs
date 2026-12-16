@@ -281,7 +281,7 @@ fn check(condition: bool, what: &str) -> Step<()> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/14] {title}");
+    println!("\n[{number:>2}/15] {title}");
 }
 
 fn unix_now() -> u64 {
@@ -1378,6 +1378,37 @@ fn run() -> Step<()> {
     check(
         !daemon.log_has("task failed"),
         "none of the daemon's timer runs crashed",
+    )?;
+    // ------------------------------------------------------------------
+    step(
+        15,
+        "Anyone can check the record: abslctl check-pool, with no key and no trust in the daemon",
+    );
+    let check_with = |key: &[u8; 32]| {
+        Command::new(&abslctl_binary)
+            .args(["check-pool", "--pool", &pool_hex, "--sequencer-key"])
+            .arg(hex(key))
+            .args(["--daemon", &bind])
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
+    };
+    let checked = check_with(&sequencer_key)?;
+    for line in String::from_utf8_lossy(&checked.stdout).lines() {
+        println!("        | {line}");
+    }
+    if !checked.status.success() {
+        return Err(format!(
+            "abslctl check-pool found a fault in the record: {}",
+            String::from_utf8_lossy(&checked.stderr).trim()
+        ));
+    }
+    check(
+        true,
+        "the checker replayed the whole record and it holds: blocks, events, votes, decision, refund",
+    )?;
+    check(
+        !check_with(&keys.public("someone-else"))?.status.success(),
+        "checked against any other sequencer key, the same record is rejected",
     )?;
     drop(daemon);
     let _ = std::fs::remove_file(&scratch_registry);

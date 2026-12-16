@@ -1036,6 +1036,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/payers", post(register_payer))
         .route("/v1/providers", post(admit_provider))
         .route("/v1/pools/{pool_id}/committee", get(pool_committee))
+        .route("/v1/pools/{pool_id}/registration", get(pool_registration))
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging",
             get(order_judging),
@@ -1288,6 +1289,7 @@ async fn pool_committee(
         .iter()
         .map(|seat| {
             json!({
+                "record_hex": seat.encode().map(|bytes| encode_hex(&bytes)).unwrap_or_default(),
                 "committee_key": encode_hex(&seat.record.committee_key),
                 "operator_key": encode_hex(&seat.record.operator_key),
                 "class": match seat.record.class {
@@ -1298,6 +1300,27 @@ async fn pool_committee(
         })
         .collect();
     Ok(Json(json!({"pool_id": pool_hex, "seats": seats})))
+}
+
+/// Public: the pool's signed registration, so anyone can check the record
+/// against what the sequencer signed when the pool opened.
+async fn pool_registration(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let registration = state
+        .store
+        .pool_registration(pool_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "unknown pool",
+        })?;
+    let encoded = registration.encode().map_err(|_| bad_request())?;
+    Ok(Json(
+        json!({"signed_pool_registration_hex": encode_hex(&encoded)}),
+    ))
 }
 
 /// Public: who was asked to judge an appealed order, and by when.
@@ -1359,8 +1382,13 @@ async fn order_judging(
         }
         None => None,
     };
+    let entropy = state
+        .store
+        .judging_draw_entropy(pool_id, order_id)
+        .map_err(map_store_error)?;
     Ok(Json(json!({
         "round": draw.round,
+        "draw_entropy": entropy.map(|entropy| encode_hex(&entropy)),
         "judged_by": match draw.step {
             JudgeStep::OutsideJudges { .. } => "outside_judges",
             JudgeStep::KeyHolders => "key_holders",
