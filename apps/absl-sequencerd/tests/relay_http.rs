@@ -81,6 +81,18 @@ async fn call(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     )
 }
 
+async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
 async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
     call(
         app,
@@ -259,10 +271,31 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
 
     // 4. The provider builds Terms, binding and fiat offer, and delivers them.
     let created = now();
+    // Only the provider's Lightning node knows this secret; the invoice
+    // carries its hash.
+    let preimage = [7_u8; 32];
+    let payment_hash: [u8; 32] = {
+        use sha2::Digest;
+        sha2::Sha256::digest(preimage).into()
+    };
+    let invoice = |amount_sats: u64| {
+        absl_adapters::bolt11::sign_invoice(
+            absl_adapters::bolt11::InvoiceNetwork::Signet,
+            amount_sats,
+            created,
+            60,
+            payment_hash,
+            [3; 32],
+            "ABSL test order",
+            &secret(24),
+        )
+        .unwrap()
+        .bolt11
+    };
     let terms = TermsV2 {
         chain_genesis_hash: CHAIN,
         order_id: ORDER,
-        invoice_payment_hash: [8; 32],
+        invoice_payment_hash: payment_hash,
         sats_amount: 1_000,
         invoice_created_at: created,
         invoice_expiry: created + 60,
@@ -316,14 +349,45 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
         &secret(PROVIDER),
     )
     .unwrap();
-    let package_body = json!({
-        "invoice_bolt11": "lntb-test-invoice",
-        "terms_hex": hex(&terms.encode().unwrap()),
-        "signed_invoice_binding_hex": hex(&binding.encode().unwrap()),
-        "signed_fiat_offer_hex": hex(&offer.encode().unwrap()),
-    });
-    let (status, _) = post(&app, &format!("{order_path}/package"), package_body).await;
+    let package_body = |invoice_bolt11: String| {
+        json!({
+            "invoice_bolt11": invoice_bolt11,
+            "terms_hex": hex(&terms.encode().unwrap()),
+            "signed_invoice_binding_hex": hex(&binding.encode().unwrap()),
+            "signed_fiat_offer_hex": hex(&offer.encode().unwrap()),
+        })
+    };
+    // The relay reads the invoice itself. Text that is not an invoice, and a
+    // real invoice for another amount than the Terms say, are both refused.
+    for wrong in ["lntb-test-invoice".to_owned(), invoice(2_000)] {
+        let (status, _) = post(&app, &format!("{order_path}/package"), package_body(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // Nothing can be proven paid before the provider's package is in.
+    let proof_path = format!("{order_path}/payment-proof");
+    let (status, _) = post(&app, &proof_path, json!({"preimage_hex": hex(&preimage)})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post(
+        &app,
+        &format!("{order_path}/package"),
+        package_body(invoice(1_000)),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
+
+    // Proof of payment: the preimage of the invoice's payment hash. A wrong
+    // one is refused; the right one is recorded and anyone can read it.
+    let (status, _) = get(&app, &proof_path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = post(&app, &proof_path, json!({"preimage_hex": hex(&[9; 32])})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, proof) = post(&app, &proof_path, json!({"preimage_hex": hex(&preimage)})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(proof["payment_hash"], hex(&payment_hash));
+    let (status, proof) = get(&app, &proof_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(proof["paid"], true);
+    assert_eq!(proof["preimage"], hex(&preimage));
 
     // The provider cannot report FIAT_PAID before the payer has accepted.
     let paid = PoolOrderActionV1::sign(
@@ -352,7 +416,12 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(for_payer["party"], "payer");
     let package = &for_payer["package"];
-    assert_eq!(package["invoice_bolt11"], "lntb-test-invoice");
+    assert_eq!(package["invoice_bolt11"], invoice(1_000));
+    // The payer reads the invoice for itself before paying.
+    let read =
+        absl_adapters::bolt11::decode_bolt11(package["invoice_bolt11"].as_str().unwrap()).unwrap();
+    assert_eq!(read.invoice.payment_hash, payment_hash);
+    assert_eq!(read.invoice.amount_sats, 1_000);
     let field = |value: &Value| unhex(value.as_str().unwrap());
     let payer_registration_view =
         SignedPoolRegistrationV1::decode(&field(&for_payer["signed_pool_registration_hex"]))

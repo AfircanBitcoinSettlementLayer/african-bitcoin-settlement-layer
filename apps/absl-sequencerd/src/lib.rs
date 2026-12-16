@@ -20,8 +20,9 @@ use absl_adapters::{
     },
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        FeeGaugeState, JudgeStep, PayerStanding, ProviderOrderPackage, QueueReceipt, RefundSigning,
-        RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason, WitnessedHead,
+        FeeGaugeState, JudgeStep, PayerStanding, PaymentProof, ProviderOrderPackage, QueueReceipt,
+        RefundSigning, RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason,
+        WitnessedHead,
     },
 };
 use absl_protocol::{
@@ -1175,6 +1176,10 @@ pub fn router(state: AppState) -> Router {
             get(order_judging),
         )
         .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/payment-proof",
+            get(order_payment_proof).post(submit_payment_proof),
+        )
+        .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/candidates",
             get(order_judging_candidates),
         )
@@ -1787,6 +1792,59 @@ async fn pool_registration(
 }
 
 /// Public: who was asked to judge an appealed order, and by when.
+fn payment_proof_json(proof: &PaymentProof) -> serde_json::Value {
+    json!({
+        "paid": true,
+        "payment_hash": encode_hex(&proof.payment_hash),
+        "preimage": encode_hex(&proof.preimage),
+        "recorded_at": proof.recorded_at,
+    })
+}
+
+/// Public: the proof that an order's invoice was paid, once someone has
+/// handed in the preimage. Anyone can check it: the SHA-256 of `preimage`
+/// is `payment_hash`.
+async fn order_payment_proof(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let proof = state
+        .store
+        .payment_proof(pool_id, order_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no proof of payment has been handed in for this order",
+        })?;
+    Ok(Json(payment_proof_json(&proof)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaymentProofBody {
+    preimage_hex: String,
+}
+
+/// Hand in the preimage of an order's invoice. The preimage is the proof,
+/// so no signature or login is asked for: it is accepted only if it hashes
+/// to the payment hash in the order's signed Terms.
+async fn submit_payment_proof(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<PaymentProofBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|()| bad_request())?;
+    let preimage = decode_fixed::<32>(&body.preimage_hex).map_err(|()| bad_request())?;
+    let proof = state
+        .store
+        .record_payment_preimage(pool_id, order_id, preimage, unix_time())
+        .map_err(map_store_error)?;
+    Ok((StatusCode::CREATED, Json(payment_proof_json(&proof))))
+}
+
 /// Who could be drawn as an outside judge, published as soon as the appeal
 /// is seen and before the block that picks among them exists.
 async fn order_judging_candidates(
@@ -1893,6 +1951,11 @@ async fn order_judging(
         "judges": judges,
         "first_vote_hex": first_vote,
         "decision": decision,
+        "sats_paid_proven": state
+            .store
+            .payment_proof(pool_id, order_id)
+            .map_err(map_store_error)?
+            .is_some(),
     })))
 }
 
@@ -2674,6 +2737,10 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::TopUpWaitsForRefund => ApiError {
             code: StatusCode::CONFLICT,
             message: "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
+        },
+        SequencerStoreError::InvalidPaymentPreimage => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the preimage does not hash to the payment hash in the order's Terms",
         },
         SequencerStoreError::UnknownLedgerHead => ApiError {
             code: StatusCode::NOT_FOUND,

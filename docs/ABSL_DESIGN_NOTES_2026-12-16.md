@@ -1,0 +1,101 @@
+# Design notes, 16 December 2026: payment proof, evidence, and protecting the provider
+
+**Status:** agreed in discussion. Section 1 is built (16 December 2026); nothing else on this page is built yet. Each item says whether it is decided or still open.
+
+These notes cover three questions that the code does not answer today:
+
+1. How does ABSL know the sats were paid?
+2. How does a dispute about the fiat get decided on evidence?
+3. What stops key holders from taking a provider's collateral?
+
+## 1. Proof that the sats were paid
+
+**Decided.**
+
+- **Normal case: LNURL verify (LUD-21).** The payer's wallet asks the provider's LNURL for an invoice, pays it over Lightning, and reads the provider's verify link to see that it settled. This is the same pattern ChapSmart uses. When the provider's own link says "settled", that is the provider admitting it was paid, and its delivery clock starts.
+- **Disputed case: the preimage.** The verify link is run by the provider, so "not settled" cannot be taken on its word. Every Lightning invoice carries a payment hash, and only the provider knows the secret (the preimage) that matches it. The secret leaves the provider only when it takes the payment, and the payer's wallet receives it. In a dispute the payer shows the preimage; anyone can hash it and compare it with the payment hash of the order's invoice. A match proves the provider was paid, with nobody's word needed.
+
+**Built 2026-12-16.** The service now reads the invoice itself (`crates/absl-adapters/src/bolt11.rs`): the bech32 checksum, the payment hash, amount, times, and the node recovered from the invoice's signature. A provider's package is refused unless its invoice is a correctly signed Signet invoice that says what the signed Terms say. Anyone can hand in an order's preimage at `POST /v1/pools/{pool_id}/orders/{order_id}/payment-proof`; it is accepted only if it hashes to the order's payment hash, and it is then public at the same address. The decoder is tested against example invoices from the BOLT11 specification.
+
+**Not built:** the LNURL verify call itself. ABSL does not yet ask a provider's verify link whether an invoice settled; a real Lightning node is still not connected, and in the test runs the run itself plays the node.
+
+## 2. Evidence that the fiat was delivered
+
+There is no preimage for mobile money. The collateral makes sure a refund can be paid; it does not show who is telling the truth. That is what the judges are for, and these rules say what they judge on.
+
+**Decided.**
+
+- **The provider lists its payment rails.** Each provider publishes the kinds of payout it accepts (for example M-Pesa). An order can only use a listed rail.
+- **Each rail names its proof.** A rail is listed together with the proof it requires in a dispute. For M-Pesa that is the operator's record of the transfer: confirmation code, amount, number and time. A rail with no checkable record, such as cash in hand, cannot be listed.
+- **Both sides hand in a full statement.** A screenshot of one message is easy to edit. So in a dispute:
+  - the provider hands in the operator's full statement of its payouts for that day;
+  - the payer hands in the receiver's statement for the same period. The receiver is usually the payer's customer, so the payer has to get it from them.
+- **The judges match the statements against ABSL's own clock.** Every order has a signed time at which the provider reported the fiat as paid. Ten orders that day should show as ten payouts on the statement, with the same amounts and times close together. A transfer also leaves a mark on both sides: money out on the provider's statement, money in on the receiver's, or not. The two have to agree.
+- **Whoever does not show in time, loses.** Each side must hand in its statement inside the evidence window.
+- **Two clocks, one after the other.** 12 hours for both sides to hand in their statements. Then the judges' 12 hours to vote starts. A judge never votes before the evidence is in. A case takes about a day at the fastest.
+- **Evidence is private.** A statement shows other customers' names and numbers. It goes only to the judges on that case, encrypted. The public record keeps only a hash of it, so the evidence cannot be swapped later and nobody outside can read it.
+- **The wrong-number case.** If the provider's statement shows the payout but the receiver's shows nothing, the money went to another number. The number is fixed in the signed offer before anyone pays, so the judges compare: the provider paid the number in the offer, no refund; the provider paid a different number, full refund.
+- **Faked evidence.** A provider shown to have faked evidence is out of the network for good.
+
+**Limit, stated plainly:** this is not mathematics like the preimage. A mobile-money operator signs nothing for ABSL. The rules make a lie harder and more costly than paying; they do not make it impossible.
+
+**Still open:**
+- the exact proof each rail needs, rail by rail and country by country;
+- how the statements are encrypted to the judges and how the hash is recorded;
+- what a judge does when a statement cannot be obtained in 12 hours in some region.
+
+## 3. Protecting the provider's collateral
+
+### The gap today
+
+A refund is signed by the pool's key holders alone, and Bitcoin cannot check why they sign. So at stage one, two of a pool's three key holders could sign that pool's collateral to themselves. More key holders at stages two and three (four of five, six of nine) make this harder; they do not remove it.
+
+### The rule
+
+**Decided.** Nobody's collateral moves unless all three of these hold:
+
+1. there is a real order, opened by a payer who is not one of the providers;
+2. that order was appealed and ruled on;
+3. only that order's amount moves, never the whole pool.
+
+Bitcoin cannot read a ruling. It can enforce the other two. That is done as follows.
+
+### Refunds the provider signs in advance
+
+**Decided.**
+
+- When a provider accepts an order, its software signs that order's refund on the spot: exactly the order's amount to the payer, and the rest back to the provider's pool. The signed refund then waits, unused.
+- The lock on the pool changes: spending it needs the provider's signature **and** the key holders' threshold.
+- So the key holders cannot write a new transaction. The only thing they can do is complete a refund the provider already signed, for a real order, for the exact amount.
+- On most orders the provider pays, the order closes, and the signed refund is thrown away. The key holders sign only when judges have ruled for a refund, the same work they do today.
+- **Signing is automatic.** The provider's server signs each order's refund by itself. Its key has to be online for that, but that key moves nothing alone, so a thief who takes the server gets a key that opens nothing. The key holders' software can also sign by itself once it has checked a signed ruling. The judging stays with people.
+
+### Collateral held as notes
+
+A pool held as one coin breaks this: every signed refund points at the same coin, and the first refund paid replaces that coin, so the others stop working.
+
+**Decided: 20 notes.** The pool is held as 20 notes instead of one coin. At stage one that is 20 notes of 50,000 sats.
+
+- Each order's signed refund points at its own note. A large order takes several notes: an order of 150,000 sats takes three.
+- Paying one refund touches only that order's notes. Every other signed refund still works. The provider never has to sign again.
+- The number of notes limits how many orders can be open at once, and a small order still ties up a whole note. With the current limits about eight notes can be in use at a time. An order is open for about 45 minutes (delivery plus the appeal window), then its notes are free again.
+
+### What a bad ruling could still cost
+
+A group could still bring a friendly payer, open a real order, pay it, and rule an undeserved refund. That is a bad ruling, not a robbery, and it is small:
+
+- one payer can hold at most a quarter of the pool's base (**decided: a quarter**), about 208,000 sats at stage one;
+- all open orders together cannot pass about 417,000 sats, so more than half of the pool is always out of reach;
+- the payer had to send the sats in first, so what the provider loses is the fiat it paid out.
+
+### Considered and not adopted
+
+**Taking the thieves' own pools to pay back the victim.** It conflicts with other rules: it would strip cover from the thieves' own open orders, it must not pay the victim more than was taken, and the payback looks exactly like a theft on Bitcoin. Two key holders could also take two pools at once and break even. Refunds signed in advance remove the theft itself, so this is not needed.
+
+### Still open
+
+- **The miner fee. Decided: three fee levels.** A refund signed when the order opens has its fee fixed then, and the fee rate when it is finally paid may be higher. So the provider's software signs each order's refund three times, at a low, a medium and the ceiling fee rate. When a refund is due the key holders complete the cheapest one that will confirm. The exact low and medium rates are still to be set.
+- **Top-up, successor pools and the floor** were built for a pool held as one coin. They need to be worked out again for notes.
+- **Note size at stages two and three,** and whether a busy provider can choose smaller notes.
+- **This changes the lock on the collateral.** The refund path proven on Signet has to be reworked and proven again. It is a real piece of work.
+- **A provider that refuses to complete a refund** it signed cannot block it; a provider whose software stops signing new refunds simply takes no new orders. Both should be checked when it is built.

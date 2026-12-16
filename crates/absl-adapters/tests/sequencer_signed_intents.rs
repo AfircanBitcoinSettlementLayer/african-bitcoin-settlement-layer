@@ -843,6 +843,46 @@ fn a_fiat_paid_report_closes_the_silent_provider_path() {
 /// The provider's private package for an accepted order, as the provider
 /// (key 20) would build it at time 130: invoice Terms, the signed invoice
 /// binding, and the signed fiat offer.
+/// The secret only the provider's Lightning node knows for the test invoice.
+const PREIMAGE: [u8; 32] = [7; 32];
+
+fn payment_hash() -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(PREIMAGE).into()
+}
+
+/// A real, signed Signet invoice that says what the Terms say.
+fn invoice_for(terms: &TermsV2) -> String {
+    invoice_with(
+        terms,
+        absl_adapters::bolt11::InvoiceNetwork::Signet,
+        terms.sats_amount,
+        3,
+    )
+}
+
+/// A real, signed invoice for these Terms' payment hash and times, on any
+/// network and for any amount. `nonce` only makes the string different.
+fn invoice_with(
+    terms: &TermsV2,
+    network: absl_adapters::bolt11::InvoiceNetwork,
+    sats: u64,
+    nonce: u8,
+) -> String {
+    absl_adapters::bolt11::sign_invoice(
+        network,
+        sats,
+        terms.invoice_created_at,
+        u32::try_from(terms.invoice_expiry - terms.invoice_created_at).unwrap(),
+        terms.invoice_payment_hash,
+        [nonce; 32],
+        "ABSL test order",
+        &secret(24),
+    )
+    .unwrap()
+    .bolt11
+}
+
 fn provider_package(
     block: &SignedPoolBlockV1,
     intent: &SignedOrderIntentV1,
@@ -859,7 +899,7 @@ fn provider_package(
     let terms = TermsV2 {
         chain_genesis_hash: order.chain_genesis_hash,
         order_id: order.order_id,
-        invoice_payment_hash: [8; 32],
+        invoice_payment_hash: payment_hash(),
         sats_amount: order.sats_amount,
         invoice_created_at: 130,
         invoice_expiry: 180,
@@ -914,7 +954,7 @@ fn provider_package(
     )
     .unwrap();
     ProviderOrderPackage {
-        bolt11: "lntb-test-invoice".into(),
+        bolt11: invoice_for(&terms),
         terms,
         binding,
         offer,
@@ -1049,12 +1089,28 @@ fn relay_rejects_packages_that_do_not_match_the_accepted_order() {
         store.deliver_order_package(pool_id, [131; 32], &wrong_terms, 130),
         Err(SequencerStoreError::InvalidOrderPackage)
     ));
-    // An unusable invoice string.
-    let mut no_invoice = package.clone();
-    no_invoice.bolt11 = String::new();
+    // The relay reads the invoice itself. Refused: no invoice, text that is
+    // not an invoice, a real invoice for another amount than the Terms say,
+    // and a real invoice for another network.
+    use absl_adapters::bolt11::InvoiceNetwork;
+    let sats = package.terms.sats_amount;
+    for bad in [
+        String::new(),
+        "lntb-test-invoice".to_owned(),
+        invoice_with(&package.terms, InvoiceNetwork::Signet, sats + 1, 3),
+        invoice_with(&package.terms, InvoiceNetwork::Mainnet, sats, 3),
+    ] {
+        let mut wrong_invoice = package.clone();
+        wrong_invoice.bolt11 = bad;
+        assert!(matches!(
+            store.deliver_order_package(pool_id, [131; 32], &wrong_invoice, 130),
+            Err(SequencerStoreError::InvalidOrderPackage)
+        ));
+    }
+    // Nothing can be proven paid before the package is in.
     assert!(matches!(
-        store.deliver_order_package(pool_id, [131; 32], &no_invoice, 130),
-        Err(SequencerStoreError::InvalidOrderPackage)
+        store.record_payment_preimage(pool_id, [131; 32], PREIMAGE, 130),
+        Err(SequencerStoreError::OrderPackageNotDelivered)
     ));
     // Too late: the offer and invoice have lapsed.
     assert!(matches!(
@@ -1071,11 +1127,40 @@ fn relay_rejects_packages_that_do_not_match_the_accepted_order() {
         .deliver_order_package(pool_id, [131; 32], &package, 131)
         .unwrap();
     let mut second = package.clone();
-    second.bolt11 = "lntb-another-invoice".into();
+    second.bolt11 = invoice_with(&package.terms, InvoiceNetwork::Signet, sats, 4);
+    assert_ne!(second.bolt11, package.bolt11);
     assert!(matches!(
         store.deliver_order_package(pool_id, [131; 32], &second, 132),
         Err(SequencerStoreError::OrderPackageAlreadyDelivered)
     ));
+
+    // Proof of payment. Only the preimage of the invoice's payment hash is
+    // accepted, from anyone, and it is recorded once.
+    assert!(store.payment_proof(pool_id, [131; 32]).unwrap().is_none());
+    assert!(matches!(
+        store.record_payment_preimage(pool_id, [131; 32], [9; 32], 133),
+        Err(SequencerStoreError::InvalidPaymentPreimage)
+    ));
+    assert!(matches!(
+        store.record_payment_preimage(pool_id, [99; 32], PREIMAGE, 133),
+        Err(SequencerStoreError::OrderNotAccepted)
+    ));
+    let proof = store
+        .record_payment_preimage(pool_id, [131; 32], PREIMAGE, 133)
+        .unwrap();
+    assert_eq!(
+        (proof.payment_hash, proof.preimage, proof.recorded_at),
+        (payment_hash(), PREIMAGE, 133)
+    );
+    // Handed in again later: still the first record.
+    let again = store
+        .record_payment_preimage(pool_id, [131; 32], PREIMAGE, 500)
+        .unwrap();
+    assert_eq!(again, proof);
+    assert_eq!(
+        store.payment_proof(pool_id, [131; 32]).unwrap(),
+        Some(proof)
+    );
 
     // Only the payer named in the offer can accept, and only in time.
     assert!(package.offer.clone().accept(&secret(23), 135).is_err());

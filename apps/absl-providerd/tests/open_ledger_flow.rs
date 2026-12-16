@@ -1,9 +1,7 @@
 use absl_adapters::{
     bitcoin::VerifiedPoolCollateral,
-    lightning::{
-        DecodedInvoice, InvoicePaymentStatus, LightningError, LightningInvoiceBackend,
-        LightningInvoiceDecoder,
-    },
+    bolt11::{Bolt11Decoder, InvoiceNetwork, sign_invoice},
+    lightning::{InvoicePaymentStatus, LightningError, LightningInvoiceBackend},
     sequencer::{ProviderOrderPackage, SequencerStoreError, SqliteSequencerStore},
 };
 use absl_protocol::{
@@ -31,16 +29,6 @@ fn xonly(secret: &SecretKey) -> [u8; 32] {
     XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(&Secp256k1::new(), secret))
         .0
         .serialize()
-}
-
-struct TestInvoiceDecoder(DecodedInvoice);
-impl LightningInvoiceDecoder for TestInvoiceDecoder {
-    fn decode_and_verify(&self, bolt11: &str) -> Result<DecodedInvoice, LightningError> {
-        if bolt11 != "test-bolt11" {
-            return Err(LightningError::InvalidInvoice);
-        }
-        Ok(self.0.clone())
-    }
 }
 
 struct SettledBackend([u8; 32], u64);
@@ -183,15 +171,24 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
         &provider_secret,
     )
     .unwrap();
-    let decoder = TestInvoiceDecoder(DecodedInvoice {
+    // A real signed Signet invoice, decoded by the real decoder.
+    let bolt11 = sign_invoice(
+        InvoiceNetwork::Signet,
+        1_000,
+        130,
+        50,
         payment_hash,
-        amount_sats: 1_000,
-        created_at: 130,
-        expires_at: 180,
-        payee_node_id: ln_node,
-    });
+        [3; 32],
+        "ABSL test order",
+        &ln_secret,
+    )
+    .unwrap()
+    .bolt11;
+    let decoder = Bolt11Decoder {
+        network: InvoiceNetwork::Signet,
+    };
     let package = prepare_invoice_delivery(
-        "test-bolt11".into(),
+        bolt11.clone(),
         &decoder,
         &registration,
         &block,
@@ -261,7 +258,7 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
     let backend = SettledBackend(payment_hash, 1_000);
     let action = sign_fiat_paid_action_after_provider_delivery(
         &backend,
-        "test-bolt11".into(),
+        bolt11.clone(),
         &decoder,
         &registration,
         &block,
@@ -288,7 +285,7 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
     assert!(
         sign_fiat_paid_action_after_provider_delivery(
             &backend,
-            "test-bolt11".into(),
+            bolt11.clone(),
             &decoder,
             &registration,
             &block,
@@ -311,7 +308,7 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
             pool_id,
             intent.intent.order_id,
             &ProviderOrderPackage {
-                bolt11: "test-bolt11".into(),
+                bolt11: bolt11.clone(),
                 terms: terms.clone(),
                 binding: binding.clone(),
                 offer: offer.signed.clone(),

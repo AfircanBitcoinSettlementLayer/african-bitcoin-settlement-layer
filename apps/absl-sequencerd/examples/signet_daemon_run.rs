@@ -58,6 +58,7 @@ use absl_adapters::{
     },
     bitcoin_descriptor::build_block7_state_descriptors_v1,
     bitcoin_script::{BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1},
+    bolt11::{InvoiceNetwork, decode_bolt11, sign_invoice},
     sequencer::REFUND_ROUND_BLOCKS,
 };
 use absl_engine::capacity::{
@@ -1092,10 +1093,29 @@ fn run() -> Step<()> {
         .request_commitment()
         .map_err(fail("request commitment"))?;
     let created = unix_now();
+    // The provider's Lightning node makes the invoice. Only that node knows
+    // the preimage; the invoice carries its hash. The run stands in for the
+    // node, so it holds the preimage and hands it to the payer when "paid".
+    let preimage = keys.bytes("payment-preimage");
+    let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+    let invoice = |amount_sats: u64| {
+        sign_invoice(
+            InvoiceNetwork::Signet,
+            amount_sats,
+            created,
+            60,
+            payment_hash,
+            keys.bytes("payment-secret"),
+            "ABSL daemon run",
+            &keys.secret("lightning-node"),
+        )
+        .map(|invoice| invoice.bolt11)
+        .map_err(fail("invoice"))
+    };
     let terms = TermsV2 {
         chain_genesis_hash: chain_id,
         order_id,
-        invoice_payment_hash: keys.bytes("payment-hash"),
+        invoice_payment_hash: payment_hash,
         sats_amount: order_sats,
         invoice_created_at: created,
         invoice_expiry: created + 60,
@@ -1153,14 +1173,33 @@ fn run() -> Step<()> {
         &keys.secret("provider"),
     )
     .map_err(fail("fiat offer"))?;
-    api.post(
-        &format!("{order_path}/package"),
-        &json!({
-            "invoice_bolt11": "lntbs-absl-daemon-run",
+    let package_with = |invoice_bolt11: String| -> Result<Value, String> {
+        Ok(json!({
+            "invoice_bolt11": invoice_bolt11,
             "terms_hex": hex(&terms.encode().map_err(fail("encode terms"))?),
             "signed_invoice_binding_hex": hex(&binding.encode().map_err(fail("encode binding"))?),
             "signed_fiat_offer_hex": hex(&offer.encode().map_err(fail("encode offer"))?),
-        }),
+        }))
+    };
+    let (not_an_invoice, _) = api.request(
+        "POST",
+        &format!("{order_path}/package"),
+        None,
+        Some(&package_with("lntbs-absl-daemon-run".to_owned())?),
+    )?;
+    let (other_amount, _) = api.request(
+        "POST",
+        &format!("{order_path}/package"),
+        None,
+        Some(&package_with(invoice(order_sats + 1)?)?),
+    )?;
+    check(
+        not_an_invoice == 400 && other_amount == 400,
+        "the daemon reads the invoice itself: text that is no invoice, and an invoice for another amount than the signed Terms, are refused",
+    )?;
+    api.post(
+        &format!("{order_path}/package"),
+        &package_with(invoice(order_sats)?)?,
         201,
     )?;
     let fiat_paid = PoolOrderActionV1::sign(
@@ -1261,6 +1300,29 @@ fn run() -> Step<()> {
     check(
         status["orders_appealed"] == 1 && status["open_exposure_sats"] == order_sats,
         "the appeal is on the ledger and the order's sats stay reserved",
+    )?;
+    // The payer proves the sats were paid. Its wallet got the preimage when
+    // the provider's node took the payment; nobody's word is needed.
+    let proof_path = format!("{order_path}/payment-proof");
+    let (wrong, _) = api.request(
+        "POST",
+        &proof_path,
+        None,
+        Some(&json!({"preimage_hex": hex(&keys.bytes("not-the-preimage"))})),
+    )?;
+    api.post(&proof_path, &json!({"preimage_hex": hex(&preimage)}), 201)?;
+    let (shown, proof) = api.get(&proof_path)?;
+    let read = decode_bolt11(&invoice(order_sats)?).map_err(fail("read invoice"))?;
+    let shown_preimage: [u8; 32] = decode_hex(field(&proof, "preimage")?)?
+        .try_into()
+        .map_err(|_| "the preimage shown is not 32 bytes".to_owned())?;
+    let hashed: [u8; 32] = Sha256::digest(shown_preimage).into();
+    check(
+        wrong == 422
+            && shown == 200
+            && hashed == read.invoice.payment_hash
+            && read.invoice.amount_sats == order_sats,
+        "the payer proves it paid: the preimage it shows hashes to the payment hash read from the invoice; a wrong preimage is refused",
     )?;
 
     // ------------------------------------------------------------------
@@ -1486,6 +1548,7 @@ fn run() -> Step<()> {
     let (_, judged) = api.get(&format!("{order_path}/judging"))?;
     check(
         judged["decision"]["outcome"] == "refund"
+            && judged["sats_paid_proven"] == true
             && judged["decision"]["votes_for"] == 2
             && judged["decision"]["votes_hex"].as_array().map(Vec::len) == Some(3),
         "the public route shows a full refund, two of three, with all three votes",

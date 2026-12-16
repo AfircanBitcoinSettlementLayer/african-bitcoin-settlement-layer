@@ -310,6 +310,13 @@ CREATE TABLE IF NOT EXISTS sequencer_order_relay (
     accepted_at INTEGER CHECK(accepted_at IS NULL OR accepted_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_payment_proofs (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    preimage BLOB NOT NULL CHECK(length(preimage) = 32),
+    recorded_at INTEGER NOT NULL CHECK(recorded_at > 0),
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_payer_blocks (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     payer_key BLOB NOT NULL CHECK(length(payer_key) = 32),
@@ -416,6 +423,8 @@ pub enum SequencerStoreError {
     PoolBelowFloor,
     /// The pool already has a top-up out for signing.
     TopUpAlreadyOpen,
+    /// The preimage does not hash to the payment hash in the order's Terms.
+    InvalidPaymentPreimage,
     /// The pool has no signed head with this hash.
     UnknownLedgerHead,
     /// The countersignature is not a key holder's of this pool over this
@@ -583,6 +592,9 @@ impl std::fmt::Display for SequencerStoreError {
                 "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
             ),
             Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
+            Self::InvalidPaymentPreimage => f.write_str(
+                "the preimage does not hash to the payment hash in the order's Terms",
+            ),
             Self::UnknownLedgerHead => f.write_str("the pool has no signed head with this hash"),
             Self::InvalidHeadCountersignature => f.write_str(
                 "the countersignature is not one of this pool's key holders' over this head",
@@ -3819,9 +3831,10 @@ impl SqliteSequencerStore {
     /// Provider delivers the private package for an accepted order: the
     /// invoice, its Terms, the signed invoice binding, and the signed fiat
     /// offer. The provider's two signatures authenticate the delivery. The
-    /// relay checks every record against the accepted intent and block, but it
-    /// does not parse the BOLT11 string: the payer must decode the invoice and
-    /// compare it with the Terms before paying.
+    /// relay checks every record against the accepted intent and block, and
+    /// it decodes the invoice itself: the invoice must be a correctly signed
+    /// Signet invoice whose payment hash, amount, times and node are the
+    /// ones in the Terms. A payer should still decode it before paying.
     pub fn deliver_order_package(
         &self,
         pool_id: PoolId,
@@ -3832,6 +3845,13 @@ impl SqliteSequencerStore {
         if package.bolt11.is_empty()
             || package.bolt11.len() > MAX_RELAYED_BOLT11_LEN
             || !package.bolt11.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(SequencerStoreError::InvalidOrderPackage);
+        }
+        let invoice = crate::bolt11::decode_bolt11(&package.bolt11)
+            .map_err(|_| SequencerStoreError::InvalidOrderPackage)?;
+        if invoice.network != crate::bolt11::InvoiceNetwork::Signet
+            || crate::lightning::validate_invoice_terms(&invoice.invoice, &package.terms).is_err()
         {
             return Err(SequencerStoreError::InvalidOrderPackage);
         }
@@ -5666,6 +5686,8 @@ fn accepted_block_committed_at(
 
 mod heads;
 pub use heads::WitnessedHead;
+mod payment;
+pub use payment::PaymentProof;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
 
