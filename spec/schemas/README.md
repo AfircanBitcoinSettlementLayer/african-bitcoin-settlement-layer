@@ -22,6 +22,7 @@
 - [`refund-commitment-v2.md`](refund-commitment-v2.md): on-chain refund-script commitment.
 - [`payer-receipt-v1.md`](payer-receipt-v1.md): payer-signed payment claim, not settlement proof.
 - [`exposure-checkpoint-fork-v1.md`](exposure-checkpoint-fork-v1.md): provider log entries, optional checkpoints, fork evidence, and deterministic reconciliation summary.
+- [`note-refunds-v1.md`](note-refunds-v1.md): pools held as twenty notes; each order's refund signed in advance by the provider at three fee levels.
 - [`evidence-v1.md`](evidence-v1.md): a side's signed evidence record and its statement sealed to the drawn judges; the two clocks.
 - [`dispute-vote-v1.md`](dispute-vote-v1.md): draft BIP340-signed dispute ballot commit/reveal records.
 - [`dispute-case-event-v1.md`](dispute-case-event-v1.md): initial signed, append-only case-event envelope for Block 6.

@@ -1,6 +1,6 @@
 # Design notes, 16 December 2026: payment proof, evidence, and protecting the provider
 
-**Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026). Section 3 is designed (18 December 2026); its new lock is built, the rest is not. Each item says whether it is decided or still open.
+**Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026). Section 3 is designed and built (18 December 2026): the new lock, the notes and the refunds signed in advance. Each item says whether it is decided or still open.
 
 These notes cover three questions that the code does not answer today:
 
@@ -77,7 +77,7 @@ A pool held as one coin breaks this: every signed refund points at the same coin
 
 **Decided: 20 notes.** The pool is held as 20 notes instead of one coin. At stage one that is 20 notes of 50,000 sats.
 
-- Each order's signed refund points at its own note. A large order takes several notes: an order of 150,000 sats takes three.
+- Each order's signed refund points at its own notes. A large order takes several notes (with room for the fee, an order of 150,000 sats takes five at stage one).
 - Paying one refund touches only that order's notes. Every other signed refund still works. The provider never has to sign again.
 - The number of notes limits how many orders can be open at once, and a small order still ties up a whole note. With the current limits about eight notes can be in use at a time. An order is open for about 45 minutes (delivery plus the appeal window), then its notes are free again.
 
@@ -99,11 +99,13 @@ A group could still bring a friendly payer, open a real order, pay it, and rule 
 - **The backup key (decided).** The backup key can stand in for the provider's signature, so the key holders must never hold it: with it they could sign as the provider. The provider keeps it himself, offline (on paper or a hardware device), never on the server.
 - **Built 2026-12-18.** The pool's script has no path for the key holders alone any more. A refund and a top-up complete only with the provider's signature and the key holders' threshold, on Signet as in the tests. Until refunds are signed in advance, the provider signs a decided refund when it is built; a provider that does not sign holds it up. Signing in advance removes that.
 - **Notes.** The pool is funded as 20 outputs to that script, each one twentieth of the stage size: 50,000 sats at stage one, 100,000 at stage two. The pool's registration lists all 20.
-- **Room for the fee.** A refund signed in advance pays its own miner fee out of the order's notes, and that fee must fit at the ceiling rate. So an order takes enough notes to cover its amount plus the refund's fee at 100 sat/vB: a 50,000-sat order takes 2 notes, a 150,000-sat order takes 4. Fewer orders can be open at once than with one coin.
+- **Room for the fee.** A refund signed in advance pays its own miner fee out of the order's notes, and that fee must fit at the ceiling rate. So an order takes enough notes to cover its amount plus the refund's fee at 100 sat/vB: at stage one a 1,000-sat order takes 1 note, a 50,000-sat order takes 2, a 150,000-sat order takes 5. Fewer orders can be open at once than with one coin.
 - **The refund address.** The payer gives its refund address privately to the provider with the order, so the provider can sign the refund. The public record still keeps only the commitment to it, as today. An address that does not match the commitment is refused.
-- **Signing when the order is accepted.** Before the service accepts an order's package, the provider hands in the order's refund signed three times: at 2, 15 and 100 sat/vB. Each spends the order's notes, pays the full order amount to the payer, and returns the rest, less the fee, to the pool's script as a new, smaller note. The service checks the three signatures and refuses a package without them.
+- **Signing when the order is accepted.** Before the service accepts an order's package, the provider hands in the order's refund signed three times: at 2, 15 and 100 sat/vB. Each spends the order's notes, pays the full order amount to the payer, and returns the rest, less the fee, to the pool's script as whole notes and one smaller note. The service checks the three signatures and refuses a package without them.
 - **Paying a refund.** When a refund is decided and its round has passed, the key holders sign the cheapest of the three that will confirm at the fee rate the daemon reads from both nodes. With the provider's signature already in place, that completes it.
-- **After a refund.** The order's notes are spent; the change comes back as one smaller note, and the other notes and their signed refunds are untouched. The provider may top up only that note back to full size, signed by the provider and the key holders, as top-ups work today. Without a top-up the pool keeps running with less; below half its stage size it takes no new orders and still pays what it owes.
+- **After a refund.** The order's notes are spent; what is left comes back as whole notes and one smaller note, and the other notes and their signed refunds are untouched. The provider may top up the smaller note back to full size, and add full notes for any the refund used up, so the pool holds twenty again. It is signed by the provider and the key holders, as top-ups work today. Without a top-up the pool keeps running with less; below half its stage size it takes no new orders and still pays what it owes.
+- **One move at a time.** Refunds of one pool are paid one after another: the next refund ready in the same round goes out as soon as the one before is paid and the pool's successor is registered, without waiting a new round. A top-up waits for any refund of its pool, and a refund waits for a top-up already with the nodes.
+- **Built 2026-12-18.** A pool opens only as twenty equal notes. Each accepted order is given its own notes (an order the free notes cannot cover waits in the queue). The provider hands in the three refunds signed in advance at `POST .../refund-presign`; the service checks every signature and refuses the order's package without them. A decided refund is put out at the cheapest level that covers the fee rate both nodes report, with the provider's signatures already on it; the key holders sign each input. Successors and top-ups work per note. Spec: `spec/schemas/note-refunds-v1.md`.
 
 ### Still open
 

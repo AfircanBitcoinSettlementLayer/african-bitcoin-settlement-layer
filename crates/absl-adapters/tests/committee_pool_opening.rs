@@ -76,7 +76,10 @@ fn key(seed: u8) -> [u8; 32] {
 
 #[derive(Clone)]
 struct MockCore {
+    /// What every output shows, unless `values` names it.
     utxo: CoreUtxo,
+    /// Outputs with a value of their own.
+    values: Vec<(PoolOutPointV1, u64)>,
 }
 
 impl BitcoinCoreRpc for MockCore {
@@ -94,9 +97,13 @@ impl BitcoinCoreRpc for MockCore {
 
     fn get_txout(
         &self,
-        _outpoint: PoolOutPointV1,
+        outpoint: PoolOutPointV1,
     ) -> Result<Option<CoreUtxo>, BitcoinVerificationError> {
-        Ok(Some(self.utxo.clone()))
+        let mut utxo = self.utxo.clone();
+        if let Some((_, value)) = self.values.iter().find(|(point, _)| *point == outpoint) {
+            utxo.value_sats = *value;
+        }
+        Ok(Some(utxo))
     }
 }
 
@@ -114,7 +121,7 @@ fn request(key_holders: u8) -> (PoolCollateralRequest, Vec<u8>) {
 }
 
 /// A request for `provider`'s pool, guarded by the committee keys with these
-/// seeds, funded by the outpoint `txid`:1.
+/// seeds, funded as twenty notes: the outputs `txid`:0 to `txid`:19.
 fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralRequest, Vec<u8>) {
     let profile = Block7KeyProfileV1 {
         policy_version: BLOCK7_POLICY_VERSION_V1,
@@ -129,10 +136,12 @@ fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralReque
     tweaks[2][31] = 3;
     let descriptors =
         build_block7_state_descriptors_v1(&profile.clone().validate().unwrap(), tweaks).unwrap();
-    let outpoints = vec![PoolOutPointV1 {
-        txid: [txid; 32],
-        vout: 1,
-    }];
+    let outpoints: Vec<PoolOutPointV1> = (0..20)
+        .map(|vout| PoolOutPointV1 {
+            txid: [txid; 32],
+            vout,
+        })
+        .collect();
     let request = PoolCollateralRequest {
         chain_genesis_hash: CHAIN,
         pool_id: PoolRegistrationV1::derive_pool_id(
@@ -244,13 +253,15 @@ impl Fixture {
         seats: &[SignedCommitteeSeatV1],
     ) -> Result<[u8; 32], SequencerStoreError> {
         let (request, script_pubkey) = request_for(provider, committee, txid);
+        // Twenty equal notes.
         let core = MockCore {
             utxo: CoreUtxo {
-                value_sats: collateral_sats,
+                value_sats: collateral_sats / 20,
                 confirmations: 6,
                 script_pubkey,
                 coinbase: false,
             },
+            values: Vec::new(),
         };
         let verifier = BitcoinCoreQuorumVerifier::new(
             Arc::new(core.clone()),
@@ -427,7 +438,41 @@ impl Fixture {
             .commit_next_block(pool_id, at + 20, at + 20, &secret(SEQUENCER))
             .unwrap()
             .unwrap();
+        self.presign(pool_id, order, at);
         (block.block.sequence, receipt.queue_sequence)
+    }
+
+    /// The pool's provider signs the order's refund in advance at the three
+    /// fee levels, with the payer's refund script, if the order was given
+    /// notes.
+    fn presign(&self, pool_id: [u8; 32], order: u8, at: u64) {
+        if self
+            .store
+            .order_notes(pool_id, [order; 32])
+            .unwrap()
+            .is_empty()
+        {
+            return;
+        }
+        let intent = self.intent(pool_id, PAYER, order, at);
+        let provider = provider_seed(&self.store, pool_id);
+        let levels = self
+            .store
+            .refunds_to_presign(&intent, REFUND_SALT, &refund_script())
+            .unwrap();
+        let signatures: Vec<Vec<[u8; 64]>> = levels
+            .iter()
+            .map(|level| {
+                level
+                    .sighashes
+                    .iter()
+                    .map(|sighash| sign_refund(provider, *sighash))
+                    .collect()
+            })
+            .collect();
+        self.store
+            .presign_refunds(&intent, REFUND_SALT, &refund_script(), &signatures)
+            .unwrap();
     }
 
     /// Payer 22 appeals an order it opened at `at`, the provider having
@@ -461,14 +506,65 @@ impl Fixture {
 
     /// Two agreeing nodes that show any asked-for output as confirmed
     /// collateral of this value at this script.
-    fn verifier(&self, value_sats: u64, script_pubkey: Vec<u8>) -> BitcoinCoreQuorumVerifier {
+    /// Two agreeing nodes that show the notes of `predecessor` that are left
+    /// and output `vout` of `spend`, each with its own value.
+    fn successor_verifier(
+        &self,
+        predecessor: [u8; 32],
+        spend: &[u8],
+        vout: u32,
+        script_pubkey: Vec<u8>,
+    ) -> BitcoinCoreQuorumVerifier {
+        use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+        let spend: Transaction = deserialize(spend).unwrap();
+        let mut values: Vec<(PoolOutPointV1, u64)> = self
+            .store
+            .pool_notes(predecessor)
+            .unwrap()
+            .unwrap()
+            .notes
+            .iter()
+            .map(|note| {
+                (
+                    PoolOutPointV1 {
+                        txid: note.outpoint.txid.to_byte_array(),
+                        vout: note.outpoint.vout,
+                    },
+                    note.value_sats,
+                )
+            })
+            .collect();
+        let script = spend.output[vout as usize].script_pubkey.clone();
+        for (index, output) in spend.output.iter().enumerate() {
+            if output.script_pubkey == script {
+                values.push((
+                    PoolOutPointV1 {
+                        txid: spend.compute_txid().to_byte_array(),
+                        vout: index as u32,
+                    },
+                    output.value.to_sat(),
+                ));
+            }
+        }
+        self.note_verifier(1, &values, script_pubkey)
+    }
+
+    /// Two agreeing nodes that show every asked-for output at this script,
+    /// with the value `values` names for it, or `note_sats` otherwise.
+    fn note_verifier(
+        &self,
+        note_sats: u64,
+        values: &[(PoolOutPointV1, u64)],
+        script_pubkey: Vec<u8>,
+    ) -> BitcoinCoreQuorumVerifier {
         let core = MockCore {
             utxo: CoreUtxo {
-                value_sats,
+                value_sats: note_sats,
                 confirmations: 6,
                 script_pubkey,
                 coinbase: false,
             },
+            values: values.to_vec(),
         };
         BitcoinCoreQuorumVerifier::new(
             Arc::new(core.clone()),
@@ -478,38 +574,6 @@ impl Fixture {
             self.registry.clone(),
         )
         .unwrap()
-    }
-
-    /// Order 61 is ruled a refund and put out for signing by the round rule
-    /// with no fee reading. Returns the miner fee of that one-refund
-    /// transaction.
-    fn pay_refund_at_ceiling(&self, pool_id: [u8; 32], now: u64) -> u64 {
-        self.store
-            .open_judging(pool_id, [61; 32], [61; 32], now)
-            .unwrap();
-        for judge in [31, 32, 33, 34] {
-            self.vote(pool_id, 61, judge, JudgeOutcome::Refund, now + 10)
-                .unwrap();
-        }
-        self.store
-            .record_refund_destination(
-                &self.intent(pool_id, PAYER, 61, 100),
-                REFUND_SALT,
-                &refund_script(),
-            )
-            .unwrap();
-        let requests = [request(5).0];
-        self.store
-            .open_due_refund_signing(&requests, 1_000, now + 20)
-            .unwrap();
-        self.store
-            .open_due_refund_signing(&requests, 1_144, now + 20)
-            .unwrap();
-        self.store
-            .refund_signing(pool_id, [61; 32])
-            .unwrap()
-            .unwrap()
-            .miner_fee_sats
     }
 
     /// Judge order `order` for a refund with four of the five key holders,
@@ -540,11 +604,14 @@ impl Fixture {
                 &refund_script(),
             )
             .unwrap();
+        // The refund the provider signed in advance at the lowest level;
+        // the provider's signature is already on it.
+        let _ = collateral;
         let signing = self
             .store
-            .open_refund_signing(pool_id, collateral, [order; 32], 20_000, 546, now + 20)
+            .open_presigned_refund(pool_id, [order; 32], Some(1), now + 20)
             .unwrap();
-        provider_signs_refund(&self.store, pool_id, order, signing.sighash);
+        assert!(signing.provider_signed && !signing.complete);
         let mut done = None;
         for seed in [1, 2, 3, 4] {
             done = Some(
@@ -589,21 +656,6 @@ fn provider_seed(store: &SqliteSequencerStore, pool_id: [u8; 32]) -> u8 {
         .unwrap()
 }
 
-/// The pool's provider signs an order's refund. Without it the key holders'
-/// signatures complete nothing.
-fn provider_signs_refund(
-    store: &SqliteSequencerStore,
-    pool_id: [u8; 32],
-    order: u8,
-    sighash: [u8; 32],
-) {
-    let seed = provider_seed(store, pool_id);
-    let signing = store
-        .submit_refund_signature(pool_id, [order; 32], key(seed), sign_refund(seed, sighash))
-        .unwrap();
-    assert!(signing.provider_signed);
-}
-
 /// The collateral description of a pool's successor: the same provider and
 /// committee, holding output `vout` of `transaction`.
 fn successor_of(
@@ -613,10 +665,28 @@ fn successor_of(
 ) -> PoolCollateralRequest {
     use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
     let transaction: Transaction = deserialize(transaction).unwrap();
-    let outpoints = vec![PoolOutPointV1 {
-        txid: transaction.compute_txid().to_byte_array(),
-        vout,
-    }];
+    // Every note the transaction did not spend, and the one it created.
+    let mut outpoints: Vec<PoolOutPointV1> = predecessor
+        .outpoints
+        .iter()
+        .filter(|point| {
+            !transaction.input.iter().any(|input| {
+                input.previous_output.txid.to_byte_array() == point.txid
+                    && input.previous_output.vout == point.vout
+            })
+        })
+        .copied()
+        .collect();
+    // The new notes: every output at the same script as output `vout`.
+    let script = transaction.output[vout as usize].script_pubkey.clone();
+    for (index, output) in transaction.output.iter().enumerate() {
+        if output.script_pubkey == script {
+            outpoints.push(PoolOutPointV1 {
+                txid: transaction.compute_txid().to_byte_array(),
+                vout: index as u32,
+            });
+        }
+    }
     PoolCollateralRequest {
         pool_id: PoolRegistrationV1::derive_pool_id(
             &predecessor.chain_genesis_hash,
@@ -1601,11 +1671,12 @@ fn a_registration_signed_elsewhere_cannot_open_a_pool_whose_seats_were_never_che
     let (request, script_pubkey) = request(3);
     let core = MockCore {
         utxo: CoreUtxo {
-            value_sats: 1_000_000,
+            value_sats: 50_000,
             confirmations: 6,
             script_pubkey,
             coinbase: false,
         },
+        values: Vec::new(),
     };
     let verifier = BitcoinCoreQuorumVerifier::new(
         Arc::new(core.clone()),
@@ -1863,15 +1934,10 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
         1_000
     );
 
-    // The refund goes only where the payer committed when it placed the order.
-    let collateral = request(5).0;
+    // The refund goes only where the payer committed when it placed the
+    // order: the provider signed it in advance to that script, and no other
+    // can be named now.
     let intent = fixture.intent(pool_id, PAYER, 61, 100);
-    assert!(matches!(
-        fixture
-            .store
-            .open_refund_signing(pool_id, &collateral, [61; 32], 20_000, 546, opened + 60),
-        Err(SequencerStoreError::RefundDestinationMissing)
-    ));
     let mut other_script = refund_script();
     other_script[2] ^= 1;
     for (salt, script) in [(REFUND_SALT, other_script), ([7; 32], refund_script())] {
@@ -1882,25 +1948,11 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
             Err(SequencerStoreError::InvalidRefundDestination)
         ));
     }
-    fixture
-        .store
-        .record_refund_destination(&intent, REFUND_SALT, &refund_script())
-        .unwrap();
-    // A description that swaps in another committee key, under the same
-    // pool id, does not rebuild the registered collateral and is refused.
-    let mut swapped = collateral.clone();
-    swapped.key_profile.committee_keys[4] = key(6);
-    assert!(matches!(
-        fixture
-            .store
-            .open_refund_signing(pool_id, &swapped, [61; 32], 20_000, 546, opened + 60),
-        Err(SequencerStoreError::CollateralRequestMismatch)
-    ));
 
     let signing_opened = opened + 100;
     let signing = fixture
         .store
-        .open_refund_signing(pool_id, &collateral, [61; 32], 20_000, 546, signing_opened)
+        .open_presigned_refund(pool_id, [61; 32], Some(1), signing_opened)
         .unwrap();
     assert_eq!(signing.refund_sats, 1_000);
     assert_eq!(signing.signatures_needed, 4);
@@ -1909,41 +1961,44 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
         signing_opened + REFUND_SIGNING_WINDOW_SECONDS
     );
     assert!(matches!(
-        fixture.store.open_refund_signing(
-            pool_id,
-            &collateral,
-            [61; 32],
-            20_000,
-            546,
-            signing_opened
-        ),
+        fixture
+            .store
+            .open_presigned_refund(pool_id, [61; 32], Some(1), signing_opened),
         Err(SequencerStoreError::RefundSigningAlreadyOpen)
     ));
-    // The transaction pays the payer the full 1,000 sats and returns the rest
-    // of the 2,000,000 collateral, less the fee, to the same collateral
-    // script. A key holder checks exactly this before signing.
+    // The transaction spends the order's own note, pays the payer the full
+    // 1,000 sats and returns the rest of the note, less the fee, to the
+    // pool's script. A key holder checks exactly this before signing.
     let payout: Transaction = deserialize(&signing.raw_transaction).unwrap();
     let (_, collateral_script) = request(5);
+    let notes = fixture.store.order_notes(pool_id, [61; 32]).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(payout.input[0].previous_output, notes[0].outpoint);
+    assert_eq!(payout.output[0].value.to_sat(), 1_000);
     assert_eq!(
-        check_p1_refund_transaction_v1(
-            &payout,
-            OutPoint {
-                txid: Txid::from_byte_array([42; 32]),
-                vout: 1
-            },
-            2_000_000,
-            &[ClaimantPayoutV1 {
-                order_id: [61; 32],
-                script_pubkey: ScriptBuf::from_bytes(refund_script()),
-                principal_sats: 1_000,
-            }],
-            &ScriptBuf::from_bytes(collateral_script),
-            20_000,
-            546,
-        ),
-        Ok(20_000)
+        payout.output[0].script_pubkey.as_bytes(),
+        refund_script().as_slice()
     );
-    assert_eq!(payout.output[1].value.to_sat(), 1_979_000);
+    assert_eq!(
+        payout.output[1].script_pubkey.as_bytes(),
+        collateral_script.as_slice()
+    );
+    assert_eq!(
+        payout.output[1].value.to_sat(),
+        100_000 - 1_000 - signing.miner_fee_sats
+    );
+    // The provider's signature is already on it, as it signed in advance.
+    assert!(signing.provider_signed);
+    let _ = (
+        OutPoint::null(),
+        Txid::from_byte_array([0; 32]),
+        ClaimantPayoutV1 {
+            order_id: [0; 32],
+            script_pubkey: ScriptBuf::new(),
+            principal_sats: 0,
+        },
+    );
+    let _ = check_p1_refund_transaction_v1;
 
     // Only a committee key of this pool, signing this transaction, counts.
     let submit = |seed: u8, signature: [u8; 64]| {
@@ -1963,9 +2018,7 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
         submit(41, sign_refund(41, signing.sighash)),
         Err(SequencerStoreError::InvalidRefundSignature)
     ));
-    // The provider signs, then the three who voted for the refund (committee
-    // keys 1, 2 and 3).
-    provider_signs_refund(&fixture.store, pool_id, 61, signing.sighash);
+    // The three who voted for the refund sign (committee keys 1, 2 and 3).
     for seed in [1, 2, 3] {
         let state = submit(seed, sign_refund(seed, signing.sighash)).unwrap();
         assert!(!state.complete);
@@ -2078,37 +2131,14 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
     );
 
     let requests = [request(5).0];
-    // No destination yet: nothing is ready, so no round begins.
-    assert_eq!(
-        fixture
-            .store
-            .open_due_refund_signing(&requests, 1_000, opened + 30)
-            .unwrap(),
-        0
-    );
-    fixture
-        .store
-        .record_refund_destination(
-            &fixture.intent(pool_id, PAYER, 61, 100),
-            REFUND_SALT,
-            &refund_script(),
-        )
-        .unwrap();
-    // A pool this sequencer has no collateral description for is skipped.
-    assert_eq!(
-        fixture
-            .store
-            .open_due_refund_signing(&[], 1_000, opened + 30)
-            .unwrap(),
-        0
-    );
-    // Both nodes last agreed on 10 sat/vB; the fee is set at twice that.
+    // Both nodes last agreed on 10 sat/vB.
     fixture
         .store
         .record_feerate(CHAIN, 10, 1_000, opened + 25)
         .unwrap();
-    // The refund is ready at height 1,000: a round of 144 blocks begins, and
-    // nothing is signed before it ends.
+    // The refund is ready at height 1,000 (its script came with the refund
+    // the provider signed in advance): a round of 144 blocks begins, and
+    // nothing is put out for signing before it ends.
     for tip in [1_000, 1_001, 1_143] {
         assert_eq!(
             fixture
@@ -2132,13 +2162,22 @@ fn a_decided_refund_is_put_out_for_signing_at_the_observed_feerate() {
             .unwrap(),
         1
     );
+    // The cheapest of the three refunds signed in advance that covers
+    // 10 sat/vB: the one at 15.
     let signing = fixture
         .store
         .refund_signing(pool_id, [61; 32])
         .unwrap()
         .unwrap();
-    assert_eq!(signing.miner_fee_sats % 20, 0);
-    let vbytes = signing.miner_fee_sats / 20;
+    let levels = fixture.store.presigned_refunds(pool_id, [61; 32]).unwrap();
+    assert_eq!(
+        levels.iter().map(|level| level.feerate).collect::<Vec<_>>(),
+        vec![2, 15, 100]
+    );
+    assert_eq!(signing.txid, levels[1].txid);
+    assert_eq!(signing.miner_fee_sats, levels[1].fee_sats);
+    assert_eq!(signing.miner_fee_sats % 15, 0);
+    let vbytes = signing.miner_fee_sats / 15;
     assert!((150..400).contains(&vbytes), "{vbytes} vbytes");
     assert_eq!(signing.refund_sats, 1_000);
     assert_eq!(signing.batch_orders, vec![(pool_id, [61; 32])]);
@@ -2258,19 +2297,19 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
         .vote(pool_id, 61, 34, Refund, opened + 20)
         .unwrap()
         .unwrap();
-    fixture
-        .store
-        .record_refund_destination(
-            &fixture.intent(pool_id, PAYER, 61, 100),
-            REFUND_SALT,
-            &refund_script(),
-        )
-        .unwrap();
     let collateral = request(5).0;
     let signing = fixture
         .store
-        .open_refund_signing(pool_id, &collateral, [61; 32], 20_000, 546, opened + 30)
+        .open_presigned_refund(pool_id, [61; 32], Some(1), opened + 30)
         .unwrap();
+    // The note the refund spends.
+    let spent = {
+        let note = fixture.store.order_notes(pool_id, [61; 32]).unwrap()[0];
+        PoolOutPointV1 {
+            txid: miniscript::bitcoin::hashes::Hash::to_byte_array(note.outpoint.txid),
+            vout: note.outpoint.vout,
+        }
+    };
     // Nothing is in flight until the refund is fully signed.
     assert!(fixture.store.refunds_in_flight().unwrap().is_empty());
     assert!(matches!(
@@ -2279,8 +2318,10 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
             .record_refund_broadcast(pool_id, [61; 32], opened + 35),
         Err(SequencerStoreError::RefundSigningNotOpen)
     ));
-    // All five key holders sign. Without the provider that moves nothing.
-    for seed in [1, 2, 3, 4, 5] {
+    // The provider signed it in advance. Three key holders are not enough;
+    // the fourth completes it.
+    assert!(signing.provider_signed);
+    for seed in [1, 2, 3] {
         let state = fixture
             .store
             .submit_refund_signature(
@@ -2302,11 +2343,9 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
         ),
         Err(SequencerStoreError::InvalidRefundSignature)
     ));
-    provider_signs_refund(&fixture.store, pool_id, 61, signing.sighash);
     let done = fixture
         .store
-        .refund_signing(pool_id, [61; 32])
-        .unwrap()
+        .submit_refund_signature(pool_id, [61; 32], key(4), sign_refund(4, signing.sighash))
         .unwrap();
     assert!(done.complete);
     // The witness holds the provider and exactly the threshold of four.
@@ -2337,7 +2376,7 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
     )
     .unwrap();
     assert_eq!(
-        verifier.refund_chain_state(&collateral, done.txid),
+        verifier.spend_chain_state(&collateral, spent, done.txid),
         Ok(RefundChainState::NotSeen)
     );
     // The unsigned transaction is never sent, nor one for other collateral.
@@ -2394,7 +2433,7 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
     assert_eq!(confirm(0, opened + 110).unwrap(), false);
     node.confirm(1_001, 1_005);
     assert_eq!(
-        verifier.refund_chain_state(&collateral, done.txid),
+        verifier.spend_chain_state(&collateral, spent, done.txid),
         Ok(RefundChainState::Seen { confirmations: 5 })
     );
     assert_eq!(confirm(5, opened + 120).unwrap(), false);
@@ -2416,7 +2455,7 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
     // The sixth confirmation closes the order with a signed ledger event.
     node.confirm(1_001, 1_006);
     assert_eq!(
-        verifier.refund_chain_state(&collateral, done.txid),
+        verifier.spend_chain_state(&collateral, spent, done.txid),
         Ok(RefundChainState::Seen { confirmations: 6 })
     );
     assert_eq!(confirm(6, opened + 130).unwrap(), true);
@@ -2493,69 +2532,45 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
     )
     .unwrap();
     assert_eq!(
-        split_verifier.refund_chain_state(&collateral, done.txid),
+        split_verifier.spend_chain_state(&collateral, spent, done.txid),
         Err(BitcoinVerificationError::NodeDisagreement)
     );
 }
 
 #[test]
 fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_it() {
-    use absl_adapters::{
-        bitcoin_tx::{StageUpRequestV1, TopUpInputV1, build_top_up_transaction_v1},
-        sequencer::{SuccessionReason, TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding},
-    };
-    use miniscript::bitcoin::{
-        OutPoint, ScriptBuf, Transaction, Txid,
-        consensus::{deserialize, encode::serialize},
-        hashes::Hash,
-    };
+    use absl_adapters::sequencer::{SuccessionReason, TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding};
+    use miniscript::bitcoin::{OutPoint, Transaction, consensus::deserialize, hashes::Hash};
 
-    // A stage-two pool of 2,000,000 sats with no other payers, so its five
-    // key holders judge. Order 61 is disputed; order 62 stays open.
+    // A stage-two pool of 2,000,000 sats held as twenty notes of 100,000,
+    // with no other payers, so its five key holders judge. Order 61 is
+    // disputed; order 62 stays open.
     let (fixture, pool_id) = stage_two("succession");
     let appealed_at = fixture.appealed_order(pool_id, 61, 100);
     let order_62 = fixture.open_order(pool_id, 62, 300);
     let (collateral, script) = request(5);
     let now = appealed_at + 100;
+    // Each order was given one note of its own: 1,000 sats and its refund's
+    // fee at the ceiling rate fit in 100,000.
+    let notes_61 = fixture.store.order_notes(pool_id, [61; 32]).unwrap();
+    let notes_62 = fixture.store.order_notes(pool_id, [62; 32]).unwrap();
+    assert_eq!((notes_61.len(), notes_62.len()), (1, 1));
+    assert_ne!(notes_61, notes_62);
 
-    // Nothing can be claimed as a successor before the refund is paid.
-    let draw_time = now;
-    let refund = {
-        let unpaid: Transaction = Transaction {
-            version: miniscript::bitcoin::transaction::Version::TWO,
-            lock_time: miniscript::bitcoin::absolute::LockTime::ZERO,
-            input: vec![miniscript::bitcoin::TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array([42; 32]),
-                    vout: 1,
-                },
-                ..Default::default()
-            }],
-            output: vec![miniscript::bitcoin::TxOut {
-                value: miniscript::bitcoin::Amount::from_sat(1_999_000),
-                script_pubkey: ScriptBuf::from_bytes(script.clone()),
-            }],
-        };
-        let unpaid = serialize(&unpaid);
-        assert!(matches!(
-            fixture.store.register_successor_pool(
-                pool_id,
-                &successor_of(&collateral, &unpaid, 0),
-                &unpaid,
-                SuccessionReason::RefundPaid,
-                0,
-                now,
-                &fixture.verifier(1_999_000, script.clone()),
-                &secret(SEQUENCER),
-            ),
-            Err(SequencerStoreError::InvalidSuccession)
-        ));
-        fixture.pay_refund(pool_id, 61, 100, &collateral, draw_time)
-    };
-    let paid_at = now + 40;
+    let refund = fixture.pay_refund(pool_id, 61, 100, &collateral, now);
     let refund_tx: Transaction = deserialize(&refund).unwrap();
-    // 2,000,000 less the 1,000 refund and the 20,000 fee.
-    assert_eq!(refund_tx.output[1].value.to_sat(), 1_979_000);
+    // It spends only order 61's note. The payer gets its 1,000 in full; the
+    // rest, less the fee signed in advance, comes back as one note.
+    assert_eq!(refund_tx.input.len(), 1);
+    assert_eq!(refund_tx.input[0].previous_output, notes_61[0].outpoint);
+    assert_eq!(refund_tx.output[0].value.to_sat(), 1_000);
+    let short_note = refund_tx.output[1].value.to_sat();
+    let fee = 100_000 - 1_000 - short_note;
+    assert_eq!(
+        fee,
+        fixture.store.presigned_refunds(pool_id, [61; 32]).unwrap()[0].fee_sats
+    );
+    let paid_at = now + 40;
 
     // Until the successor is registered the old pool still describes itself
     // as the pool; nothing has moved in the ledger.
@@ -2564,7 +2579,7 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     // The leftover is the refund's last output. Claims that it is anything
     // else are refused: the payer's output, a top-up, or another pool's.
     let leftover = successor_of(&collateral, &refund, 1);
-    let short = fixture.verifier(1_979_000, script.clone());
+    let short = fixture.successor_verifier(pool_id, &refund, 1, script.clone());
     let register = |request: &PoolCollateralRequest, reason| {
         fixture.store.register_successor_pool(
             pool_id,
@@ -2597,12 +2612,19 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
 
     let successor = register(&leftover, SuccessionReason::RefundPaid).unwrap();
     let short_pool = leftover.pool_id;
+    let short_total = 2_000_000 - 1_000 - fee;
     assert_ne!(short_pool, pool_id);
-    assert_eq!(successor.record.collateral_sats, 1_979_000);
+    assert_eq!(successor.record.collateral_sats, short_total);
     assert_eq!(successor.record.registry_sequence, 2);
     // Order 62 is still open in the old pool and is backed by this
     // collateral, so the new pool's limit is half its net base less 1,000.
-    assert_eq!(successor.record.aggregate_cap_sats, 1_979_000 / 2 - 1_000);
+    assert_eq!(successor.record.aggregate_cap_sats, short_total / 2 - 1_000);
+    // Twenty notes: nineteen untouched and the change. Order 62's note, and
+    // the refund the provider signed for it, are untouched.
+    let held = fixture.store.pool_notes(short_pool).unwrap().unwrap();
+    assert_eq!(held.notes.len(), 20);
+    assert!(held.notes.contains(&notes_62[0]));
+    assert!(!held.notes.contains(&notes_61[0]));
     assert!(matches!(
         register(&leftover, SuccessionReason::RefundPaid),
         Err(SequencerStoreError::SuccessorAlreadyRegistered)
@@ -2640,37 +2662,8 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         .submit_intent(&fixture.intent(short_pool, PAYER, 71, paid_at), paid_at + 5)
         .unwrap();
 
-    // The provider tops the pool back up to exactly 2,000,000, under the
-    // same committee script, paying the fee from its own input.
-    let top_up_request = |new_collateral_sats: u64| StageUpRequestV1 {
-        collateral_outpoint: OutPoint {
-            txid: refund_tx.compute_txid(),
-            vout: 1,
-        },
-        collateral_value_sats: 1_979_000,
-        from_key_holders: 5,
-        to_key_holders: 5,
-        new_collateral_script_pubkey: ScriptBuf::from_bytes(script.clone()),
-        new_collateral_sats,
-        top_up_inputs: vec![TopUpInputV1 {
-            outpoint: OutPoint {
-                txid: Txid::from_byte_array([77; 32]),
-                vout: 0,
-            },
-            value_sats: 100_000,
-        }],
-        change_script_pubkey: Some(ScriptBuf::from_bytes(refund_script())),
-        miner_fee_sats: 5_000,
-        minimum_output_sats: 546,
-    };
-    assert!(build_top_up_transaction_v1(&top_up_request(1_990_000)).is_err());
-    assert!(build_top_up_transaction_v1(&top_up_request(1_979_000)).is_err());
-    let unsigned_top_up =
-        serialize(&build_top_up_transaction_v1(&top_up_request(2_000_000)).unwrap());
-
-    // The provider asks for the top-up and it goes out for signing. Only the
-    // pool that holds the collateral now can be topped up, and only to the
-    // stage's size.
+    // The provider tops the short note back up to a full 100,000, under the
+    // same script, paying the difference and the fee from its own input.
     let funding = [TopUpFunding {
         outpoint: PoolOutPointV1 {
             txid: [77; 32],
@@ -2680,28 +2673,47 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         script_pubkey: refund_script(),
     }];
     let asked_at = paid_at + 100;
-    let ask = |request: &PoolCollateralRequest, target: u64| {
+    let ask = |request: &PoolCollateralRequest| {
         fixture.store.open_top_up(
             request,
             &funding,
-            target,
+            2_000_000,
             Some(refund_script()),
             5_000,
             546,
             asked_at,
         )
     };
+    // Only the pool that holds the collateral now can be topped up.
     assert!(matches!(
-        ask(&collateral, 2_000_000),
+        ask(&collateral),
         Err(SequencerStoreError::PoolRetired)
     ));
-    assert!(matches!(
-        ask(&leftover, 1_990_000),
-        Err(SequencerStoreError::TopUpTransaction(_))
-    ));
     assert!(fixture.store.top_up(short_pool).unwrap().is_none());
-    let out = ask(&leftover, 2_000_000).unwrap();
-    assert_eq!(out.raw_transaction, unsigned_top_up);
+    let out = ask(&leftover).unwrap();
+    let unsigned: Transaction = deserialize(&out.raw_transaction).unwrap();
+    // Input 0 is the short note, output 0 a full note at the pool's script,
+    // output 1 the provider's change.
+    assert_eq!(
+        unsigned.input[0].previous_output,
+        OutPoint {
+            txid: refund_tx.compute_txid(),
+            vout: 1
+        }
+    );
+    assert_eq!(unsigned.output[0].value.to_sat(), 100_000);
+    assert_eq!(
+        unsigned.output[0].script_pubkey.as_bytes(),
+        script.as_slice()
+    );
+    assert_eq!(
+        unsigned.output[1].value.to_sat(),
+        100_000 - (100_000 - short_note) - 5_000
+    );
+    assert_eq!(
+        (out.collateral_sats, out.new_collateral_sats),
+        (short_total, 2_000_000)
+    );
     assert_eq!(
         (
             out.signatures_needed,
@@ -2712,7 +2724,7 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     );
     assert_eq!(out.deadline, asked_at + TOP_UP_SIGNING_WINDOW_SECONDS);
     assert!(matches!(
-        ask(&leftover, 2_000_000),
+        ask(&leftover),
         Err(SequencerStoreError::TopUpAlreadyOpen)
     ));
     // A signature must be a committee key's over this transaction.
@@ -2728,8 +2740,8 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
             .submit_top_up_signature(short_pool, key(1), sign_refund(1, [8; 32])),
         Err(SequencerStoreError::InvalidTopUpSignature)
     ));
-    // Four of the five key holders sign. Without the provider's own
-    // signature on its input the transaction is still not complete.
+    // Four of the five key holders sign. Without the provider the
+    // transaction is still not complete.
     let mut held = out.clone();
     for seed in 1..=4 {
         held = fixture
@@ -2754,8 +2766,8 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         .store
         .submit_top_up_witness(short_pool, 1, &provider_witness)
         .unwrap();
-    // Its own input is not enough: the provider signs the collateral input
-    // too, as nothing moves the pool without it.
+    // Its own input is not enough: the provider signs the note's input too,
+    // as nothing moves the pool without it.
     assert!(waiting.signed_transaction.is_none());
     let provider = provider_seed(&fixture.store, short_pool);
     let complete = fixture
@@ -2768,8 +2780,8 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         .unwrap();
     let top_up = complete.signed_transaction.clone().unwrap();
     let signed_top_up: Transaction = deserialize(&top_up).unwrap();
-    // Same transaction id as the unsigned one; the collateral input carries
-    // one item per key of the leaf, the script and the control block.
+    // Same transaction id as the unsigned one; the note's input carries one
+    // item per key of the leaf, the script and the control block.
     assert_eq!(signed_top_up.compute_txid().to_byte_array(), out.txid);
     assert_eq!(signed_top_up.input[0].witness.len(), 6 + 2);
     assert_eq!(
@@ -2804,21 +2816,20 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
 
     let full = successor_of(&leftover, &top_up, 0);
     let topped_at = paid_at + 1_000;
-    // A top-up is checked in full: the nodes must show exactly the fixed size.
+    let full_verifier = fixture.successor_verifier(short_pool, &top_up, 0, script.clone());
+    // A top-up claimed as a refund is refused.
     assert!(matches!(
         fixture.store.register_successor_pool(
             short_pool,
             &full,
             &top_up,
-            SuccessionReason::TopUp,
+            SuccessionReason::RefundPaid,
             0,
             topped_at,
-            &fixture.verifier(1_990_000, script.clone()),
+            &full_verifier,
             &secret(SEQUENCER),
         ),
-        Err(SequencerStoreError::BitcoinVerification(
-            BitcoinVerificationError::CollateralOutsideStageLimits
-        )) | Err(SequencerStoreError::InvalidSuccession)
+        Err(SequencerStoreError::InvalidSuccession)
     ));
     let topped = fixture
         .store
@@ -2829,7 +2840,7 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
             SuccessionReason::TopUp,
             0,
             topped_at,
-            &fixture.verifier(2_000_000, script.clone()),
+            &full_verifier,
             &secret(SEQUENCER),
         )
         .unwrap();
@@ -2839,6 +2850,14 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
     assert_eq!(topped.record.aggregate_cap_sats, 1_000_000 - 1_000);
     assert_eq!(fixture.store.collateral_pool(pool_id).unwrap(), full_pool);
     assert_eq!(fixture.store.pool_successions().unwrap().len(), 2);
+    let full_notes = fixture.store.pool_notes(full_pool).unwrap().unwrap();
+    assert_eq!(full_notes.notes.len(), 20);
+    assert!(
+        full_notes
+            .notes
+            .iter()
+            .all(|note| note.value_sats == 100_000)
+    );
     let status = fixture
         .store
         .pool_status(full_pool, topped_at)
@@ -2857,8 +2876,9 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
         )
         .unwrap();
 
-    // Order 62, opened two pools ago, is now disputed. Its refund is paid
-    // from where the collateral is today, not from the spent output.
+    // Order 62, opened two pools ago, is now disputed. The refund its
+    // provider signed in advance still works: it spends order 62's own note,
+    // which neither the first refund nor the top-up touched.
     let late = topped_at + 3_000;
     fixture.appeal(pool_id, 62, 300, order_62, late);
     let draw = fixture
@@ -2871,53 +2891,32 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
             .vote(pool_id, 62, judge, JudgeOutcome::Refund, late + 20)
             .unwrap();
     }
-    fixture
-        .store
-        .record_refund_destination(
-            &fixture.intent(pool_id, PAYER, 62, 300),
-            REFUND_SALT,
-            &refund_script(),
-        )
-        .unwrap();
-    for stale in [&collateral, &leftover] {
-        assert!(matches!(
-            fixture
-                .store
-                .open_refund_signing(pool_id, stale, [62; 32], 20_000, 546, late + 30),
-            Err(SequencerStoreError::CollateralRequestMismatch)
-        ));
-    }
     let signing = fixture
         .store
-        .open_refund_signing(pool_id, &full, [62; 32], 20_000, 546, late + 30)
+        .open_presigned_refund(pool_id, [62; 32], Some(1), late + 30)
         .unwrap();
     let second_refund: Transaction = deserialize(&signing.raw_transaction).unwrap();
-    assert_eq!(
-        second_refund.input[0].previous_output,
-        OutPoint {
-            txid: deserialize::<Transaction>(&top_up).unwrap().compute_txid(),
-            vout: 0
-        }
-    );
+    assert_eq!(second_refund.input.len(), 1);
+    assert_eq!(second_refund.input[0].previous_output, notes_62[0].outpoint);
     assert_eq!(second_refund.output[0].value.to_sat(), 1_000);
-    assert_eq!(second_refund.output[1].value.to_sat(), 2_000_000 - 21_000);
+    assert!(signing.provider_signed);
 }
 
 #[test]
-fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
+fn refunds_ready_in_the_same_round_are_paid_one_after_another_from_their_own_notes() {
     use JudgeOutcome::Refund;
     use absl_adapters::sequencer::{REFUND_ROUND_BLOCKS, SuccessionReason};
-    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+    use miniscript::bitcoin::{Transaction, consensus::deserialize};
 
     assert_eq!(REFUND_ROUND_BLOCKS, 144);
-    // Three disputed orders in one stage-two pool, each ruled a refund.
+    // Three disputed orders in one stage-two pool.
     let (fixture, pool_id) = stage_two("refund-round");
     let mut appealed_at = 0;
     for (index, order) in [61_u8, 62, 63].into_iter().enumerate() {
         appealed_at = fixture.appealed_order(pool_id, order, 100 + 200 * index as u64);
     }
     let now = appealed_at + 100;
-    for order in [61_u8, 62, 63] {
+    let decide = |order: u8| {
         fixture
             .store
             .open_judging(pool_id, [order; 32], [order; 32], now)
@@ -2927,178 +2926,188 @@ fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
                 .vote(pool_id, order, judge, Refund, now + 10)
                 .unwrap();
         }
-    }
-    let reveal = |order: u8, index: u64| {
-        fixture
-            .store
-            .record_refund_destination(
-                &fixture.intent(pool_id, PAYER, order, 100 + 200 * index),
-                REFUND_SALT,
-                &refund_script(),
-            )
-            .unwrap();
     };
-    let (collateral, script) = request(5);
-    let requests = [collateral.clone()];
-    let open_due = |requests: &[PoolCollateralRequest], tip: u32| {
+    let requests = [request(5).0];
+    let open_due = |tip: u32| {
         fixture
             .store
-            .open_due_refund_signing(requests, tip, now + 100)
+            .open_due_refund_signing(&requests, tip, now + 100)
             .unwrap()
     };
 
-    // Order 61 is ready first: the round begins at height 1,000. Order 62
-    // becomes ready during the round and joins it. Order 63 is not ready.
-    reveal(61, 0);
-    assert_eq!(open_due(&requests, 1_000), 0);
-    reveal(62, 1);
-    assert_eq!(open_due(&requests, 1_100), 0);
-    assert_eq!(open_due(&requests, 1_144), 1);
-
-    // One transaction pays both, in order of order ID, and returns the rest
-    // to the collateral. With no fee reading the 100 sat/vB ceiling is used.
+    // Order 61 is ruled a refund first: the round begins at height 1,000.
+    // Order 62 is ruled during the round and joins it.
+    decide(61);
+    assert_eq!(open_due(1_000), 0);
+    decide(62);
+    assert_eq!(open_due(1_100), 0);
+    assert_eq!(open_due(1_143), 0);
+    // After 144 blocks the first goes out for signing as its own
+    // transaction, over its own notes. With no fee reading, the one signed
+    // at the ceiling. The second waits: one move of the pool's collateral at
+    // a time.
+    assert_eq!(open_due(1_144), 1);
     let first = fixture
         .store
         .refund_signing(pool_id, [61; 32])
         .unwrap()
         .unwrap();
+    assert!(
+        fixture
+            .store
+            .refund_signing(pool_id, [62; 32])
+            .unwrap()
+            .is_none()
+    );
+    let check_level = |order: u8, signing: &absl_adapters::sequencer::RefundSigning| {
+        let tx: Transaction = deserialize(&signing.raw_transaction).unwrap();
+        let notes = fixture.store.order_notes(pool_id, [order; 32]).unwrap();
+        assert_eq!(
+            tx.input
+                .iter()
+                .map(|input| input.previous_output)
+                .collect::<Vec<_>>(),
+            notes.iter().map(|note| note.outpoint).collect::<Vec<_>>()
+        );
+        assert_eq!(tx.output[0].value.to_sat(), 1_000);
+        let ceiling = &fixture
+            .store
+            .presigned_refunds(pool_id, [order; 32])
+            .unwrap()[2];
+        assert_eq!(ceiling.feerate, 100);
+        assert_eq!(signing.txid, ceiling.txid);
+        assert_eq!(signing.miner_fee_sats, ceiling.fee_sats);
+        // The provider's signatures are already on it.
+        assert!(signing.provider_signed && !signing.complete);
+    };
+    check_level(61, &first);
+    // The key holders complete it and it is paid; the pool's successor is
+    // registered.
+    let mut done = None;
+    for seed in [1, 2, 3, 4] {
+        done = Some(
+            fixture
+                .store
+                .submit_refund_signature(
+                    pool_id,
+                    [61; 32],
+                    key(seed),
+                    sign_refund(seed, first.sighash),
+                )
+                .unwrap(),
+        );
+    }
+    let done = done.unwrap();
+    assert!(done.complete);
+    assert_eq!(open_due(1_150), 0);
+    assert!(
+        fixture
+            .store
+            .record_refund_confirmed(
+                pool_id,
+                [61; 32],
+                done.txid,
+                6,
+                6,
+                now + 120,
+                &secret(SEQUENCER),
+            )
+            .unwrap()
+    );
+    let paid = done.signed_transaction.unwrap();
+    let (collateral, script) = request(5);
+    let successor = successor_of(&collateral, &paid, 1);
+    fixture
+        .store
+        .register_successor_pool(
+            pool_id,
+            &successor,
+            &paid,
+            SuccessionReason::RefundPaid,
+            0,
+            now + 130,
+            &fixture.successor_verifier(pool_id, &paid, 1, script),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    // The round carried over to the successor: order 62's refund goes out at
+    // once, from order 62's own note, which the first refund left alone.
+    assert_eq!(open_due(1_151), 1);
     let second = fixture
         .store
         .refund_signing(pool_id, [62; 32])
         .unwrap()
         .unwrap();
-    assert_eq!(first.txid, second.txid);
-    assert_eq!(first.sighash, second.sighash);
-    assert_eq!(
-        first.batch_orders,
-        vec![(pool_id, [61; 32]), (pool_id, [62; 32])]
-    );
-    let payout: Transaction = deserialize(&first.raw_transaction).unwrap();
-    assert_eq!(payout.input.len(), 1);
-    assert_eq!(payout.output.len(), 3);
-    assert_eq!(payout.output[0].value.to_sat(), 1_000);
-    assert_eq!(payout.output[1].value.to_sat(), 1_000);
-    assert_eq!(
-        payout.output[2].value.to_sat(),
-        2_000_000 - 2_000 - first.miner_fee_sats
-    );
-    assert_eq!(first.miner_fee_sats % 100, 0);
-    // Two refunds in one transaction cost less than two transactions would.
-    let alone = {
-        let (other, other_pool) = stage_two("refund-round-alone");
-        let appealed = other.appealed_order(other_pool, 61, 100);
-        other.pay_refund_at_ceiling(other_pool, appealed + 100)
-    };
-    assert!(first.miner_fee_sats < 2 * alone);
+    check_level(62, &second);
+    assert_ne!(first.txid, second.txid);
 
-    // Order 63 becomes ready while that transaction is out. It cannot get a
-    // transaction of its own: it would spend the same coins.
-    reveal(63, 2);
-    assert_eq!(open_due(&requests, 1_400), 0);
-    assert!(matches!(
-        fixture
-            .store
-            .open_refund_signing(pool_id, &collateral, [63; 32], 20_000, 546, now + 100),
-        Err(SequencerStoreError::RefundAlreadyInFlight)
-    ));
-
-    // One set of signatures covers both orders.
-    provider_signs_refund(&fixture.store, pool_id, 61, first.sighash);
+    // Order 62's refund is paid too, and the pool moves on again.
     for seed in [1, 2, 3, 4] {
         fixture
             .store
             .submit_refund_signature(
                 pool_id,
-                [61; 32],
+                [62; 32],
                 key(seed),
-                sign_refund(seed, first.sighash),
+                sign_refund(seed, second.sighash),
             )
             .unwrap();
     }
-    let signed = fixture
+    assert!(
+        fixture
+            .store
+            .record_refund_confirmed(
+                pool_id,
+                [62; 32],
+                second.txid,
+                6,
+                6,
+                now + 140,
+                &secret(SEQUENCER),
+            )
+            .unwrap()
+    );
+    let paid = fixture
         .store
         .refund_signing(pool_id, [62; 32])
         .unwrap()
-        .unwrap();
-    assert!(signed.complete);
-    assert_eq!(signed.signatures.len(), 5);
-    assert_eq!(fixture.store.refunds_in_flight().unwrap().len(), 2);
-    fixture
-        .store
-        .record_refund_broadcast(pool_id, [61; 32], now + 200)
-        .unwrap();
-    // When it confirms, both orders close.
-    for order in [61_u8, 62] {
-        assert!(
-            fixture
-                .store
-                .record_refund_confirmed(
-                    pool_id,
-                    [order; 32],
-                    first.txid,
-                    6,
-                    6,
-                    now + 300,
-                    &secret(SEQUENCER),
-                )
-                .unwrap()
-        );
-    }
-    let status = fixture
-        .store
-        .pool_status(pool_id, now + 310)
         .unwrap()
+        .signed_transaction
         .unwrap();
-    assert_eq!(
-        (status.orders_refunded, status.open_exposure_sats),
-        (2, 1_000)
-    );
-    assert_eq!(
-        fixture
-            .store
-            .refund_signing(pool_id, [62; 32])
-            .unwrap()
-            .unwrap()
-            .broadcast_at,
-        Some(now + 200)
-    );
-
-    // Order 63 still waits: the collateral output is spent and its successor
-    // is not registered yet.
-    assert_eq!(open_due(&requests, 1_600), 0);
-    let signed_tx = signed.signed_transaction.unwrap();
-    let leftover = successor_of(&collateral, &signed_tx, 2);
+    let (_, script) = request(5);
+    let next = successor_of(&successor, &paid, 1);
     fixture
         .store
         .register_successor_pool(
-            pool_id,
-            &leftover,
-            &signed_tx,
+            successor.pool_id,
+            &next,
+            &paid,
             SuccessionReason::RefundPaid,
             0,
-            now + 320,
-            &fixture.verifier(payout.output[2].value.to_sat(), script),
+            now + 150,
+            &fixture.successor_verifier(successor.pool_id, &paid, 1, script),
             &secret(SEQUENCER),
         )
         .unwrap();
-    // Its own round starts against the successor, and after 144 blocks it is
-    // paid from the successor's output.
-    let successors = [leftover.clone()];
-    assert_eq!(open_due(&successors, 1_600), 0);
-    assert_eq!(open_due(&successors, 1_743), 0);
-    assert_eq!(open_due(&successors, 1_744), 1);
+
+    // Order 63 is ruled later and starts a round of its own. With a fee
+    // reading of 10 sat/vB the cheapest refund that covers it, the one
+    // signed at 15, is used.
+    fixture
+        .store
+        .record_feerate(CHAIN, 10, 1_200, now + 90)
+        .unwrap();
+    decide(63);
+    assert_eq!(open_due(1_200), 0);
+    assert_eq!(open_due(1_343), 0);
+    assert_eq!(open_due(1_344), 1);
     let third = fixture
         .store
         .refund_signing(pool_id, [63; 32])
         .unwrap()
         .unwrap();
-    let third_tx: Transaction = deserialize(&third.raw_transaction).unwrap();
-    assert_eq!(
-        third_tx.input[0].previous_output.txid.to_byte_array(),
-        first.txid
-    );
-    assert_eq!(third_tx.input[0].previous_output.vout, 2);
-    assert_eq!(third.batch_orders, vec![(pool_id, [63; 32])]);
+    let medium = &fixture.store.presigned_refunds(pool_id, [63; 32]).unwrap()[1];
+    assert_eq!((medium.feerate, third.txid), (15, medium.txid));
 }
 
 /// A stage-two pool whose first refund (order 61) is paid and whose leftover
@@ -3137,7 +3146,7 @@ fn short_pool_with_top_up(name: &str) -> ShortPoolWithTopUp {
             SuccessionReason::RefundPaid,
             0,
             now + 40,
-            &fixture.verifier(1_979_000, script.clone()),
+            &fixture.successor_verifier(first_pool, &refund, 1, script.clone()),
             &secret(SEQUENCER),
         )
         .unwrap();
@@ -3221,26 +3230,18 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
             .unwrap();
     }
 
-    // Order 62 is ruled a refund. The refund is built from the collateral
-    // the top-up was going to move, and the top-up is dropped.
+    // Order 62 is ruled a refund. The refund, signed in advance over order
+    // 62's own note, goes first: the top-up is dropped.
     case.decide_refund_of_order_62();
     let refund = store
-        .open_refund_signing(
-            case.first_pool,
-            &case.leftover,
-            [62; 32],
-            20_000,
-            546,
-            case.now + 20,
-        )
+        .open_presigned_refund(case.first_pool, [62; 32], Some(1), case.now + 20)
         .unwrap();
     let refund_tx: Transaction = deserialize(&refund.raw_transaction).unwrap();
-    assert_eq!(
-        (
-            refund_tx.input[0].previous_output.txid.to_byte_array(),
-            refund_tx.input[0].previous_output.vout
-        ),
-        (case.first_refund_txid, 1)
+    let note_62 = store.order_notes(case.first_pool, [62; 32]).unwrap()[0];
+    assert_eq!(refund_tx.input[0].previous_output, note_62.outpoint);
+    assert_ne!(
+        refund_tx.input[0].previous_output.txid.to_byte_array(),
+        case.first_refund_txid
     );
     assert_eq!(refund.refund_sats, 1_000);
     let dropped = store.top_up(short_pool).unwrap().unwrap();
@@ -3284,7 +3285,6 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
     ));
 
     // The refund is signed and paid; what is left becomes the pool.
-    provider_signs_refund(store, case.first_pool, 62, refund.sighash);
     let mut done = None;
     for seed in [1, 2, 3, 4] {
         done = Some(
@@ -3313,8 +3313,13 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
             .unwrap()
     );
     let second_refund = done.signed_transaction.unwrap();
-    // 1,979,000 less the 1,000 refund and the 20,000 fee.
     let shorter = successor_of(&case.leftover, &second_refund, 1);
+    let before = store
+        .pool_registration(short_pool)
+        .unwrap()
+        .unwrap()
+        .record
+        .collateral_sats;
     let registered = store
         .register_successor_pool(
             short_pool,
@@ -3323,17 +3328,34 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
             SuccessionReason::RefundPaid,
             0,
             case.now + 70,
-            &case.fixture.verifier(1_958_000, case.script.clone()),
+            &case
+                .fixture
+                .successor_verifier(short_pool, &second_refund, 1, case.script.clone()),
             &secret(SEQUENCER),
         )
         .unwrap();
-    assert_eq!(registered.record.collateral_sats, 1_958_000);
+    assert_eq!(
+        registered.record.collateral_sats,
+        before - 1_000 - refund.miner_fee_sats
+    );
     // The provider's coins were never spent, so it can ask again, now for
-    // the pool that holds the collateral.
+    // the pool that holds the collateral: one short note back to full.
     let again = ask(&shorter, case.now + 100).unwrap();
+    let smallest = store
+        .pool_notes(shorter.pool_id)
+        .unwrap()
+        .unwrap()
+        .notes
+        .iter()
+        .map(|note| note.value_sats)
+        .min()
+        .unwrap();
     assert_eq!(
         (again.collateral_sats, again.new_collateral_sats),
-        (1_958_000, 2_000_000)
+        (
+            registered.record.collateral_sats,
+            registered.record.collateral_sats + 100_000 - smallest
+        )
     );
 }
 
@@ -3365,11 +3387,8 @@ fn a_refund_waits_for_a_top_up_that_is_already_with_the_bitcoin_nodes() {
     // being moved by a transaction that cannot be taken back, so the refund
     // is not built yet. The top-up is left alone.
     case.decide_refund_of_order_62();
-    let build = |collateral: &PoolCollateralRequest, now: u64| {
-        store.open_refund_signing(case.first_pool, collateral, [62; 32], 20_000, 546, now)
-    };
     assert!(matches!(
-        build(&case.leftover, case.now + 20),
+        store.open_presigned_refund(case.first_pool, [62; 32], Some(1), case.now + 20),
         Err(SequencerStoreError::RefundAlreadyInFlight)
     ));
     // The daemon's timer takes the same answer without failing: it finds
@@ -3406,39 +3425,36 @@ fn a_refund_waits_for_a_top_up_that_is_already_with_the_bitcoin_nodes() {
             SuccessionReason::TopUp,
             0,
             case.now + 600,
-            &case.fixture.verifier(2_000_000, case.script.clone()),
+            &case
+                .fixture
+                .successor_verifier(short_pool, &signed, 0, case.script.clone()),
             &secret(SEQUENCER),
         )
         .unwrap();
-    // The timer starts a refund round against the full pool and builds the
-    // refund when the round ends.
+    // The refund's round already ran while the top-up was out, and it
+    // carried over to the full pool: the refund goes out at once.
     let on_timer = |height| {
         store
             .open_due_refund_signing(std::slice::from_ref(&full), height, case.now + 700)
             .unwrap()
     };
-    assert_eq!(on_timer(6_000), 0);
-    assert_eq!(on_timer(6_143), 0);
-    assert_eq!(on_timer(6_144), 1);
+    assert_eq!(on_timer(6_000), 1);
     let refund = store
         .refund_signing(case.first_pool, [62; 32])
         .unwrap()
         .unwrap();
+    // It spends order 62's own note, which the top-up did not touch.
     let refund_tx: Transaction = deserialize(&refund.raw_transaction).unwrap();
-    let top_up_tx: Transaction = deserialize(&signed).unwrap();
     assert_eq!(
-        (
-            refund_tx.input[0].previous_output.txid,
-            refund_tx.input[0].previous_output.vout
-        ),
-        (top_up_tx.compute_txid(), 0)
+        refund_tx.input[0].previous_output,
+        store.order_notes(case.first_pool, [62; 32]).unwrap()[0].outpoint
     );
     assert_eq!(refund.refund_sats, 1_000);
     assert_eq!(refund_tx.output[0].value.to_sat(), 1_000);
-    // The rest, less the miner fee, stays as collateral.
+    // The rest of the note, less the miner fee, stays in the pool.
     assert_eq!(
         refund_tx.output[1].value.to_sat(),
-        2_000_000 - 1_000 - refund.miner_fee_sats
+        100_000 - 1_000 - refund.miner_fee_sats
     );
     assert_eq!(store.close_finished_top_ups(case.now + 700).unwrap(), 1);
 }
@@ -3547,112 +3563,113 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
     let (collateral, script) = request(3);
 
     // At stage one two of the three key holders rule for a refund and sign
-    // it. The refund is paid from the collateral `head` describes and what
-    // is left is registered as the next pool. Returns that pool.
-    let refund = |order_pool: [u8; 32],
-                  order: u8,
-                  sats: u64,
-                  opened_at: u64,
-                  head: &PoolCollateralRequest,
-                  left: u64,
-                  now: u64| {
-        store
-            .open_judging(order_pool, [order; 32], [order; 32], now)
-            .unwrap();
-        for judge in [31, 32] {
-            fixture
-                .vote(order_pool, order, judge, JudgeOutcome::Refund, now + 10)
+    // the one the provider signed in advance. It is paid from the notes of
+    // the order and what is left is registered as the next pool. Returns
+    // that pool.
+    let refund =
+        |order_pool: [u8; 32], order: u8, sats: u64, head: &PoolCollateralRequest, now: u64| {
+            store
+                .open_judging(order_pool, [order; 32], [order; 32], now)
                 .unwrap();
-        }
-        fixture.order_sats.set(sats);
-        store
-            .record_refund_destination(
-                &fixture.intent(order_pool, PAYER, order, opened_at),
-                REFUND_SALT,
-                &refund_script(),
-            )
-            .unwrap();
-        let signing = store
-            .open_refund_signing(order_pool, head, [order; 32], 20_000, 546, now + 20)
-            .unwrap();
-        assert_eq!(signing.refund_sats, sats);
-        provider_signs_refund(store, order_pool, order, signing.sighash);
-        let mut done = None;
-        for seed in [1, 2] {
-            done = Some(
+            for judge in [31, 32] {
+                fixture
+                    .vote(order_pool, order, judge, JudgeOutcome::Refund, now + 10)
+                    .unwrap();
+            }
+            let signing = store
+                .open_presigned_refund(order_pool, [order; 32], Some(1), now + 20)
+                .unwrap();
+            assert_eq!(signing.refund_sats, sats);
+            let inputs = signing.sighashes.len();
+            let mut done = None;
+            for seed in [1, 2] {
+                let signatures: Vec<[u8; 64]> = signing
+                    .sighashes
+                    .iter()
+                    .map(|sighash| sign_refund(seed, *sighash))
+                    .collect();
+                done = Some(
+                    store
+                        .submit_refund_signatures(order_pool, [order; 32], key(seed), &signatures)
+                        .unwrap(),
+                );
+            }
+            let done = done.unwrap();
+            assert!(done.complete);
+            assert!(
                 store
-                    .submit_refund_signature(
+                    .record_refund_confirmed(
                         order_pool,
                         [order; 32],
-                        key(seed),
-                        sign_refund(seed, signing.sighash),
+                        done.txid,
+                        6,
+                        6,
+                        now + 30,
+                        &secret(SEQUENCER),
                     )
-                    .unwrap(),
+                    .unwrap()
             );
-        }
-        let done = done.unwrap();
-        assert!(
-            store
-                .record_refund_confirmed(
-                    order_pool,
-                    [order; 32],
-                    done.txid,
-                    6,
-                    6,
-                    now + 30,
+            let paid = done.signed_transaction.unwrap();
+            let before = store
+                .pool_registration(head.pool_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .collateral_sats;
+            let next = successor_of(head, &paid, 1);
+            let registered = store
+                .register_successor_pool(
+                    head.pool_id,
+                    &next,
+                    &paid,
+                    SuccessionReason::RefundPaid,
+                    0,
+                    now + 40,
+                    &fixture.successor_verifier(head.pool_id, &paid, 1, script.clone()),
                     &secret(SEQUENCER),
                 )
-                .unwrap()
-        );
-        let paid = done.signed_transaction.unwrap();
-        let next = successor_of(head, &paid, 1);
-        let registered = store
-            .register_successor_pool(
-                head.pool_id,
-                &next,
-                &paid,
-                SuccessionReason::RefundPaid,
-                0,
-                now + 40,
-                &fixture.verifier(left, script.clone()),
-                &secret(SEQUENCER),
-            )
-            .unwrap();
-        assert_eq!(registered.record.collateral_sats, left);
-        next
-    };
+                .unwrap();
+            // The pool loses the refund and its fee, nothing more.
+            assert_eq!(
+                registered.record.collateral_sats,
+                before - sats - signing.miner_fee_sats
+            );
+            (next, inputs)
+        };
     let status = |pool: [u8; 32], now: u64| store.pool_status(pool, now).unwrap().unwrap();
 
-    // Refund one: 200,000 sats. 1,000,000 less the refund and the 20,000 fee.
+    // Refund one: 200,000 sats. With room for its refund's fee at the
+    // ceiling it took more notes than 200,000 / 50,000.
     fixture.order_sats.set(200_000);
     fixture.appealed_order(first_pool, 61, 100);
-    let second = refund(first_pool, 61, 200_000, 100, &collateral, 780_000, 3_000);
-    let at_780 = status(second.pool_id, 3_100);
-    assert!(at_780.below_stage_size && !at_780.below_floor);
+    let (second, notes_used) = refund(first_pool, 61, 200_000, &collateral, 3_000);
+    assert!(notes_used > 4);
+    let short = status(second.pool_id, 3_100);
+    assert!(short.below_stage_size && !short.below_floor);
 
     // The short pool keeps taking orders, with a smaller limit. Refund two:
     // 150,000 sats.
     fixture.order_sats.set(150_000);
     fixture.appealed_order(second.pool_id, 62, 4_000);
-    let third = refund(second.pool_id, 62, 150_000, 4_000, &second, 610_000, 7_000);
-    let at_610 = status(third.pool_id, 7_100);
-    assert!(at_610.below_stage_size && !at_610.below_floor);
-    assert!(at_610.aggregate_cap_sats < at_780.aggregate_cap_sats);
-    assert!(at_780.aggregate_cap_sats < status(first_pool, 50).aggregate_cap_sats);
+    let (third, _) = refund(second.pool_id, 62, 150_000, &second, 7_000);
+    let shorter = status(third.pool_id, 7_100);
+    assert!(shorter.below_stage_size && !shorter.below_floor);
+    assert!(shorter.aggregate_cap_sats < short.aggregate_cap_sats);
+    assert!(short.aggregate_cap_sats < status(first_pool, 50).aggregate_cap_sats);
 
-    // A small order is opened and stays open, then a third order of 110,000.
+    // A small order is opened and stays open, then a third order of 160,000.
     // Both are appealed.
     fixture.order_sats.set(1_000);
     let small = fixture.open_order(third.pool_id, 70, 8_000);
-    fixture.order_sats.set(110_000);
+    fixture.order_sats.set(160_000);
     let large = fixture.open_order(third.pool_id, 63, 9_000);
     fixture.order_sats.set(1_000);
     fixture.appeal(third.pool_id, 70, 8_000, small, 8_000 + 2_790);
-    fixture.order_sats.set(110_000);
+    fixture.order_sats.set(160_000);
     fixture.appeal(third.pool_id, 63, 9_000, large, 9_000 + 2_790);
 
-    // Refund three takes the pool to 480,000: below half of 1,000,000.
-    let fourth = refund(third.pool_id, 63, 110_000, 9_000, &third, 480_000, 12_000);
+    // Refund three takes the pool below half of 1,000,000.
+    let (fourth, _) = refund(third.pool_id, 63, 160_000, &third, 12_000);
     let below = status(fourth.pool_id, 12_100);
     assert!(below.below_floor && below.below_stage_size);
     // It is still verified collateral and nothing is halted or paused.
@@ -3665,69 +3682,82 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
     ));
 
     // The order that was already open is still protected: it is judged and
-    // refunded in full from the pool below its floor.
-    let fifth = refund(third.pool_id, 70, 1_000, 8_000, &fourth, 459_000, 13_000);
+    // refunded in full, from its own note, in the pool below its floor.
+    let (fifth, _) = refund(third.pool_id, 70, 1_000, &fourth, 13_000);
     assert!(status(fifth.pool_id, 13_100).below_floor);
     let old = status(third.pool_id, 13_100);
     assert_eq!((old.orders_refunded, old.open_exposure_sats), (2, 0));
 
-    // Only the provider's top-up reopens it: back to exactly 1,000,000.
-    let top_up = store
-        .open_top_up(
-            &fifth,
-            &[TopUpFunding {
-                outpoint: PoolOutPointV1 {
-                    txid: [77; 32],
-                    vout: 0,
-                },
-                value_sats: 600_000,
-                script_pubkey: refund_script(),
-            }],
-            1_000_000,
-            Some(refund_script()),
-            5_000,
-            546,
-            14_000,
-        )
-        .unwrap();
-    assert_eq!(
-        (top_up.collateral_sats, top_up.new_collateral_sats),
-        (459_000, 1_000_000)
-    );
-    for seed in [provider_seed(store, fifth.pool_id), 1, 2] {
-        store
-            .submit_top_up_signature(fifth.pool_id, key(seed), sign_refund(seed, top_up.sighash))
+    // Only the provider's top-ups reopen it: one short note at a time back
+    // to a full 50,000, the first also replacing the notes the refunds
+    // spent, until the pool holds twenty full notes, 1,000,000, again.
+    let mut head = fifth;
+    let mut at = 14_000;
+    loop {
+        let notes = store.pool_notes(head.pool_id).unwrap().unwrap();
+        if notes.notes.iter().all(|note| note.value_sats == 50_000) {
+            break;
+        }
+        let top_up = store
+            .open_top_up(
+                &head,
+                &[TopUpFunding {
+                    outpoint: PoolOutPointV1 {
+                        txid: [77; 32],
+                        vout: at as u32,
+                    },
+                    value_sats: 600_000,
+                    script_pubkey: refund_script(),
+                }],
+                1_000_000,
+                Some(refund_script()),
+                1_000,
+                546,
+                at,
+            )
             .unwrap();
+        for seed in [provider_seed(store, head.pool_id), 1, 2] {
+            store
+                .submit_top_up_signature(head.pool_id, key(seed), sign_refund(seed, top_up.sighash))
+                .unwrap();
+        }
+        let signed = store
+            .submit_top_up_witness(head.pool_id, 1, &[vec![1_u8; 72], vec![2_u8; 33]])
+            .unwrap()
+            .signed_transaction
+            .unwrap();
+        store
+            .record_top_up_broadcast(head.pool_id, at + 100)
+            .unwrap();
+        let next = successor_of(&head, &signed, 0);
+        let registered = store
+            .register_successor_pool(
+                head.pool_id,
+                &next,
+                &signed,
+                SuccessionReason::TopUp,
+                0,
+                at + 200,
+                &fixture.successor_verifier(head.pool_id, &signed, 0, script.clone()),
+                &secret(SEQUENCER),
+            )
+            .unwrap();
+        assert_eq!(
+            registered.record.collateral_sats,
+            top_up.new_collateral_sats
+        );
+        store.close_finished_top_ups(at + 300).unwrap();
+        head = next;
+        at += 1_000;
     }
-    let signed = store
-        .submit_top_up_witness(fifth.pool_id, 1, &[vec![1_u8; 72], vec![2_u8; 33]])
-        .unwrap()
-        .signed_transaction
-        .unwrap();
-    store
-        .record_top_up_broadcast(fifth.pool_id, 14_100)
-        .unwrap();
-    let full = successor_of(&fifth, &signed, 0);
-    store
-        .register_successor_pool(
-            fifth.pool_id,
-            &full,
-            &signed,
-            SuccessionReason::TopUp,
-            0,
-            15_000,
-            &fixture.verifier(1_000_000, script.clone()),
-            &secret(SEQUENCER),
-        )
-        .unwrap();
-    let reopened = status(full.pool_id, 15_100);
+    let reopened = status(head.pool_id, at);
     assert!(!reopened.below_floor && !reopened.below_stage_size);
     assert_eq!(
         reopened.aggregate_cap_sats,
         status(first_pool, 50).aggregate_cap_sats
     );
     store
-        .submit_intent(&fixture.intent(full.pool_id, PAYER, 72, 15_100), 15_105)
+        .submit_intent(&fixture.intent(head.pool_id, PAYER, 72, at), at + 5)
         .unwrap();
 }
 
@@ -4095,4 +4125,142 @@ fn new_judges_get_the_first_statements_again_and_no_new_side_can_join() {
         fixture.vote_only(pool_id, 61, new_judge, Refund, second_opened + 30),
         Err(SequencerStoreError::VoteForSilentParty)
     ));
+}
+
+#[test]
+fn an_order_takes_its_own_notes_and_waits_when_none_are_free() {
+    // A stage-one pool: twenty notes of 50,000.
+    let (fixture, pool_id) = stage_one("notes-run-out");
+    let notes = fixture.store.pool_notes(pool_id).unwrap().unwrap();
+    assert_eq!(notes.notes.len(), 20);
+    assert_eq!(notes.full_note_sats, 50_000);
+    assert!(notes.notes.iter().all(|note| note.value_sats == 50_000));
+    // Twenty orders of 1,000 sats: each takes one note of its own, as 1,000
+    // and its refund's fee at the ceiling fit in 50,000.
+    let mut held = std::collections::HashSet::new();
+    for order in 0..20_u8 {
+        fixture.open_order(pool_id, 100 + order, 100 + 200 * u64::from(order));
+        let given = fixture
+            .store
+            .order_notes(pool_id, [100 + order; 32])
+            .unwrap();
+        assert_eq!(given.len(), 1);
+        // No note is given to two orders.
+        assert!(held.insert(given[0].outpoint));
+        // The provider signed each order's refund in advance.
+        assert_eq!(
+            fixture
+                .store
+                .presigned_refunds(pool_id, [100 + order; 32])
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    // Every note is held, though the order limit is far from reached. A
+    // twenty-first order is not accepted: it waits in the queue for a note
+    // to come free.
+    let at = 5_000;
+    let intent = fixture.intent(pool_id, PAYER, 99, at);
+    fixture.store.submit_intent(&intent, at + 10).unwrap();
+    assert!(
+        fixture
+            .store
+            .commit_next_block(pool_id, at + 20, at + 20, &secret(SEQUENCER))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .store
+            .order_notes(pool_id, [99; 32])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_refund_signed_in_advance_must_be_the_providers_on_every_input_at_every_level() {
+    let (fixture, pool_id) = stage_one("presign-checks");
+    fixture.order_sats.set(50_000);
+    // Open the order without the fixture's own presigning.
+    let at = 100;
+    let intent = fixture.intent(pool_id, PAYER, 61, at);
+    fixture.store.submit_intent(&intent, at + 10).unwrap();
+    fixture
+        .store
+        .commit_next_block(pool_id, at + 20, at + 20, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    // 50,000 sats take two notes of 50,000, for the fee room.
+    assert_eq!(
+        fixture.store.order_notes(pool_id, [61; 32]).unwrap().len(),
+        2
+    );
+    let levels = fixture
+        .store
+        .refunds_to_presign(&intent, REFUND_SALT, &refund_script())
+        .unwrap();
+    assert_eq!(levels.len(), 3);
+    assert!(levels.iter().all(|level| level.sighashes.len() == 2));
+    let sign_all = |seed: u8| -> Vec<Vec<[u8; 64]>> {
+        levels
+            .iter()
+            .map(|level| {
+                level
+                    .sighashes
+                    .iter()
+                    .map(|sighash| sign_refund(seed, *sighash))
+                    .collect()
+            })
+            .collect()
+    };
+    // Another script than the one the payer committed to is refused.
+    let mut other = refund_script();
+    other[3] ^= 1;
+    assert!(matches!(
+        fixture
+            .store
+            .refunds_to_presign(&intent, REFUND_SALT, &other),
+        Err(SequencerStoreError::InvalidRefundDestination)
+    ));
+    // A key holder's signatures, a missing level, a missing input, or one
+    // wrong signature are all refused.
+    let good = sign_all(10);
+    let mut wrong_input = good.clone();
+    wrong_input[2][1] = sign_refund(10, [5; 32]);
+    let mut short_input = good.clone();
+    short_input[0].pop();
+    for bad in [sign_all(1), good[..2].to_vec(), short_input, wrong_input] {
+        assert!(matches!(
+            fixture
+                .store
+                .presign_refunds(&intent, REFUND_SALT, &refund_script(), &bad),
+            Err(SequencerStoreError::InvalidPresignedRefund)
+        ));
+    }
+    assert!(
+        fixture
+            .store
+            .presigned_refunds(pool_id, [61; 32])
+            .unwrap()
+            .is_empty()
+    );
+    // The provider's signatures on every input at every level are kept,
+    // cheapest first; the same set again changes nothing.
+    let kept = fixture
+        .store
+        .presign_refunds(&intent, REFUND_SALT, &refund_script(), &good)
+        .unwrap();
+    assert_eq!(
+        kept.iter().map(|level| level.feerate).collect::<Vec<_>>(),
+        vec![2, 15, 100]
+    );
+    assert_eq!(
+        fixture
+            .store
+            .presign_refunds(&intent, REFUND_SALT, &refund_script(), &good)
+            .unwrap(),
+        kept
+    );
 }

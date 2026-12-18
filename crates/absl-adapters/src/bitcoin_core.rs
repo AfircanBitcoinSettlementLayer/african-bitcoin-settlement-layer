@@ -499,6 +499,19 @@ impl BitcoinCoreQuorumVerifier {
         let [outpoint] = request.outpoints.as_slice() else {
             return Err(BitcoinVerificationError::InvalidRequest);
         };
+        self.spend_chain_state(request, *outpoint, refund_txid)
+    }
+
+    /// Where the transaction `txid`, which spends `outpoint` of the pool
+    /// described by `request`, stands. For a pool held as notes, `outpoint`
+    /// is one of the notes the refund or top-up spends.
+    pub fn spend_chain_state(
+        &self,
+        request: &PoolCollateralRequest,
+        outpoint: PoolOutPointV1,
+        refund_txid: [u8; 32],
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
+        let outpoint = &outpoint;
         let before = self.primary.chain_snapshot()?;
         if before.chain != "signet"
             || self.secondary.chain_snapshot()? != before
@@ -598,24 +611,41 @@ impl BitcoinCoreQuorumVerifier {
     ) -> Result<RefundChainState, BitcoinVerificationError> {
         let transaction: Transaction = consensus::deserialize(signed_transaction)
             .map_err(|_| BitcoinVerificationError::InvalidRequest)?;
-        let [outpoint] = request.outpoints.as_slice() else {
-            return Err(BitcoinVerificationError::InvalidRequest);
-        };
         let Some(input) = transaction.input.first() else {
             return Err(BitcoinVerificationError::InvalidRequest);
         };
-        if input.previous_output.txid.to_byte_array() != outpoint.txid
-            || input.previous_output.vout != outpoint.vout
+        let of_pool = |input: &miniscript::bitcoin::TxIn| {
+            request.outpoints.iter().any(|outpoint| {
+                input.previous_output.txid.to_byte_array() == outpoint.txid
+                    && input.previous_output.vout == outpoint.vout
+            })
+        };
+        // A refund spends only the pool's outputs (one, or an order's notes);
+        // a top-up spends one of them first, then the provider's.
+        let inputs_fit = if provider_inputs_allowed {
+            of_pool(input)
+                && transaction
+                    .input
+                    .iter()
+                    .skip(1)
+                    .all(|input| !of_pool(input))
+        } else {
+            transaction.input.iter().all(of_pool)
+        };
+        if !inputs_fit
             || transaction
                 .input
                 .iter()
                 .any(|input| input.witness.is_empty())
-            || (transaction.input.len() != 1 && !provider_inputs_allowed)
         {
             return Err(BitcoinVerificationError::InvalidRequest);
         }
+        let first_spent = PoolOutPointV1 {
+            txid: input.previous_output.txid.to_byte_array(),
+            vout: input.previous_output.vout,
+        };
         let txid = transaction.compute_txid().to_byte_array();
-        let state = self.refund_chain_state(request, txid)?;
+        let state = self.spend_chain_state(request, first_spent, txid)?;
         if state != RefundChainState::NotSeen {
             return Ok(state);
         }
@@ -844,6 +874,32 @@ impl BitcoinCollateralVerifier for BitcoinCoreQuorumVerifier {
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
         self.verify_collateral(request, false, false)
     }
+
+    fn verify_note_successor_collateral(
+        &self,
+        request: &PoolCollateralRequest,
+        predecessor_pool_id: [u8; 32],
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        // The notes the spend left behind now belong to the successor.
+        self.registry
+            .transfer_outpoints(
+                request.chain_genesis_hash,
+                predecessor_pool_id,
+                request.pool_id,
+                &request.outpoints,
+            )
+            .map_err(map_registry_error)?;
+        let result = self.verify_collateral(request, false, false);
+        if result.is_err() {
+            let _ = self.registry.transfer_outpoints(
+                request.chain_genesis_hash,
+                request.pool_id,
+                predecessor_pool_id,
+                &request.outpoints,
+            );
+        }
+        result
+    }
 }
 
 impl BitcoinCoreQuorumVerifier {
@@ -895,6 +951,7 @@ impl BitcoinCoreQuorumVerifier {
         if first.snapshot != second.snapshot
             || first.outpoint_set_commitment != second.outpoint_set_commitment
             || first.collateral_sats != second.collateral_sats
+            || first.note_values != second.note_values
             || first.lowest_confirmation_height != second.lowest_confirmation_height
         {
             return Err(BitcoinVerificationError::NodeDisagreement);
@@ -928,6 +985,7 @@ impl BitcoinCoreQuorumVerifier {
         let verified = VerifiedPoolCollateral {
             outpoint_set_commitment: first.outpoint_set_commitment,
             collateral_sats: first.collateral_sats,
+            note_values: first.note_values.clone(),
             tip_height: first.snapshot.tip_height,
             lowest_confirmation_height: first.lowest_confirmation_height,
             tip_hash: first.snapshot.tip_hash,
@@ -964,6 +1022,7 @@ struct NodeVerification {
     snapshot: CoreChainSnapshot,
     outpoint_set_commitment: [u8; 32],
     collateral_sats: u64,
+    note_values: Vec<u64>,
     lowest_confirmation_height: u32,
     report_hash: [u8; 32],
 }
@@ -1001,6 +1060,7 @@ fn verify_node(
     let mut total = 0u64;
     let mut lowest_confirmation_height = u32::MAX;
     let mut checked_utxos = Vec::with_capacity(request.outpoints.len());
+    let mut note_values = Vec::with_capacity(request.outpoints.len());
     let mut hash = Sha256::new();
     hash.update(REPORT_DOMAIN);
     hash.update(operator_id);
@@ -1043,6 +1103,7 @@ fn verify_node(
         hash.update(utxo.value_sats.to_be_bytes());
         hash.update(utxo.confirmations.to_be_bytes());
         hash.update(&utxo.script_pubkey);
+        note_values.push(utxo.value_sats);
         checked_utxos.push((*outpoint, utxo));
     }
 
@@ -1075,6 +1136,7 @@ fn verify_node(
         snapshot: before,
         outpoint_set_commitment: commitment,
         collateral_sats: total,
+        note_values,
         lowest_confirmation_height,
         report_hash: hash.finalize().into(),
     })

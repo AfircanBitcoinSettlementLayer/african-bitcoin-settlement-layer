@@ -8,6 +8,27 @@
 //! Everything in this module is a pure rule. It does not draw anyone, hold a
 //! key, or move collateral.
 
+/// A pool's collateral is held as this many notes of equal value, so that
+/// each order's refund, signed in advance by the provider, spends only its
+/// own notes and paying one leaves every other signed refund working.
+pub const NOTES_PER_POOL: usize = 20;
+
+/// The fee rates, in sat/vB, at which the provider signs every order's refund
+/// in advance: low, medium and the ceiling. When a refund is due the key
+/// holders complete the cheapest one that will confirm.
+pub const REFUND_FEE_LEVELS_SAT_PER_VB: [u64; 3] = [2, 15, 100];
+
+/// The value of each note of a pool holding `collateral_sats`, if it splits
+/// into [`NOTES_PER_POOL`] equal notes.
+#[must_use]
+pub const fn note_sats(collateral_sats: u64) -> Option<u64> {
+    if collateral_sats == 0 || collateral_sats % NOTES_PER_POOL as u64 != 0 {
+        None
+    } else {
+        Some(collateral_sats / NOTES_PER_POOL as u64)
+    }
+}
+
 /// The three stages of a pool's committee.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CommitteeStage {

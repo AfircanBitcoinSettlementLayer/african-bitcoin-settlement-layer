@@ -120,16 +120,37 @@ fn mock_core(request: &PoolCollateralRequest) -> MockCore {
             tip_height: 1_000,
             tip_hash: [9; 32],
         },
-        entries: vec![(
-            test_outpoint(),
-            Some(CoreUtxo {
-                value_sats: 2_000_000,
-                confirmations: 6,
-                script_pubkey,
-                coinbase: false,
-            }),
-        )],
+        // One output of 2,000,000, or the request's twenty notes of an
+        // equal share each.
+        entries: request
+            .outpoints
+            .iter()
+            .map(|outpoint| {
+                (
+                    *outpoint,
+                    Some(CoreUtxo {
+                        value_sats: 2_000_000 / request.outpoints.len() as u64,
+                        confirmations: 6,
+                        script_pubkey: script_pubkey.clone(),
+                        coinbase: false,
+                    }),
+                )
+            })
+            .collect(),
     }
+}
+
+/// A request for the same pool held as twenty notes; the first is
+/// [`test_outpoint`].
+fn note_request() -> PoolCollateralRequest {
+    let mut request = request();
+    request.outpoints = std::iter::once(test_outpoint())
+        .chain((2..21).map(|vout| PoolOutPointV1 {
+            txid: [42; 32],
+            vout,
+        }))
+        .collect();
+    request
 }
 
 fn verifier(
@@ -559,7 +580,7 @@ fn failed_active_pool_revalidation_persists_halt_and_blocks_reuse() {
 
 #[test]
 fn bitcoin_verifier_halt_is_seen_by_sequencer_when_they_share_the_database() {
-    let mut request = request();
+    let mut request = note_request();
     request.pool_id = PoolRegistrationV1::derive_pool_id(
         &request.chain_genesis_hash,
         &request.provider_key,

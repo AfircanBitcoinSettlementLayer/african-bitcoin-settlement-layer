@@ -340,6 +340,39 @@ impl SqliteOutpointRegistry {
             .map_err(|_| OutpointRegistryError::Database)
     }
 
+    /// Hand the named outputs of `from_pool` to `to_pool`, which holds the
+    /// same collateral after part of it moved. Outputs owned by another pool
+    /// are left alone. Returns how many moved.
+    pub fn transfer_outpoints(
+        &self,
+        genesis_hash: [u8; 32],
+        from_pool: [u8; 32],
+        to_pool: [u8; 32],
+        outpoints: &[PoolOutPointV1],
+    ) -> Result<usize, OutpointRegistryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| OutpointRegistryError::LockPoisoned)?;
+        let mut moved = 0;
+        for outpoint in outpoints {
+            moved += connection
+                .execute(
+                    "UPDATE collateral_outpoints SET pool_id = ?4
+                     WHERE genesis_hash = ?1 AND txid = ?2 AND vout = ?3 AND pool_id = ?5",
+                    params![
+                        genesis_hash.as_slice(),
+                        outpoint.txid.as_slice(),
+                        i64::from(outpoint.vout),
+                        to_pool.as_slice(),
+                        from_pool.as_slice()
+                    ],
+                )
+                .map_err(|_| OutpointRegistryError::Database)?;
+        }
+        Ok(moved)
+    }
+
     /// Release only named outputs owned by the specified pool. If any output
     /// is actually removed, invalidate its verification and permanently halt
     /// the pool until an explicit recovery/reauthorization flow exists.
@@ -790,6 +823,9 @@ fn is_constraint_violation(error: &rusqlite::Error) -> bool {
 pub struct VerifiedPoolCollateral {
     pub outpoint_set_commitment: [u8; 32],
     pub collateral_sats: u64,
+    /// The value of each output, in the order the request listed them.
+    /// Empty where the verifier does not report them.
+    pub note_values: Vec<u64>,
     pub tip_height: u32,
     pub lowest_confirmation_height: u32,
     pub tip_hash: [u8; 32],
@@ -868,5 +904,16 @@ pub trait BitcoinCollateralVerifier: Send + Sync {
         request: &PoolCollateralRequest,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
         self.verify_pool_collateral(request)
+    }
+
+    /// Verify the notes of a pool's successor, where the notes the spend did
+    /// not touch move from `predecessor_pool_id` to the successor. Checked
+    /// like [`Self::verify_successor_collateral`].
+    fn verify_note_successor_collateral(
+        &self,
+        request: &PoolCollateralRequest,
+        _predecessor_pool_id: [u8; 32],
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.verify_successor_collateral(request)
     }
 }

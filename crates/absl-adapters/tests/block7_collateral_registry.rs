@@ -85,6 +85,7 @@ fn releasing_verified_collateral_invalidates_report_and_halts_pool() {
     let pool = [2; 32];
     let coin = outpoint(7);
     let verified = VerifiedPoolCollateral {
+        note_values: Vec::new(),
         outpoint_set_commitment: PoolRegistrationV1::outpoint_set_commitment(&[coin]).unwrap(),
         collateral_sats: 50_000,
         tip_height: 100,

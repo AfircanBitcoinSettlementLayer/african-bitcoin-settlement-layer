@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 287 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 294 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -25,10 +25,12 @@ Neither means safe for real money.
 | Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. A refund is always the full amount; there is no partial refund. | Signet |
 | Public judge lists | Who can be drawn is fixed and published before the draw block exists, and anyone can repeat the draw. | Signet |
 | The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. | Signet, stage 1 (18 December 2026) |
-| Refunds | A decided refund waits a 144-block round, is signed by the provider and the key holders, broadcast by the daemon and closed after six confirmations. Refunds ready in the same round are paid by one transaction. | Signet; the combined payment in tests |
+| Notes | A pool is held as twenty equal notes. Each order gets its own, with room for its refund's fee at 100 sat/vB; an order the free notes cannot cover waits. | Signet, stage 1 (18 December 2026); notes running out in tests |
+| Refunds signed in advance | Before the payer is shown an invoice, the provider signs the order's refund at 2, 15 and 100 sat/vB, to the address the payer committed to. The key holders can only complete one of those: the exact amount, to that payer, from that order's notes. | Signet, stage 1 (18 December 2026) |
+| Refunds | A decided refund waits a 144-block round, then the cheapest refund signed in advance that covers the fee rate goes out; the key holders complete it, the daemon broadcasts it and closes the order after six confirmations. Refunds of one pool are paid one after another. | Signet, stage 1 (18 December 2026); several refunds in a row in tests |
 | Successor pools | What is left after a refund is registered as the pool. | Signet |
 | Short pools and the floor | After a refund the pool keeps taking orders with a smaller limit. Below half its stage size it takes no new orders, and still pays what it owes. | Short pool on Signet; the floor in tests |
-| Provider top-up | The provider may restore the pool to full size with its own coins, signed by it and the key holders. It is never forced. | Signet |
+| Provider top-up | The provider may bring a short note back to full, and replace notes refunds used up, with its own coins, signed by it and the key holders. It is never forced. | Signet, stage 1 (18 December 2026) |
 | Refund first | A refund always goes ahead of a top-up. No top-up can start or be broadcast while a decided refund waits. | Tests |
 | Collateral monitor | The daemon rechecks every pool on both nodes. A check that could not finish pauses the pool; a check that saw something wrong halts it. | Signet |
 | Operator command | `abslctl register-pool` opens a pool on the running daemon with no restart. | Signet |

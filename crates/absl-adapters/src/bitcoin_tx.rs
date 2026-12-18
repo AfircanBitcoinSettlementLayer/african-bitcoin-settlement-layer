@@ -227,6 +227,18 @@ pub fn script_spend_sighash(
     prevouts: &[TxOut],
     leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
 ) -> Option<[u8; 32]> {
+    script_spend_sighash_at(transaction, prevouts, leaf, 0)
+}
+
+/// The message to sign when `leaf` spends input `input_index` of a
+/// transaction. Each input of a transaction has its own.
+#[must_use]
+pub fn script_spend_sighash_at(
+    transaction: &Transaction,
+    prevouts: &[TxOut],
+    leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
+    input_index: usize,
+) -> Option<[u8; 32]> {
     use miniscript::bitcoin::{
         TapLeafHash, TapSighashType,
         hashes::Hash,
@@ -235,6 +247,7 @@ pub fn script_spend_sighash(
     };
     if transaction.input.is_empty()
         || transaction.input.len() != prevouts.len()
+        || input_index >= transaction.input.len()
         || leaf.script_hex.len() % 2 != 0
     {
         return None;
@@ -246,7 +259,7 @@ pub fn script_spend_sighash(
         TapLeafHash::from_script(&ScriptBuf::from_bytes(script), LeafVersion::TapScript);
     SighashCache::new(transaction)
         .taproot_script_spend_signature_hash(
-            0,
+            input_index,
             &Prevouts::All(prevouts),
             leaf_hash,
             TapSighashType::Default,

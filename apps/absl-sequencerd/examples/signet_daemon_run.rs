@@ -297,6 +297,18 @@ fn check(condition: bool, what: &str) -> Step<()> {
     }
 }
 
+/// A transaction in the format without witness data, which a wallet can
+/// read even when it has no inputs yet.
+fn legacy_bytes(transaction: &Transaction) -> Vec<u8> {
+    use miniscript::bitcoin::consensus::Encodable;
+    let mut bytes = Vec::new();
+    let _ = transaction.version.consensus_encode(&mut bytes);
+    let _ = transaction.input.consensus_encode(&mut bytes);
+    let _ = transaction.output.consensus_encode(&mut bytes);
+    let _ = transaction.lock_time.consensus_encode(&mut bytes);
+    bytes
+}
+
 fn step(number: u32, title: &str) {
     println!("\n[{number:>2}/19] {title}");
 }
@@ -314,8 +326,17 @@ fn sats(amount: u64) -> String {
     text
 }
 
+fn notes_text(number: usize) -> String {
+    if number == 1 {
+        "one note".to_owned()
+    } else {
+        format!("{} notes", count(number))
+    }
+}
+
 fn count(number: usize) -> &'static str {
     match number {
+        1 => "one",
         2 => "two",
         3 => "three",
         4 => "four",
@@ -640,7 +661,7 @@ fn run() -> Step<()> {
     step(
         2,
         &format!(
-            "Stage {stage}: fund the collateral, exactly {pool_text} sats to the pool's Taproot script"
+            "Stage {stage}: fund the collateral, {pool_text} sats as twenty notes to the pool's Taproot script"
         ),
     );
     let committee: Vec<String> = (1..=key_holders)
@@ -670,32 +691,58 @@ fn run() -> Step<()> {
     let collateral_script = ScriptBuf::from_bytes(decode_hex(&descriptors.c.script_pubkey_hex)?);
     let collateral_address = Address::from_script(&collateral_script, Network::Signet)
         .map_err(fail("collateral address"))?;
-    let funding_txid = chain.wallet.call(
+    // Twenty outputs of one twentieth each, to the same script. The wallet
+    // adds the inputs and the change.
+    let _ = &collateral_address;
+    let note_sats = pool_sats / 20;
+    let unfunded = Transaction {
+        version: miniscript::bitcoin::transaction::Version::TWO,
+        lock_time: miniscript::bitcoin::absolute::LockTime::ZERO,
+        input: Vec::new(),
+        output: (0..20)
+            .map(|_| miniscript::bitcoin::TxOut {
+                value: miniscript::bitcoin::Amount::from_sat(note_sats),
+                script_pubkey: collateral_script.clone(),
+            })
+            .collect(),
+    };
+    let funded: Value = serde_json::from_str(&chain.wallet.call(
         true,
-        &[
-            "sendtoaddress",
-            &collateral_address.to_string(),
-            &format!("{}.{:08}", pool_sats / 100_000_000, pool_sats % 100_000_000),
-        ],
+        &["fundrawtransaction", &hex(&legacy_bytes(&unfunded))],
+    )?)
+    .map_err(fail("funded transaction"))?;
+    let signed_funding: Value = serde_json::from_str(&chain.wallet.call(
+        true,
+        &["signrawtransactionwithwallet", field(&funded, "hex")?],
+    )?)
+    .map_err(fail("signed funding"))?;
+    let funding_txid = chain.wallet.call(
+        false,
+        &["sendrawtransaction", field(&signed_funding, "hex")?],
     )?;
     let funding: Transaction =
         deserialize(&chain.wallet.raw_transaction(&funding_txid)?).map_err(fail("funding tx"))?;
-    let funding_vout = funding
+    let funding_txid_bytes = Txid::from_str(&funding_txid)
+        .map_err(fail("funding txid"))?
+        .to_byte_array();
+    let outpoints: Vec<PoolOutPointV1> = funding
         .output
         .iter()
-        .position(|output| {
-            output.script_pubkey == collateral_script && output.value.to_sat() == pool_sats
+        .enumerate()
+        .filter(|(_, output)| {
+            output.script_pubkey == collateral_script && output.value.to_sat() == note_sats
         })
-        .ok_or("the funding transaction has no collateral output of the stage's size")?;
-    println!("        funding transaction: {funding_txid}:{funding_vout}");
+        .map(|(vout, _)| PoolOutPointV1 {
+            txid: funding_txid_bytes,
+            vout: vout as u32,
+        })
+        .collect();
+    if outpoints.len() != 20 {
+        return Err("the funding transaction does not hold twenty notes".to_owned());
+    }
+    println!("        funding transaction: {funding_txid}, twenty notes of {note_sats} sats");
     chain.mine(REFUND_CONFIRMATIONS)?;
     check(true, "the funding transaction is six blocks deep")?;
-    let outpoints = vec![PoolOutPointV1 {
-        txid: Txid::from_str(&funding_txid)
-            .map_err(fail("funding txid"))?
-            .to_byte_array(),
-        vout: u32::try_from(funding_vout).map_err(fail("funding vout"))?,
-    }];
     let request = PoolCollateralRequest {
         chain_genesis_hash: chain_id,
         pool_id: PoolRegistrationV1::derive_pool_id(
@@ -913,7 +960,10 @@ fn run() -> Step<()> {
             "backup_key": hex(&profile.backup_key),
             "committee_keys": profile.committee_keys.iter().map(|key| hex(key)).collect::<Vec<_>>(),
         },
-        "outpoints": [{"txid": hex(&outpoints[0].txid), "vout": outpoints[0].vout}],
+        "outpoints": outpoints
+            .iter()
+            .map(|outpoint| json!({"txid": hex(&outpoint.txid), "vout": outpoint.vout}))
+            .collect::<Vec<_>>(),
         "committee_seats": seat_hex,
     });
     let entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool.json"));
@@ -1227,6 +1277,101 @@ fn run() -> Step<()> {
         }))
     };
     let package_with = |invoice_bolt11: String| package_on(invoice_bolt11, &offer);
+    // Until the provider has signed the order's refund in advance, even a
+    // correct package is refused: the payer is shown no invoice to pay.
+    let (unsigned_refund, refused) = api.request(
+        "POST",
+        &format!("{order_path}/package"),
+        None,
+        Some(&package_with(invoice(order_sats)?)?),
+    )?;
+    check(
+        unsigned_refund == 409
+            && refused["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("in advance")),
+        "a package is refused until the provider has signed the order's refund in advance",
+    )?;
+    // The order was given its own notes, enough for its amount and its
+    // refund's fee at the ceiling rate.
+    let (_, order_notes) = api.get(&format!("{order_path}/notes"))?;
+    let note_count = order_notes["notes"].as_array().map_or(0, Vec::len);
+    check(
+        note_count >= 1
+            && order_notes["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().all(|note| note["value_sats"] == note_sats)),
+        &format!(
+            "the order was given {} of its own, with room for its refund's fee at 100 sat/vB",
+            notes_text(note_count)
+        ),
+    )?;
+    // The payer gives the provider its refund address privately; the
+    // provider's software asks for the three refunds and signs each input.
+    let presign_body = json!({
+        "intent_hex": intent_hex,
+        "salt_hex": hex(&refund_salt),
+        "script_pubkey_hex": hex(refund_script.as_bytes()),
+    });
+    let levels = api.post(
+        &format!("{order_path}/refund-presign/levels"),
+        &presign_body,
+        200,
+    )?;
+    let levels = levels["levels"].as_array().ok_or("no fee levels")?.clone();
+    let provider_signatures: Vec<Vec<String>> = levels
+        .iter()
+        .map(|level| -> Step<Vec<String>> {
+            level["sighashes"]
+                .as_array()
+                .ok_or("no sighashes")?
+                .iter()
+                .map(|sighash| -> Step<String> {
+                    let digest: [u8; 32] = decode_hex(sighash.as_str().ok_or("sighash")?)?
+                        .try_into()
+                        .map_err(|_| "a sighash is not 32 bytes".to_owned())?;
+                    Ok(hex(&secp
+                        .sign_schnorr_no_aux_rand(
+                            &secp256k1::Message::from_digest(digest),
+                            &Keypair::from_secret_key(&secp, &keys.secret("provider")),
+                        )
+                        .serialize()))
+                })
+                .collect()
+        })
+        .collect::<Step<_>>()?;
+    // A signature by anyone but the provider is refused.
+    let mut forged = provider_signatures.clone();
+    forged[0][0] = hex(&secp
+        .sign_schnorr_no_aux_rand(
+            &secp256k1::Message::from_digest([7; 32]),
+            &Keypair::from_secret_key(&secp, &keys.secret("provider")),
+        )
+        .serialize());
+    let mut forged_body = presign_body.clone();
+    forged_body["signatures_hex"] = json!(forged);
+    let (forged_status, _) = api.request(
+        "POST",
+        &format!("{order_path}/refund-presign"),
+        None,
+        Some(&forged_body),
+    )?;
+    let mut signed_body = presign_body.clone();
+    signed_body["signatures_hex"] = json!(provider_signatures);
+    let presigned = api.post(&format!("{order_path}/refund-presign"), &signed_body, 201)?;
+    let feerates: Vec<u64> = presigned["presigned"]
+        .as_array()
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| level["feerate"].as_u64())
+                .collect()
+        })
+        .unwrap_or_default();
+    check(
+        forged_status == 422 && feerates == vec![2, 15, 100] && levels.len() == 3,
+        "the provider signed the order's refund in advance at 2, 15 and 100 sat/vB; a wrong signature is refused",
+    )?;
     // The provider never listed tigopesa-tz: an offer on it is refused, even
     // with a correct invoice.
     let (unlisted_rail, _) = api.request(
@@ -1731,9 +1876,11 @@ fn run() -> Step<()> {
     step(
         11,
         &format!(
-            "The payer reveals its address; the daemon waits {REFUND_ROUND_BLOCKS} blocks and builds the refund"
+            "The daemon waits {REFUND_ROUND_BLOCKS} blocks and puts out the refund the provider signed in advance"
         ),
     );
+    // The refund address came with the refund the provider signed in
+    // advance; naming it again changes nothing.
     api.post(
         &format!("{order_path}/refund-destination"),
         &json!({
@@ -1752,8 +1899,11 @@ fn run() -> Step<()> {
     )?;
     println!("        mining {REFUND_ROUND_BLOCKS} blocks, a few minutes...");
     chain.mine(REFUND_ROUND_BLOCKS)?;
+    // The daemon may have seen the refund ready a few blocks into the
+    // mining: checking twenty notes on both nodes takes a moment while
+    // blocks arrive. A block at a time until its round is over.
     let mut signing = None;
-    for _ in 0..4 {
+    for _ in 0..16 {
         signing = api.wait_for(
             &format!("{order_path}/refund"),
             3 * DAEMON_TICK_SECONDS,
@@ -1775,10 +1925,17 @@ fn run() -> Step<()> {
         "        refund {} sats, miner fee {miner_fee} sats, {} signatures needed",
         signing["refund_sats"], signing["signatures_needed"]
     );
+    let refund_unsigned: Transaction =
+        deserialize(&decode_hex(field(&signing, "raw_transaction_hex")?)?)
+            .map_err(fail("refund transaction"))?;
     check(
-        signing["refund_sats"] == order_sats && signing["signatures_needed"] == threshold,
+        signing["refund_sats"] == order_sats
+            && signing["signatures_needed"] == threshold
+            && signing["provider_signed"] == true
+            && refund_unsigned.input.len() == note_count,
         &format!(
-            "the daemon built a refund of the full amount that needs {} of the {} keys",
+            "the daemon put out the refund signed in advance: the full amount, from the order's {}, with the provider's signature already on it; it needs {} of the {} key holders",
+            notes_text(note_count),
             count(threshold),
             count(key_holders)
         ),
@@ -1808,37 +1965,52 @@ fn run() -> Step<()> {
             count(threshold)
         ),
     );
-    let sighash: [u8; 32] = decode_hex(field(&signing, "sighash")?)?
-        .try_into()
-        .map_err(|_| "the sighash is not 32 bytes".to_owned())?;
+    let sighashes: Vec<[u8; 32]> = signing["sighashes"]
+        .as_array()
+        .ok_or("no sighashes")?
+        .iter()
+        .map(|sighash| -> Step<[u8; 32]> {
+            decode_hex(sighash.as_str().ok_or("sighash")?)?
+                .try_into()
+                .map_err(|_| "a sighash is not 32 bytes".to_owned())
+        })
+        .collect::<Step<_>>()?;
+    // A key holder signs every input: one per note the refund spends.
     let sign_refund_as = |label: &str| -> Step<Value> {
-        let signature = secp
-            .sign_schnorr_no_aux_rand(
-                &secp256k1::Message::from_digest(sighash),
-                &Keypair::from_secret_key(&secp, &keys.secret(label)),
-            )
-            .serialize();
+        let signatures: Vec<String> = sighashes
+            .iter()
+            .map(|sighash| {
+                hex(&secp
+                    .sign_schnorr_no_aux_rand(
+                        &secp256k1::Message::from_digest(*sighash),
+                        &Keypair::from_secret_key(&secp, &keys.secret(label)),
+                    )
+                    .serialize())
+            })
+            .collect();
         api.post(
             &format!("{order_path}/refund/signatures"),
             &json!({
                 "committee_key_hex": hex(&keys.public(label)),
-                "signature_hex": hex(&signature),
+                "signatures_hex": signatures,
             }),
             202,
         )
     };
-    // Every key holder signs: without the provider that moves nothing.
-    let mut holders_only = Value::Null;
-    for label in &committee {
-        holders_only = sign_refund_as(label)?;
+    // One key holder short of the threshold completes nothing.
+    let mut short_of = Value::Null;
+    for label in &committee[..threshold - 1] {
+        short_of = sign_refund_as(label)?;
     }
     check(
-        holders_only["complete"] == false
-            && holders_only["provider_signed"] == false
-            && holders_only["signed_transaction_hex"].is_null(),
-        "all the key holders together cannot complete the refund: the pool's lock needs the provider too",
+        short_of["complete"] == false && short_of["signed_transaction_hex"].is_null(),
+        &format!(
+            "the provider and {} key holder{} are not enough",
+            count(threshold - 1),
+            if threshold == 2 { "" } else { "s" }
+        ),
     )?;
-    let complete = sign_refund_as("provider")?;
+    let complete = sign_refund_as(&committee[threshold - 1])?;
     let refund_txid_shown = field(&complete, "txid")?.to_owned();
     println!("        refund transaction: {refund_txid_shown}");
     check(
@@ -1846,7 +2018,7 @@ fn run() -> Step<()> {
             && complete["provider_signed"] == true
             && complete["signed_transaction_hex"].is_string(),
         &format!(
-            "the provider's signature and {} of the key holders' complete the transaction",
+            "the provider's signatures from the start and {} of the key holders' complete the transaction",
             count(threshold)
         ),
     )?;
@@ -1864,9 +2036,16 @@ fn run() -> Step<()> {
             daemon.log_tail()
         )
     })?;
+    let refund_note = PoolOutPointV1 {
+        txid: refund_unsigned.input[0]
+            .previous_output
+            .txid
+            .to_byte_array(),
+        vout: refund_unsigned.input[0].previous_output.vout,
+    };
     let in_both = chain.settle(|| {
-        let first = node1.get_spending_transaction(outpoints[0]).ok()??;
-        let second = node2.get_spending_transaction(outpoints[0]).ok()??;
+        let first = node1.get_spending_transaction(refund_note).ok()??;
+        let second = node2.get_spending_transaction(refund_note).ok()??;
         (first.txid == refund_txid && second.txid == refund_txid).then_some(())
     });
     check(
@@ -2193,9 +2372,10 @@ fn run() -> Step<()> {
             daemon.log_tail()
         )
     })?;
+    // The refund's last output: the short note the top-up brings back.
     let short_outpoint = PoolOutPointV1 {
         txid: refund_txid,
-        vout: 1,
+        vout: u32::try_from(refund_unsigned.output.len() - 1).map_err(fail("vout"))?,
     };
     let in_both = chain.settle(|| {
         let first = node1.get_spending_transaction(short_outpoint).ok()??;
@@ -2238,17 +2418,40 @@ fn run() -> Step<()> {
         full["collateral_sats"] == pool_sats && full["below_stage_size"] == false,
         &format!("the pool holds exactly {pool_text} sats again"),
     )?;
+    let new_notes = {
+        let top_up_tx: Transaction = deserialize(
+            &node1
+                .get_spending_transaction(short_outpoint)
+                .map_err(fail("top-up"))?
+                .ok_or("the top-up is not in the chain")?
+                .raw_transaction,
+        )
+        .map_err(fail("top-up transaction"))?;
+        top_up_tx
+            .output
+            .iter()
+            .filter(|output| output.script_pubkey == collateral_script)
+            .count()
+    };
     for (name, node) in [("node 1", &node1), ("node 2", &node2)] {
-        let output = node
-            .get_txout(PoolOutPointV1 {
-                txid: top_up_txid,
-                vout: 0,
-            })
-            .map_err(fail("topped-up collateral"))?
-            .ok_or("the topped-up collateral is not in the chain")?;
+        let mut all_full = true;
+        for vout in 0..new_notes {
+            let output = node
+                .get_txout(PoolOutPointV1 {
+                    txid: top_up_txid,
+                    vout: vout as u32,
+                })
+                .map_err(fail("topped-up note"))?
+                .ok_or("a topped-up note is not in the chain")?;
+            all_full &= output.value_sats == note_sats
+                && output.script_pubkey == collateral_script.as_bytes();
+        }
         check(
-            output.value_sats == pool_sats && output.script_pubkey == collateral_script.as_bytes(),
-            &format!("{name}: {pool_text} sats sit at the pool's collateral script"),
+            all_full && new_notes >= 1,
+            &format!(
+                "{name}: the top-up made {} at the pool's script, each a full {note_sats} sats; the pool holds twenty notes again",
+                notes_text(new_notes)
+            ),
         )?;
     }
     let full_limit = full["aggregate_cap_sats"]

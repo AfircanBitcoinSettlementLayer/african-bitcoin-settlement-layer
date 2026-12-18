@@ -10,5 +10,6 @@ pub mod case_service;
 pub mod case_store;
 pub mod clock;
 pub mod lightning;
+pub mod note_refund;
 pub mod sequencer;
 pub mod storage;

@@ -757,7 +757,46 @@ fn successor_request(
     txid: [u8; 32],
     vout: u32,
 ) -> Option<PoolCollateralRequest> {
-    let outpoints = vec![PoolOutPointV1 { txid, vout }];
+    request_with_outpoints(predecessor, vec![PoolOutPointV1 { txid, vout }])
+}
+
+/// The description of a note-held pool's successor after `spend`: every note
+/// the spend left, and every output it made at the pool's script.
+fn note_successor_request(
+    predecessor: &PoolCollateralRequest,
+    spend: &[u8],
+    pool_script: &[u8],
+) -> Option<PoolCollateralRequest> {
+    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+    let spend: Transaction = deserialize(spend).ok()?;
+    let txid = spend.compute_txid().to_byte_array();
+    let mut outpoints: Vec<PoolOutPointV1> = predecessor
+        .outpoints
+        .iter()
+        .filter(|point| {
+            !spend.input.iter().any(|input| {
+                input.previous_output.txid.to_byte_array() == point.txid
+                    && input.previous_output.vout == point.vout
+            })
+        })
+        .copied()
+        .collect();
+    for (vout, output) in spend.output.iter().enumerate() {
+        if output.script_pubkey.as_bytes() == pool_script {
+            outpoints.push(PoolOutPointV1 {
+                txid,
+                vout: u32::try_from(vout).ok()?,
+            });
+        }
+    }
+    request_with_outpoints(predecessor, outpoints)
+}
+
+/// The same pool description over another set of outputs.
+fn request_with_outpoints(
+    predecessor: &PoolCollateralRequest,
+    outpoints: Vec<PoolOutPointV1>,
+) -> Option<PoolCollateralRequest> {
     let commitment = PoolRegistrationV1::outpoint_set_commitment(&outpoints).ok()?;
     Some(PoolCollateralRequest {
         pool_id: PoolRegistrationV1::derive_pool_id(
@@ -788,11 +827,29 @@ fn with_recorded_successors(
             .iter()
             .find(|request| request.pool_id == succession.predecessor_pool_id)
             .and_then(|predecessor| {
-                successor_request(
-                    predecessor,
-                    succession.spending_txid,
-                    succession.successor_vout,
-                )
+                // A note-held pool's successor holds the notes on record.
+                match store.pool_notes(succession.successor_pool_id) {
+                    Ok(Some(notes)) => {
+                        use miniscript::bitcoin::hashes::Hash;
+                        request_with_outpoints(
+                            predecessor,
+                            notes
+                                .notes
+                                .iter()
+                                .map(|note| PoolOutPointV1 {
+                                    txid: note.outpoint.txid.to_byte_array(),
+                                    vout: note.outpoint.vout,
+                                })
+                                .collect(),
+                        )
+                        .filter(|request| request.pool_id == succession.successor_pool_id)
+                    }
+                    _ => successor_request(
+                        predecessor,
+                        succession.spending_txid,
+                        succession.successor_vout,
+                    ),
+                }
             });
         if let Some(successor) = successor {
             requests.push(successor);
@@ -861,7 +918,7 @@ fn advance_successions(
     let now = unix_time();
     let mut added = Vec::new();
     for request in requests {
-        if request.state != CollateralState::C || request.outpoints.len() != 1 {
+        if request.state != CollateralState::C {
             continue;
         }
         // Only the pool that holds the collateral now can be succeeded.
@@ -881,6 +938,52 @@ fn advance_successions(
         let Ok(Some(status)) = store.pool_status(request.pool_id, now) else {
             continue;
         };
+        // A pool held as notes: the successor keeps the notes the spend left
+        // and gains every output it made at the pool's script.
+        if let Ok(Some(notes)) = store.pool_notes(request.pool_id) {
+            let Some(successor) = note_successor_request(
+                request,
+                &observation.spender.raw_transaction,
+                &notes.script_pubkey,
+            ) else {
+                continue;
+            };
+            for reason in [SuccessionReason::RefundPaid, SuccessionReason::TopUp] {
+                match store.register_successor_pool(
+                    request.pool_id,
+                    &successor,
+                    &observation.spender.raw_transaction,
+                    reason,
+                    status.fee_reserve_sats,
+                    now,
+                    verifier,
+                    signing_key,
+                ) {
+                    Ok(_) => {
+                        eprintln!(
+                            "pool {} succeeded by pool {} after a {}",
+                            encode_hex(&request.pool_id),
+                            encode_hex(&successor.pool_id),
+                            match reason {
+                                SuccessionReason::RefundPaid => "paid refund",
+                                SuccessionReason::TopUp => "top-up",
+                            }
+                        );
+                        added.push(successor);
+                        break;
+                    }
+                    Err(SequencerStoreError::InvalidSuccession) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "successor of pool {} not registered: {error}",
+                            encode_hex(&request.pool_id)
+                        );
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         // A paid refund leaves the collateral in its last output; a top-up
         // puts it in its first.
         let last_vout = observation
@@ -1184,6 +1287,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/payment-proof",
             get(order_payment_proof).post(submit_payment_proof),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/notes",
+            get(order_notes),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/refund-presign/levels",
+            post(refund_presign_levels),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/refund-presign",
+            post(submit_refund_presign),
         )
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/evidence",
@@ -1799,7 +1914,8 @@ async fn submit_top_up_signature(
 ) -> Result<impl IntoResponse, ApiError> {
     let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
     let committee_key = decode_fixed::<32>(&body.committee_key_hex).map_err(|()| bad_request())?;
-    let signature = decode_fixed::<64>(&body.signature_hex).map_err(|()| bad_request())?;
+    let signature = decode_fixed::<64>(body.signature_hex.as_deref().ok_or_else(bad_request)?)
+        .map_err(|()| bad_request())?;
     let top_up = state
         .store
         .submit_top_up_signature(pool_id, committee_key, signature)
@@ -1919,6 +2035,131 @@ async fn submit_payment_proof(
         .record_payment_preimage(pool_id, order_id, preimage, unix_time())
         .map_err(map_store_error)?;
     Ok((StatusCode::CREATED, Json(payment_proof_json(&proof))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresignBody {
+    /// The payer's signed order intent, with the refund commitment.
+    intent_hex: String,
+    salt_hex: String,
+    script_pubkey_hex: String,
+    /// For the signed refunds: `signatures_hex[level][input]`, the provider's
+    /// signature on each input of each of the three refunds, cheapest first.
+    #[serde(default)]
+    signatures_hex: Option<Vec<Vec<String>>>,
+}
+
+fn presign_inputs(
+    pool_id: [u8; 32],
+    order_id: [u8; 32],
+    body: &PresignBody,
+) -> Result<(SignedOrderIntentV1, [u8; 32], Vec<u8>), ApiError> {
+    let intent =
+        SignedOrderIntentV1::decode(&decode_hex(&body.intent_hex).map_err(|_| bad_request())?)
+            .map_err(|_| bad_request())?;
+    if intent.intent.pool_id != pool_id || intent.intent.order_id != order_id {
+        return Err(bad_request());
+    }
+    let salt = decode_fixed::<32>(&body.salt_hex).map_err(|_| bad_request())?;
+    let script = decode_hex(&body.script_pubkey_hex).map_err(|_| bad_request())?;
+    Ok((intent, salt, script))
+}
+
+/// Public: the notes an order was given, and the fee levels at which its
+/// refund has been signed in advance. Neither shows where a refund would go.
+async fn order_notes(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    use miniscript::bitcoin::hashes::Hash;
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let notes = state
+        .store
+        .order_notes(pool_id, order_id)
+        .map_err(map_store_error)?;
+    if notes.is_empty() {
+        return Err(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "this order was given no notes",
+        });
+    }
+    let presigned = state
+        .store
+        .presigned_refunds(pool_id, order_id)
+        .map_err(map_store_error)?;
+    Ok(Json(json!({
+        "notes": notes.iter().map(|note| json!({
+            "txid": encode_hex(&note.outpoint.txid.to_byte_array().iter().rev().copied().collect::<Vec<_>>()),
+            "vout": note.outpoint.vout,
+            "value_sats": note.value_sats,
+        })).collect::<Vec<_>>(),
+        "presigned_feerates": presigned.iter().map(|level| level.feerate).collect::<Vec<_>>(),
+    })))
+}
+
+/// The order's refund at the three fee levels, unsigned, for the provider
+/// to check and sign. The payer's refund script must open the commitment in
+/// the signed intent.
+async fn refund_presign_levels(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<PresignBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let (intent, salt, script) = presign_inputs(pool_id, order_id, &body)?;
+    let levels = state
+        .store
+        .refunds_to_presign(&intent, salt, &script)
+        .map_err(map_store_error)?;
+    Ok(Json(json!({
+        "levels": levels.iter().map(|level| json!({
+            "feerate": level.feerate,
+            "fee_sats": level.fee_sats,
+            "raw_transaction_hex": encode_hex(&absl_adapters::note_refund::serialize_transaction(&level.transaction)),
+            "sighashes": level.sighashes.iter().map(|sighash| encode_hex(sighash)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// The provider hands in the order's refund signed in advance at the three
+/// fee levels. Its signatures are the proof.
+async fn submit_refund_presign(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<PresignBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let (intent, salt, script) = presign_inputs(pool_id, order_id, &body)?;
+    let signatures: Vec<Vec<[u8; 64]>> = body
+        .signatures_hex
+        .as_ref()
+        .ok_or_else(bad_request)?
+        .iter()
+        .map(|level| {
+            level
+                .iter()
+                .map(|signature| decode_fixed::<64>(signature).map_err(|_| bad_request()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<_, _>>()?;
+    let stored = state
+        .store
+        .presign_refunds(&intent, salt, &script, &signatures)
+        .map_err(map_store_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "presigned": stored.iter().map(|level| json!({
+                "feerate": level.feerate,
+                "fee_sats": level.fee_sats,
+                "txid": encode_hex(&level.txid.iter().rev().copied().collect::<Vec<_>>()),
+            })).collect::<Vec<_>>(),
+        })),
+    ))
 }
 
 fn evidence_filing_json(filing: &EvidenceFiling) -> Result<serde_json::Value, ApiError> {
@@ -2193,6 +2434,7 @@ fn refund_signing_json(signing: &RefundSigning) -> serde_json::Value {
     json!({
         "raw_transaction_hex": encode_hex(&signing.raw_transaction),
         "sighash": encode_hex(&signing.sighash),
+        "sighashes": signing.sighashes.iter().map(|sighash| encode_hex(sighash)).collect::<Vec<_>>(),
         "refund_sats": signing.refund_sats,
         "miner_fee_sats": signing.miner_fee_sats,
         "signatures_needed": signing.signatures_needed,
@@ -2235,7 +2477,13 @@ async fn order_refund(
 #[serde(deny_unknown_fields)]
 struct RefundSignatureBody {
     committee_key_hex: String,
-    signature_hex: String,
+    /// The signature on a refund with one input.
+    #[serde(default)]
+    signature_hex: Option<String>,
+    /// One signature per input, in input order, for a refund that spends
+    /// several notes.
+    #[serde(default)]
+    signatures_hex: Option<Vec<String>>,
 }
 
 /// A key holder submits its committee key's signature on the refund
@@ -2248,10 +2496,17 @@ async fn submit_refund_signature(
     let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
     let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
     let committee_key = decode_fixed::<32>(&body.committee_key_hex).map_err(|_| bad_request())?;
-    let signature = decode_fixed::<64>(&body.signature_hex).map_err(|_| bad_request())?;
+    let signatures: Vec<[u8; 64]> = match (&body.signature_hex, &body.signatures_hex) {
+        (Some(one), None) => vec![decode_fixed::<64>(one).map_err(|_| bad_request())?],
+        (None, Some(many)) if !many.is_empty() => many
+            .iter()
+            .map(|signature| decode_fixed::<64>(signature).map_err(|_| bad_request()))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(bad_request()),
+    };
     let signing = state
         .store
-        .submit_refund_signature(pool_id, order_id, committee_key, signature)
+        .submit_refund_signatures(pool_id, order_id, committee_key, &signatures)
         .map_err(map_store_error)?;
     Ok((StatusCode::ACCEPTED, Json(refund_signing_json(&signing))))
 }
@@ -2937,6 +3192,24 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::StaleProviderRails => ApiError {
             code: StatusCode::CONFLICT,
             message: "a newer rails list is already held for this provider",
+        },
+        SequencerStoreError::CollateralNotInNotes => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the pool must open as twenty equal notes, one twentieth of its collateral each",
+        },
+        SequencerStoreError::OrderHasNoNotes | SequencerStoreError::PoolNotHeldAsNotes => {
+            ApiError {
+                code: StatusCode::CONFLICT,
+                message: "this order holds no notes of a pool held as notes",
+            }
+        }
+        SequencerStoreError::InvalidPresignedRefund => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the refunds signed in advance need every fee level and every input, each signed by the provider",
+        },
+        SequencerStoreError::RefundNotPresigned => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the provider has not signed this order's refund in advance",
         },
         SequencerStoreError::InvalidEvidence => ApiError {
             code: StatusCode::UNPROCESSABLE_ENTITY,

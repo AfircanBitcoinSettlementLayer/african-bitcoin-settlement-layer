@@ -111,6 +111,23 @@ impl SqliteSequencerStore {
         if pool_succession(&transaction, pool_id)?.is_some() {
             return Err(SequencerStoreError::PoolRetired);
         }
+        // A pool held as notes tops up one short note back to full size.
+        if let Some(pool) = super::notes::pool_notes(&transaction, pool_id)? {
+            let opened = open_note_top_up(
+                &transaction,
+                pool_id,
+                registration.collateral_sats,
+                &pool,
+                &self.sequencer_key,
+                funding,
+                change_script_pubkey,
+                miner_fee_sats,
+                minimum_output_sats,
+                now,
+            )?;
+            transaction.commit()?;
+            return Ok(opened);
+        }
         let profile = request
             .key_profile
             .clone()
@@ -467,6 +484,124 @@ pub(super) fn refund_must_wait_for_top_up(
         params![open.txid.as_slice()],
     )?;
     Ok(false)
+}
+
+/// Put a top-up of a note-held pool out for signing: its smallest short
+/// note that no live order holds, back to a full note, with the provider's
+/// outputs paying the difference and the fee.
+#[allow(clippy::too_many_arguments)]
+fn open_note_top_up(
+    transaction: &Connection,
+    pool_id: PoolId,
+    collateral_sats: u64,
+    pool: &super::notes::PoolNotes,
+    sequencer_key: &[u8; 32],
+    funding: &[TopUpFunding],
+    change_script_pubkey: Option<Vec<u8>>,
+    miner_fee_sats: u64,
+    minimum_output_sats: u64,
+    now: u64,
+) -> Result<TopUpSigning, SequencerStoreError> {
+    use crate::note_refund::{ProviderInput, build_note_top_up};
+    // A refund goes first: one move of the pool's collateral at a time.
+    if refund_waits_on(transaction, pool_id)?
+        || super::notes::unpaid_refund_on(transaction, pool_id)?
+    {
+        return Err(SequencerStoreError::TopUpWaitsForRefund);
+    }
+    if open_top_up_row(transaction, pool_id)?.is_some() {
+        return Err(SequencerStoreError::TopUpAlreadyOpen);
+    }
+    if funding.is_empty()
+        || funding
+            .iter()
+            .any(|input| !ScriptBuf::from_bytes(input.script_pubkey.clone()).is_witness_program())
+    {
+        return Err(SequencerStoreError::TopUpTransaction(
+            StageUpError::InvalidRequest,
+        ));
+    }
+    let free = super::notes::free_notes(transaction, pool, sequencer_key)?;
+    let note = free
+        .iter()
+        .filter(|note| note.value_sats < pool.full_note_sats)
+        .min_by_key(|note| (note.value_sats, note.outpoint))
+        .copied()
+        .ok_or(SequencerStoreError::TopUpTransaction(
+            StageUpError::NothingAdded,
+        ))?;
+    let outpoint = |point: &PoolOutPointV1| OutPoint {
+        txid: Txid::from_byte_array(point.txid),
+        vout: point.vout,
+    };
+    let collateral_script = ScriptBuf::from_bytes(pool.script_pubkey.clone());
+    // New full notes for those the pool lost to refunds, so that it holds
+    // twenty again.
+    let extra = absl_engine::committee::NOTES_PER_POOL.saturating_sub(pool.notes.len());
+    let unsigned = build_note_top_up(
+        note,
+        extra,
+        &funding
+            .iter()
+            .map(|input| ProviderInput {
+                outpoint: outpoint(&input.outpoint),
+                value_sats: input.value_sats,
+            })
+            .collect::<Vec<_>>(),
+        pool.full_note_sats,
+        &collateral_script,
+        change_script_pubkey.map(ScriptBuf::from_bytes).as_ref(),
+        miner_fee_sats,
+        minimum_output_sats,
+    )
+    .map_err(|_| SequencerStoreError::TopUpTransaction(StageUpError::InsufficientFunds))?;
+    let prevouts: Vec<TxOut> = unsigned
+        .input
+        .iter()
+        .map(|input| {
+            if input.previous_output == note.outpoint {
+                return Some(TxOut {
+                    value: Amount::from_sat(note.value_sats),
+                    script_pubkey: collateral_script.clone(),
+                });
+            }
+            funding
+                .iter()
+                .find(|candidate| outpoint(&candidate.outpoint) == input.previous_output)
+                .map(|found| TxOut {
+                    value: Amount::from_sat(found.value_sats),
+                    script_pubkey: ScriptBuf::from_bytes(found.script_pubkey.clone()),
+                })
+        })
+        .collect::<Option<_>>()
+        .ok_or(SequencerStoreError::CollateralRequestMismatch)?;
+    let sighash = script_spend_sighash(&unsigned, &prevouts, &pool.leaf)
+        .ok_or(SequencerStoreError::CollateralRequestMismatch)?;
+    let deadline = now
+        .checked_add(TOP_UP_SIGNING_WINDOW_SECONDS)
+        .ok_or(SequencerStoreError::IntegerRange)?;
+    let new_collateral_sats = (collateral_sats - note.value_sats)
+        .checked_add(pool.full_note_sats * (1 + extra as u64))
+        .ok_or(SequencerStoreError::IntegerRange)?;
+    transaction.execute(
+        "INSERT INTO sequencer_top_ups(txid, pool_id, raw_transaction, sighash, leaf_script_hex, control_block_hex, collateral_sats, new_collateral_sats, miner_fee_sats, provider_inputs, signatures_needed, opened_at, deadline) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            unsigned.compute_txid().to_byte_array().as_slice(),
+            pool_id.as_slice(),
+            serialize(&unsigned).as_slice(),
+            sighash.as_slice(),
+            pool.leaf.script_hex.as_str(),
+            pool.leaf.control_block_hex.as_str(),
+            to_i64(collateral_sats)?,
+            to_i64(new_collateral_sats)?,
+            to_i64(miner_fee_sats)?,
+            funding.len() as i64,
+            pool.threshold as i64,
+            to_i64(now)?,
+            to_i64(deadline)?
+        ],
+    )?;
+    latest_top_up(transaction, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)
 }
 
 /// The pool's top-up that is still in progress, if any.
