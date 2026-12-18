@@ -899,9 +899,14 @@ pub struct RefundSigning {
     pub signatures_needed: usize,
     pub opened_at: u64,
     pub deadline: u64,
-    /// Committee keys that have signed, with their signatures.
+    /// Keys that have signed, with their signatures: key holders' committee
+    /// keys, and the provider's key once it has signed.
     pub signatures: Vec<([u8; 32], [u8; 64])>,
-    /// True once `signatures_needed` valid signatures are held.
+    /// True once the pool's provider has signed. The pool cannot be spent
+    /// without it.
+    pub provider_signed: bool,
+    /// True once the provider and `signatures_needed` key holders have
+    /// signed.
     pub complete: bool,
     /// Once complete: the refund transaction with its witness attached,
     /// consensus-serialized and ready to broadcast.
@@ -2091,7 +2096,12 @@ impl SqliteSequencerStore {
                 |row| row.get(0),
             )
             .optional()?;
-        let operator = operator.ok_or(SequencerStoreError::InvalidRefundSignature)?;
+        // The pool's provider signs the refund as well: the pool cannot be
+        // spent by the key holders alone.
+        let provider = pool_provider_key(&transaction, pool_id)?;
+        if operator.is_none() && committee_key != provider {
+            return Err(SequencerStoreError::InvalidRefundSignature);
+        }
         let valid = XOnlyPublicKey::from_slice(&committee_key)
             .ok()
             .zip(secp256k1::schnorr::Signature::from_slice(&signature).ok())
@@ -2116,11 +2126,17 @@ impl SqliteSequencerStore {
             ],
         )?;
         let held: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM sequencer_refund_tx_signatures WHERE txid=?1",
-            params![signing.txid.as_slice()],
+            "SELECT COUNT(*) FROM sequencer_refund_tx_signatures WHERE txid=?1 AND committee_key<>?2",
+            params![signing.txid.as_slice(), provider.as_slice()],
             |row| row.get(0),
         )?;
-        let complete = usize::try_from(held).unwrap_or(0) >= signing.signatures_needed;
+        let provider_signed: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sequencer_refund_tx_signatures WHERE txid=?1 AND committee_key=?2)",
+            params![signing.txid.as_slice(), provider.as_slice()],
+            |row| row.get(0),
+        )?;
+        let complete =
+            provider_signed && usize::try_from(held).unwrap_or(0) >= signing.signatures_needed;
         if complete {
             transaction.execute(
                 "UPDATE sequencer_refund_signing SET complete=1 WHERE txid=?1",
@@ -2130,6 +2146,15 @@ impl SqliteSequencerStore {
         // This key holder is no longer held for any order in the transaction;
         // once it is fully signed, nobody is.
         for (batch_pool, batch_order) in &signing.batch_orders {
+            let Some(operator) = operator.as_ref() else {
+                if complete {
+                    transaction.execute(
+                        "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2",
+                        params![batch_pool.as_slice(), batch_order.as_slice()],
+                    )?;
+                }
+                continue;
+            };
             if complete {
                 transaction.execute(
                     "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2",
@@ -4672,7 +4697,22 @@ fn refund_signing(
             ))
         })
         .collect::<Result<Vec<_>, SequencerStoreError>>()?;
+    let provider = pool_provider_key(connection, pool_id)?;
+    let provider_signed = signatures.iter().any(|(key, _)| *key == provider);
     let signed_transaction = if complete != 0 {
+        // The provider's signature and exactly the threshold of key holders.
+        let needed_holders = usize::try_from(needed).unwrap_or(usize::MAX);
+        let used: Vec<([u8; 32], [u8; 64])> = signatures
+            .iter()
+            .filter(|(key, _)| *key == provider)
+            .chain(
+                signatures
+                    .iter()
+                    .filter(|(key, _)| *key != provider)
+                    .take(needed_holders),
+            )
+            .copied()
+            .collect();
         let unsigned: miniscript::bitcoin::Transaction =
             miniscript::bitcoin::consensus::deserialize(&raw_transaction)
                 .map_err(|_| SequencerStoreError::Corrupt("refund transaction"))?;
@@ -4684,7 +4724,7 @@ fn refund_signing(
                 tapleaf_hash: String::new(),
                 control_block_hex,
             },
-            &signatures,
+            &used,
         )
         .map(|signed| miniscript::bitcoin::consensus::encode::serialize(&signed))
     } else {
@@ -4700,6 +4740,7 @@ fn refund_signing(
         opened_at: positive(opened_at)?,
         deadline: positive(deadline)?,
         signatures,
+        provider_signed,
         complete: complete != 0,
         signed_transaction,
         txid: fixed::<32>(&txid, "refund txid")?,
@@ -4707,6 +4748,24 @@ fn refund_signing(
         broadcast_at: broadcast_at.map(positive).transpose()?,
         paid_at: paid_at.map(positive).transpose()?,
     }))
+}
+
+/// The provider key a pool was registered for.
+fn pool_provider_key(
+    connection: &Connection,
+    pool_id: PoolId,
+) -> Result<[u8; 32], SequencerStoreError> {
+    let registration: Vec<u8> = connection
+        .query_row(
+            "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
+            params![pool_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(SequencerStoreError::UnknownPool)?;
+    Ok(SignedPoolRegistrationV1::decode(&registration)?
+        .record
+        .provider_key)
 }
 
 fn pool_succession(

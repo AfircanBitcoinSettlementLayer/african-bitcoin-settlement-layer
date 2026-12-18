@@ -338,7 +338,7 @@ fn full_c_e_f_descriptors_include_the_versioned_rulebook_leaf_sets() {
     tweaks[2][31] = 3;
 
     let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
-    assert_eq!(descriptors.c.leaves.len(), 3);
+    assert_eq!(descriptors.c.leaves.len(), 2);
     assert_eq!(descriptors.e.leaves.len(), 5);
     assert_eq!(descriptors.f.leaves.len(), 5);
     assert!(descriptors.c.descriptor.contains('#'));
@@ -472,7 +472,7 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
         tweaks[1][31] = 2;
         tweaks[2][31] = 3;
         let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
-        assert_eq!(descriptors.c.leaves.len(), 3);
+        assert_eq!(descriptors.c.leaves.len(), 2);
         assert_eq!(descriptors.e.leaves.len(), 5);
         assert_eq!(descriptors.f.leaves.len(), 5);
     }
@@ -587,19 +587,25 @@ mod p1_refund {
             tweaks[2][31] = 3;
             let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
             let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
-            // Leaf 0 of the active-collateral tree is the committee-only
-            // path: it names every committee key and neither provider key.
+            // The open pool has no path for the key holders alone. Leaf 0
+            // needs the provider and the threshold; leaf 1 the backup key
+            // and the threshold.
             let leaf = &descriptors.c.leaves[0];
             for seed in 1..=key_holders {
                 assert!(leaf.script_hex.contains(&super::hex_key(xonly_key(seed))));
-            }
-            for provider in [10, 11] {
                 assert!(
-                    !leaf
+                    descriptors.c.leaves[1]
                         .script_hex
-                        .contains(&super::hex_key(xonly_key(provider)))
+                        .contains(&super::hex_key(xonly_key(seed)))
                 );
             }
+            assert!(leaf.script_hex.contains(&super::hex_key(xonly_key(10))));
+            assert!(!leaf.script_hex.contains(&super::hex_key(xonly_key(11))));
+            assert!(
+                descriptors.c.leaves[1]
+                    .script_hex
+                    .contains(&super::hex_key(xonly_key(11)))
+            );
 
             let source = OutPoint {
                 txid: Txid::from_byte_array([42; 32]),
@@ -646,19 +652,27 @@ mod p1_refund {
             let sighash =
                 committee_spend_sighash(&unsigned, 2_000_000, &collateral_script, leaf).unwrap();
             // The threshold's worth of key holders sign; the rest do not.
-            let signatures: Vec<_> = (1..=key_holders)
+            let holders: Vec<_> = (1..=key_holders)
                 .rev()
                 .take(threshold)
                 .map(|seed| sign(seed, sighash))
                 .collect();
+            // The key holders alone cannot move the pool, however many sign.
+            let all_holders: Vec<_> = (1..=key_holders).map(|seed| sign(seed, sighash)).collect();
+            let alone = assemble_committee_spend(&unsigned, leaf, &all_holders).unwrap();
+            assert_eq!(valid_signatures(&alone, &prevout), None);
+            // With the provider's signature the threshold completes it.
+            let mut signatures = vec![sign(10, sighash)];
+            signatures.extend(holders.iter().copied());
             let signed = assemble_committee_spend(&unsigned, leaf, &signatures).unwrap();
             assert_eq!(
                 valid_signatures(&signed, &prevout),
-                Some(threshold),
+                Some(threshold + 1),
                 "{key_holders} key holders"
             );
-            // One signature short is not a valid spend.
-            let short = assemble_committee_spend(&unsigned, leaf, &signatures[1..]).unwrap();
+            // One key holder short is not a valid spend.
+            let short =
+                assemble_committee_spend(&unsigned, leaf, &signatures[..threshold]).unwrap();
             assert_eq!(valid_signatures(&short, &prevout), None);
 
             // The signatures commit to the outputs. Paying the payer one sat
@@ -758,15 +772,19 @@ mod p1_refund {
                 },
             ];
             let sighash = script_spend_sighash(&unsigned, &prevouts, leaf).unwrap();
-            let signatures: Vec<_> = (1..=key_holders)
-                .take(threshold)
-                .map(|seed| sign(seed, sighash))
-                .collect();
+            // The provider signs the collateral input too: nothing moves
+            // the pool without it.
+            let mut signatures = vec![sign(10, sighash)];
+            signatures.extend(
+                (1..=key_holders)
+                    .take(threshold)
+                    .map(|seed| sign(seed, sighash)),
+            );
             let mut signed = unsigned.clone();
             signed.input[0].witness = committee_spend_witness(leaf, &signatures).unwrap();
             assert_eq!(
                 valid_signatures_among(&signed, &prevouts),
-                Some(threshold),
+                Some(threshold + 1),
                 "{key_holders} key holders"
             );
             let mut one_short = unsigned.clone();

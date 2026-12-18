@@ -1804,42 +1804,51 @@ fn run() -> Step<()> {
     step(
         12,
         &format!(
-            "The key holders send {} signatures; the daemon broadcasts by itself",
+            "The provider and {} key holders sign; the daemon broadcasts by itself",
             count(threshold)
         ),
     );
-    // Every key holder but the second signs: one may always be missing.
-    let refund_signers: Vec<&String> = committee
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != 1)
-        .map(|(_, label)| label)
-        .collect();
     let sighash: [u8; 32] = decode_hex(field(&signing, "sighash")?)?
         .try_into()
         .map_err(|_| "the sighash is not 32 bytes".to_owned())?;
-    let mut complete = Value::Null;
-    for label in refund_signers {
+    let sign_refund_as = |label: &str| -> Step<Value> {
         let signature = secp
             .sign_schnorr_no_aux_rand(
                 &secp256k1::Message::from_digest(sighash),
                 &Keypair::from_secret_key(&secp, &keys.secret(label)),
             )
             .serialize();
-        complete = api.post(
+        api.post(
             &format!("{order_path}/refund/signatures"),
             &json!({
                 "committee_key_hex": hex(&keys.public(label)),
                 "signature_hex": hex(&signature),
             }),
             202,
-        )?;
+        )
+    };
+    // Every key holder signs: without the provider that moves nothing.
+    let mut holders_only = Value::Null;
+    for label in &committee {
+        holders_only = sign_refund_as(label)?;
     }
+    check(
+        holders_only["complete"] == false
+            && holders_only["provider_signed"] == false
+            && holders_only["signed_transaction_hex"].is_null(),
+        "all the key holders together cannot complete the refund: the pool's lock needs the provider too",
+    )?;
+    let complete = sign_refund_as("provider")?;
     let refund_txid_shown = field(&complete, "txid")?.to_owned();
     println!("        refund transaction: {refund_txid_shown}");
     check(
-        complete["complete"] == true && complete["signed_transaction_hex"].is_string(),
-        &format!("{} signatures complete the transaction", count(threshold)),
+        complete["complete"] == true
+            && complete["provider_signed"] == true
+            && complete["signed_transaction_hex"].is_string(),
+        &format!(
+            "the provider's signature and {} of the key holders' complete the transaction",
+            count(threshold)
+        ),
     )?;
     let refund_txid = Txid::from_str(&refund_txid_shown)
         .map_err(fail("refund txid"))?
@@ -2115,7 +2124,23 @@ fn run() -> Step<()> {
             count(threshold)
         ),
     )?;
-    // The provider signs its own input with its wallet.
+    // The provider signs the collateral input as well: nothing moves the pool
+    // without it.
+    let provider_signature = secp
+        .sign_schnorr_no_aux_rand(
+            &secp256k1::Message::from_digest(top_up_sighash),
+            &Keypair::from_secret_key(&secp, &keys.secret("provider")),
+        )
+        .serialize();
+    api.post(
+        &format!("{top_up_route}/signatures"),
+        &json!({
+            "committee_key_hex": hex(&keys.public("provider")),
+            "signature_hex": hex(&provider_signature),
+        }),
+        202,
+    )?;
+    // And its own input with its wallet.
     let psbt = chain.wallet.call(
         false,
         &["converttopsbt", field(&top_up, "raw_transaction_hex")?],

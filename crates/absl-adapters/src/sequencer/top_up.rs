@@ -266,7 +266,10 @@ impl SqliteSequencerStore {
             params![pool_id.as_slice(), committee_key.as_slice()],
             |row| row.get(0),
         )?;
-        let valid = seated
+        // The provider signs the collateral input too: the pool cannot be
+        // spent by the key holders alone.
+        let provider = pool_provider_key(&transaction, pool_id)?;
+        let valid = (seated || committee_key == provider)
             && XOnlyPublicKey::from_slice(&committee_key)
                 .ok()
                 .zip(secp256k1::schnorr::Signature::from_slice(&signature).ok())
@@ -589,8 +592,24 @@ fn finish_top_up_if_signed(
     pool_id: PoolId,
 ) -> Result<TopUpSigning, SequencerStoreError> {
     let open = open_top_up_row(connection, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)?;
+    let provider = pool_provider_key(connection, pool_id)?;
+    let provider_signature = open
+        .signatures
+        .iter()
+        .find(|(key, _)| *key == provider)
+        .copied();
+    let holders: Vec<_> = open
+        .signatures
+        .iter()
+        .filter(|(key, _)| *key != provider)
+        .take(open.signatures_needed)
+        .copied()
+        .collect();
+    let Some(provider_signature) = provider_signature else {
+        return Ok(open);
+    };
     if open.signed_transaction.is_some()
-        || open.signatures.len() < open.signatures_needed
+        || holders.len() < open.signatures_needed
         || open.witnesses_held.len() != open.provider_inputs
     {
         return Ok(open);
@@ -602,13 +621,9 @@ fn finish_top_up_if_signed(
     )?;
     let mut signed: Transaction = deserialize(&open.raw_transaction)
         .map_err(|_| SequencerStoreError::Corrupt("top-up transaction"))?;
-    // Only as many signatures as are needed go into the witness.
-    let used: Vec<_> = open
-        .signatures
-        .iter()
-        .take(open.signatures_needed)
-        .copied()
-        .collect();
+    // The provider's signature and exactly the threshold of key holders.
+    let mut used = vec![provider_signature];
+    used.extend(holders);
     signed.input[0].witness = committee_spend_witness(
         &CompiledTaprootLeaf {
             depth: 0,

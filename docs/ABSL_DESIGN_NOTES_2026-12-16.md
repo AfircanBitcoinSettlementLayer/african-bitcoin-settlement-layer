@@ -1,6 +1,6 @@
 # Design notes, 16 December 2026: payment proof, evidence, and protecting the provider
 
-**Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026); the rest of the page is not built yet. Each item says whether it is decided or still open.
+**Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026). Section 3 is designed (18 December 2026); its new lock is built, the rest is not. Each item says whether it is decided or still open.
 
 These notes cover three questions that the code does not answer today:
 
@@ -93,10 +93,19 @@ A group could still bring a friendly payer, open a real order, pay it, and rule 
 
 **Taking the thieves' own pools to pay back the victim.** It conflicts with other rules: it would strip cover from the thieves' own open orders, it must not pay the victim more than was taken, and the payback looks exactly like a theft on Bitcoin. Two key holders could also take two pools at once and break even. Refunds signed in advance remove the theft itself, so this is not needed.
 
+### How it is built (decided 18 December 2026)
+
+- **The new lock.** The pool's script today has three spend paths: the key holders alone, the provider with the key holders, and the provider's backup key with the key holders. The first path is removed. Every spend of the pool now needs the provider's key (or its backup key) and the key holders' threshold. This is a new version of the collateral policy, so every pool is registered under it fresh.
+- **The backup key (decided).** The backup key can stand in for the provider's signature, so the key holders must never hold it: with it they could sign as the provider. The provider keeps it himself, offline (on paper or a hardware device), never on the server.
+- **Built 2026-12-18.** The pool's script has no path for the key holders alone any more. A refund and a top-up complete only with the provider's signature and the key holders' threshold, on Signet as in the tests. Until refunds are signed in advance, the provider signs a decided refund when it is built; a provider that does not sign holds it up. Signing in advance removes that.
+- **Notes.** The pool is funded as 20 outputs to that script, each one twentieth of the stage size: 50,000 sats at stage one, 100,000 at stage two. The pool's registration lists all 20.
+- **Room for the fee.** A refund signed in advance pays its own miner fee out of the order's notes, and that fee must fit at the ceiling rate. So an order takes enough notes to cover its amount plus the refund's fee at 100 sat/vB: a 50,000-sat order takes 2 notes, a 150,000-sat order takes 4. Fewer orders can be open at once than with one coin.
+- **The refund address.** The payer gives its refund address privately to the provider with the order, so the provider can sign the refund. The public record still keeps only the commitment to it, as today. An address that does not match the commitment is refused.
+- **Signing when the order is accepted.** Before the service accepts an order's package, the provider hands in the order's refund signed three times: at 2, 15 and 100 sat/vB. Each spends the order's notes, pays the full order amount to the payer, and returns the rest, less the fee, to the pool's script as a new, smaller note. The service checks the three signatures and refuses a package without them.
+- **Paying a refund.** When a refund is decided and its round has passed, the key holders sign the cheapest of the three that will confirm at the fee rate the daemon reads from both nodes. With the provider's signature already in place, that completes it.
+- **After a refund.** The order's notes are spent; the change comes back as one smaller note, and the other notes and their signed refunds are untouched. The provider may top up only that note back to full size, signed by the provider and the key holders, as top-ups work today. Without a top-up the pool keeps running with less; below half its stage size it takes no new orders and still pays what it owes.
+
 ### Still open
 
-- **The miner fee. Decided: three fee levels.** A refund signed when the order opens has its fee fixed then, and the fee rate when it is finally paid may be higher. So the provider's software signs each order's refund three times, at a low, a medium and the ceiling fee rate. When a refund is due the key holders complete the cheapest one that will confirm. The exact low and medium rates are still to be set.
-- **Top-up, successor pools and the floor** were built for a pool held as one coin. They need to be worked out again for notes.
-- **Note size at stages two and three,** and whether a busy provider can choose smaller notes.
-- **This changes the lock on the collateral.** The refund path proven on Signet has to be reworked and proven again. It is a real piece of work.
+- **The exit states.** The pool's later states (E and F, used when a provider leaves) also have a path the key holders sign alone. They need the same review before real funds.
 - **A provider that refuses to complete a refund** it signed cannot block it; a provider whose software stops signing new refunds simply takes no new orders. Both should be checked when it is built.

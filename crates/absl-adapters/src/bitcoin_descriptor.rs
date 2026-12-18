@@ -254,8 +254,9 @@ pub fn build_block7_state_descriptors_v1(
         return Err(Block7StateDescriptorError::ReusedNumsTweak);
     }
 
+    // No path of the open pool can be spent by the key holders alone: every
+    // spend needs the provider's key or its backup key as well.
     let c_policies = vec![
-        leaf_policy(&build_committee_6_of_9_leaf(&raw_committee(&validated))?)?,
         leaf_policy(&build_provider_committee_6_of_9_leaf(
             validated.provider_key.serialize(),
             &raw_committee(&validated),

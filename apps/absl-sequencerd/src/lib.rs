@@ -2199,6 +2199,7 @@ fn refund_signing_json(signing: &RefundSigning) -> serde_json::Value {
         "opened_at": signing.opened_at,
         "sign_by": signing.deadline,
         "signatures": signatures,
+        "provider_signed": signing.provider_signed,
         "complete": signing.complete,
         "signed_transaction_hex": signing.signed_transaction.as_deref().map(encode_hex),
         "txid": encode_hex(&signing.txid.iter().rev().copied().collect::<Vec<_>>()),

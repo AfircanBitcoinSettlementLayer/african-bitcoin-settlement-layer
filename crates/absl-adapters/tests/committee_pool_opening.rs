@@ -544,6 +544,7 @@ impl Fixture {
             .store
             .open_refund_signing(pool_id, collateral, [order; 32], 20_000, 546, now + 20)
             .unwrap();
+        provider_signs_refund(&self.store, pool_id, order, signing.sighash);
         let mut done = None;
         for seed in [1, 2, 3, 4] {
             done = Some(
@@ -573,6 +574,34 @@ impl Fixture {
         );
         done.signed_transaction.unwrap()
     }
+}
+
+/// The seed of the provider a pool was registered for.
+fn provider_seed(store: &SqliteSequencerStore, pool_id: [u8; 32]) -> u8 {
+    let provider_key = store
+        .pool_registration(pool_id)
+        .unwrap()
+        .unwrap()
+        .record
+        .provider_key;
+    (1..=u8::MAX)
+        .find(|seed| key(*seed) == provider_key)
+        .unwrap()
+}
+
+/// The pool's provider signs an order's refund. Without it the key holders'
+/// signatures complete nothing.
+fn provider_signs_refund(
+    store: &SqliteSequencerStore,
+    pool_id: [u8; 32],
+    order: u8,
+    sighash: [u8; 32],
+) {
+    let seed = provider_seed(store, pool_id);
+    let signing = store
+        .submit_refund_signature(pool_id, [order; 32], key(seed), sign_refund(seed, sighash))
+        .unwrap();
+    assert!(signing.provider_signed);
 }
 
 /// The collateral description of a pool's successor: the same provider and
@@ -1934,7 +1963,9 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
         submit(41, sign_refund(41, signing.sighash)),
         Err(SequencerStoreError::InvalidRefundSignature)
     ));
-    // The three who voted for the refund sign (committee keys 1, 2 and 3).
+    // The provider signs, then the three who voted for the refund (committee
+    // keys 1, 2 and 3).
+    provider_signs_refund(&fixture.store, pool_id, 61, signing.sighash);
     for seed in [1, 2, 3] {
         let state = submit(seed, sign_refund(seed, signing.sighash)).unwrap();
         assert!(!state.complete);
@@ -1948,7 +1979,7 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
             .unwrap()
             .signatures
             .len(),
-        3
+        4
     );
 
     // Nothing happens to anyone while there is still time.
@@ -1991,20 +2022,21 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
     // refund is ready, and nobody is held for it any more.
     let done = submit(4, sign_refund(4, signing.sighash)).unwrap();
     assert!(done.complete);
-    assert_eq!(done.signatures.len(), 4);
-    // The finished transaction carries the witness: one item per committee
-    // key (four signatures and one empty), the leaf script and its control
-    // block. It spends the same outputs that were checked above.
+    assert_eq!(done.signatures.len(), 5);
+    // The finished transaction carries the witness: one item per key of the
+    // leaf (the provider's and four key holders' signatures, one empty), the
+    // leaf script and its control block. It spends the same outputs that
+    // were checked above.
     let signed: Transaction = deserialize(done.signed_transaction.as_deref().unwrap()).unwrap();
     assert_eq!(signed.output, payout.output);
-    assert_eq!(signed.input[0].witness.len(), 5 + 2);
+    assert_eq!(signed.input[0].witness.len(), 6 + 2);
     assert_eq!(
         signed.input[0]
             .witness
             .iter()
             .filter(|item| item.len() == 64)
             .count(),
-        4
+        5
     );
     for seed in [34, 51] {
         assert!(!fixture.store.has_judging_hold(key(seed)).unwrap());
@@ -2247,21 +2279,46 @@ fn a_signed_refund_is_broadcast_once_and_closes_the_order_after_six_confirmation
             .record_refund_broadcast(pool_id, [61; 32], opened + 35),
         Err(SequencerStoreError::RefundSigningNotOpen)
     ));
-    let mut done = None;
-    for seed in [1, 2, 3, 4] {
-        done = Some(
-            fixture
-                .store
-                .submit_refund_signature(
-                    pool_id,
-                    [61; 32],
-                    key(seed),
-                    sign_refund(seed, signing.sighash),
-                )
-                .unwrap(),
-        );
+    // All five key holders sign. Without the provider that moves nothing.
+    for seed in [1, 2, 3, 4, 5] {
+        let state = fixture
+            .store
+            .submit_refund_signature(
+                pool_id,
+                [61; 32],
+                key(seed),
+                sign_refund(seed, signing.sighash),
+            )
+            .unwrap();
+        assert!(!state.complete && state.signed_transaction.is_none());
     }
-    let done = done.unwrap();
+    // A key that is neither a key holder nor the provider counts for nothing.
+    assert!(matches!(
+        fixture.store.submit_refund_signature(
+            pool_id,
+            [61; 32],
+            key(11),
+            sign_refund(11, signing.sighash)
+        ),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+    provider_signs_refund(&fixture.store, pool_id, 61, signing.sighash);
+    let done = fixture
+        .store
+        .refund_signing(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert!(done.complete);
+    // The witness holds the provider and exactly the threshold of four.
+    let witness: Transaction = deserialize(done.signed_transaction.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        witness.input[0]
+            .witness
+            .iter()
+            .filter(|item| item.len() == 64)
+            .count(),
+        5
+    );
     let signed = done.signed_transaction.clone().unwrap();
     assert_eq!(done.txid, signing.txid);
     assert_eq!((done.broadcast_at, done.paid_at), (None, None));
@@ -2693,23 +2750,35 @@ fn after_a_refund_the_leftover_collateral_becomes_the_pool_and_a_top_up_reopens_
             Err(SequencerStoreError::InvalidTopUpWitness)
         ));
     }
-    let complete = fixture
+    let waiting = fixture
         .store
         .submit_top_up_witness(short_pool, 1, &provider_witness)
+        .unwrap();
+    // Its own input is not enough: the provider signs the collateral input
+    // too, as nothing moves the pool without it.
+    assert!(waiting.signed_transaction.is_none());
+    let provider = provider_seed(&fixture.store, short_pool);
+    let complete = fixture
+        .store
+        .submit_top_up_signature(
+            short_pool,
+            key(provider),
+            sign_refund(provider, out.sighash),
+        )
         .unwrap();
     let top_up = complete.signed_transaction.clone().unwrap();
     let signed_top_up: Transaction = deserialize(&top_up).unwrap();
     // Same transaction id as the unsigned one; the collateral input carries
-    // one item per committee key, the script and the control block.
+    // one item per key of the leaf, the script and the control block.
     assert_eq!(signed_top_up.compute_txid().to_byte_array(), out.txid);
-    assert_eq!(signed_top_up.input[0].witness.len(), 5 + 2);
+    assert_eq!(signed_top_up.input[0].witness.len(), 6 + 2);
     assert_eq!(
         signed_top_up.input[0]
             .witness
             .iter()
             .filter(|item| item.len() == 64)
             .count(),
-        4
+        5
     );
     assert_eq!(signed_top_up.input[1].witness.to_vec(), provider_witness);
     assert_eq!(
@@ -2934,6 +3003,7 @@ fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
     ));
 
     // One set of signatures covers both orders.
+    provider_signs_refund(&fixture.store, pool_id, 61, first.sighash);
     for seed in [1, 2, 3, 4] {
         fixture
             .store
@@ -2951,7 +3021,7 @@ fn refunds_ready_in_the_same_round_are_paid_by_one_transaction() {
         .unwrap()
         .unwrap();
     assert!(signed.complete);
-    assert_eq!(signed.signatures.len(), 4);
+    assert_eq!(signed.signatures.len(), 5);
     assert_eq!(fixture.store.refunds_in_flight().unwrap().len(), 2);
     fixture
         .store
@@ -3214,6 +3284,7 @@ fn a_refund_takes_the_collateral_from_a_top_up_that_is_still_out_for_signing() {
     ));
 
     // The refund is signed and paid; what is left becomes the pool.
+    provider_signs_refund(store, case.first_pool, 62, refund.sighash);
     let mut done = None;
     for seed in [1, 2, 3, 4] {
         done = Some(
@@ -3274,7 +3345,7 @@ fn a_refund_waits_for_a_top_up_that_is_already_with_the_bitcoin_nodes() {
     let short_pool = case.leftover.pool_id;
     let store = &case.fixture.store;
     // The top-up is fully signed and broadcast.
-    for seed in 1..=4 {
+    for seed in [provider_seed(store, short_pool), 1, 2, 3, 4] {
         store
             .submit_top_up_signature(
                 short_pool,
@@ -3390,7 +3461,7 @@ fn no_top_up_can_start_or_be_broadcast_while_a_decided_refund_waits_out_its_roun
     let case = short_pool_with_top_up("refund-round-blocks-top-up");
     let short_pool = case.leftover.pool_id;
     let store = &case.fixture.store;
-    for seed in 1..=4 {
+    for seed in [provider_seed(store, short_pool), 1, 2, 3, 4] {
         store
             .submit_top_up_signature(
                 short_pool,
@@ -3505,6 +3576,7 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
             .open_refund_signing(order_pool, head, [order; 32], 20_000, 546, now + 20)
             .unwrap();
         assert_eq!(signing.refund_sats, sats);
+        provider_signs_refund(store, order_pool, order, signing.sighash);
         let mut done = None;
         for seed in [1, 2] {
             done = Some(
@@ -3622,7 +3694,7 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
         (top_up.collateral_sats, top_up.new_collateral_sats),
         (459_000, 1_000_000)
     );
-    for seed in [1, 2] {
+    for seed in [provider_seed(store, fifth.pool_id), 1, 2] {
         store
             .submit_top_up_signature(fifth.pool_id, key(seed), sign_refund(seed, top_up.sighash))
             .unwrap();

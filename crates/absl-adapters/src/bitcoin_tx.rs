@@ -401,10 +401,11 @@ fn check_fixed_payout(
 /// six-of-nine committee witness, pays the given refund scripts, and returns
 /// the remainder to a 34-byte successor output.
 ///
-/// The witness carries one element per committee key: six 65-byte signatures
-/// (64 bytes plus an explicit sighash byte, the larger allowed form) and three
-/// empty elements, then the leaf script and its control block. `None` if the
-/// leaf's hex is malformed.
+/// The witness carries one element per key of the leaf: the provider's and
+/// six key holders' 65-byte signatures (64 bytes plus an explicit sighash
+/// byte, the larger allowed form) and three empty elements, then the leaf
+/// script and its control block. That is the most any stage needs. `None` if
+/// the leaf's hex is malformed.
 #[must_use]
 pub fn committee_payout_vbytes(
     leaf: &crate::bitcoin_descriptor::CompiledTaprootLeaf,
@@ -430,8 +431,8 @@ pub fn committee_payout_vbytes(
         .sum();
     // version, input count, outpoint, empty scriptSig, sequence, outputs, locktime
     let base = 4 + 1 + 36 + 1 + 4 + varint(outputs) + output_bytes + 4;
-    // marker and flag, stack count, 6 signatures, 3 empty items, script, control block
-    let witness = 2 + 1 + 6 * (1 + 65) + 3 + varint(script) + script + varint(control) + control;
+    // marker and flag, stack count, 7 signatures, 3 empty items, script, control block
+    let witness = 2 + 1 + 7 * (1 + 65) + 3 + varint(script) + script + varint(control) + control;
     u64::try_from((base * 4 + witness).div_ceil(4)).ok()
 }
 
@@ -467,11 +468,12 @@ pub fn top_up_vbytes(
     // change output of the same size, locktime
     let base = 4 + varint(inputs) + inputs * (36 + 1 + 4) + 1 + 2 * (8 + 1 + 34) + 4;
     // marker and flag; the collateral input's stack: a 65-byte slot per
-    // signature, an empty item per key that did not sign, script, control
-    // block; then each provider input: signature and public key.
+    // signature (the provider's and the threshold's), an empty item per key
+    // holder that did not sign, script, control block; then each provider
+    // input: signature and public key.
     let witness = 2
         + 1
-        + threshold * (1 + 65)
+        + (threshold + 1) * (1 + 65)
         + (key_holders - threshold)
         + varint(script)
         + script

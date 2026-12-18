@@ -24,7 +24,8 @@ Neither means safe for real money.
 | Staged committees | Stage 1: four providers, three key holders, two sign, pool of exactly 1,000,000 sats. Stage 2: six providers, five key holders, four sign, pool of exactly 2,000,000 sats. Stage 3: ten providers, nine key holders, six sign. | Stages 1 and 2 on Signet; stage 3 in tests |
 | Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. A refund is always the full amount; there is no partial refund. | Signet |
 | Public judge lists | Who can be drawn is fixed and published before the draw block exists, and anyone can repeat the draw. | Signet |
-| Refunds | A decided refund waits a 144-block round, is signed by the key holders, broadcast by the daemon and closed after six confirmations. Refunds ready in the same round are paid by one transaction. | Signet; the combined payment in tests |
+| The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. | Signet, stage 1 (18 December 2026) |
+| Refunds | A decided refund waits a 144-block round, is signed by the provider and the key holders, broadcast by the daemon and closed after six confirmations. Refunds ready in the same round are paid by one transaction. | Signet; the combined payment in tests |
 | Successor pools | What is left after a refund is registered as the pool. | Signet |
 | Short pools and the floor | After a refund the pool keeps taking orders with a smaller limit. Below half its stage size it takes no new orders, and still pays what it owes. | Short pool on Signet; the floor in tests |
 | Provider top-up | The provider may restore the pool to full size with its own coins, signed by it and the key holders. It is never forced. | Signet |
@@ -49,7 +50,7 @@ In the order they are planned.
 
 Decided on 16 December 2026 and written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_2026-12-16.md):
 
-- **Protecting the provider:** the provider signs each order's refund in advance and the pool needs its signature as well as the key holders', so key holders can only complete a refund for a real order and its exact amount. The pool is held as 20 notes so one refund does not disturb the others, and each refund is signed at three fee levels.
+- **Protecting the provider:** the provider signs each order's refund in advance, so key holders can only complete a refund for a real order and its exact amount. (The lock that needs the provider's signature is built.) The pool is held as 20 notes so one refund does not disturb the others, and each refund is signed at three fee levels.
 
 ### Next
 
