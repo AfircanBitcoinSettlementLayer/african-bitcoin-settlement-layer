@@ -109,6 +109,52 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
         .register_verified_pool(registration.clone(), &verified)
         .unwrap();
     admit_payer(&store, chain, &wallet_secret, &sequencer_secret);
+    // The provider is admitted and lists the rail its offers use, with the
+    // proof it will show if a payout is disputed.
+    {
+        use absl_protocol::{
+            committee_seat::{ProviderAdmissionV1, SignedProviderAdmissionV1},
+            provider_rails::{ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1},
+        };
+        store
+            .admit_provider(
+                &SignedProviderAdmissionV1::sign(
+                    ProviderAdmissionV1 {
+                        chain_genesis_hash: chain,
+                        provider_key,
+                        registrar_key: sequencer_key,
+                        identity_commitment: [0x1d; 32],
+                        registered_at: 1,
+                        valid_until: 86_400,
+                    },
+                    &provider_secret,
+                    &sequencer_secret,
+                )
+                .unwrap(),
+                50,
+            )
+            .unwrap();
+        store
+            .publish_provider_rails(
+                &SignedProviderRailsV1::sign(
+                    ProviderRailsV1 {
+                        chain_genesis_hash: chain,
+                        provider_key,
+                        sequence: 1,
+                        issued_at: 50,
+                        rails: vec![ListedRail {
+                            name: "mpesa-tz".into(),
+                            currency: *b"TZS",
+                            proof: RailProof::OperatorStatement,
+                        }],
+                    },
+                    &provider_secret,
+                )
+                .unwrap(),
+                50,
+            )
+            .unwrap();
+    }
 
     // Block 1: payer signs a short-lived request. Block 3: sequencer accepts
     // it only after checking the full order against this pool's capacity.

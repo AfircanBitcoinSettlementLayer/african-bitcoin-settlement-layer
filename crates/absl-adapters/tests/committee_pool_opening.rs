@@ -14,14 +14,17 @@ use absl_adapters::{
     bitcoin_descriptor::build_block7_state_descriptors_v1,
     bitcoin_script::{BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1},
     sequencer::{
-        CommitteeRuleError, CommitteeStage, JUDGE_ANSWER_WINDOW_SECONDS, JudgeStep,
-        SequencerStoreError, SqliteSequencerStore,
+        CommitteeRuleError, CommitteeStage, EVIDENCE_WINDOW_SECONDS, EvidenceFiling,
+        JUDGE_ANSWER_WINDOW_SECONDS, JudgeStep, SequencerStoreError, SqliteSequencerStore,
     },
 };
 use absl_protocol::{
     committee_seat::{
         CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
         SignedProviderAdmissionV1,
+    },
+    evidence::{
+        EvidenceParty, EvidenceV1, SignedEvidenceV1, open_statement, seal_context, seal_statement,
     },
     judge_vote::{
         JudgeDecisionV1, JudgeOutcome, JudgeVoteV1, JudgingBody, SignedJudgeDecisionV1,
@@ -35,6 +38,7 @@ use absl_protocol::{
 };
 use miniscript::bitcoin::Network;
 use secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
+use sha2::{Digest, Sha256};
 
 const CHAIN: [u8; 32] = [7; 32];
 const SEQUENCER: u8 = 21;
@@ -291,6 +295,99 @@ impl Fixture {
 
     /// Judge `judge` votes `outcome` in the order's current round.
     fn vote(
+        &self,
+        pool_id: [u8; 32],
+        order: u8,
+        judge: u8,
+        outcome: JudgeOutcome,
+        now: u64,
+    ) -> Result<Option<SignedJudgeDecisionV1>, SequencerStoreError> {
+        self.file_evidence(pool_id, order);
+        let round = self
+            .store
+            .judging(pool_id, [order; 32])
+            .unwrap()
+            .map_or(1, |draw| draw.round);
+        self.store.submit_judge_vote(
+            &signed_vote(pool_id, order, round, judge, outcome, now),
+            now,
+            &secret(SEQUENCER),
+        )
+    }
+
+    /// Both sides file their statement, sealed to the current round's
+    /// judges, the moment the judges are drawn, so votes open at once. Does
+    /// nothing when there is no draw or a side may not file.
+    fn file_evidence(&self, pool_id: [u8; 32], order: u8) {
+        let Some(draw) = self.store.judging(pool_id, [order; 32]).unwrap() else {
+            return;
+        };
+        for party in [EvidenceParty::Provider, EvidenceParty::Payer] {
+            let _ = self.file(pool_id, order, party, &[], draw.opened_at);
+        }
+    }
+
+    /// One side files its statement at `at`, sealed to the current round's
+    /// judges, or to `recipients` when given.
+    fn file(
+        &self,
+        pool_id: [u8; 32],
+        order: u8,
+        party: EvidenceParty,
+        recipients: &[[u8; 32]],
+        at: u64,
+    ) -> Result<EvidenceFiling, SequencerStoreError> {
+        let draw = self
+            .store
+            .judging(pool_id, [order; 32])?
+            .ok_or(SequencerStoreError::JudgingNotOpen)?;
+        let provider_key = self
+            .store
+            .pool_registration(pool_id)?
+            .ok_or(SequencerStoreError::UnknownPool)?
+            .record
+            .provider_key;
+        let seed = match party {
+            EvidenceParty::Provider => (1..=u8::MAX)
+                .find(|seed| key(*seed) == provider_key)
+                .unwrap(),
+            EvidenceParty::Payer => PAYER,
+        };
+        let judges: Vec<[u8; 32]> = if recipients.is_empty() {
+            draw.judges.iter().map(|(judge, _)| *judge).collect()
+        } else {
+            recipients.to_vec()
+        };
+        let statement = format!("statement of {seed} on order {order}").into_bytes();
+        let sealed = seal_statement(
+            &statement,
+            &judges,
+            &seal_context(&pool_id, &[order; 32], draw.round, party),
+            &secret(200),
+            [order; 32],
+            [draw.round; 12],
+        )
+        .unwrap();
+        let record = SignedEvidenceV1::sign(
+            EvidenceV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id,
+                order_id: [order; 32],
+                round: draw.round,
+                party,
+                party_key: key(seed),
+                statement_hash: Sha256::digest(&statement).into(),
+                bundle_hash: Sha256::digest(&sealed).into(),
+                issued_at: at,
+            },
+            &secret(seed),
+        )
+        .unwrap();
+        self.store.submit_evidence(&record, &sealed, at)
+    }
+
+    /// A vote cast without filing anything first.
+    fn vote_only(
         &self,
         pool_id: [u8; 32],
         order: u8,
@@ -698,7 +795,11 @@ fn at_stage_one_two_of_the_three_key_holders_decide_a_case() {
     let mut judges = seeds_of(&draw.judges);
     judges.sort_unstable();
     assert_eq!(judges, vec![31, 32, 33]);
-    assert_eq!(draw.deadline, opened + JUDGE_ANSWER_WINDOW_SECONDS);
+    // Twelve hours for both sides' evidence, then twelve for the judges.
+    assert_eq!(
+        draw.deadline,
+        opened + EVIDENCE_WINDOW_SECONDS + JUDGE_ANSWER_WINDOW_SECONDS
+    );
     assert!(matches!(
         fixture
             .store
@@ -1020,6 +1121,9 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
             .unwrap(),
         None
     );
+    // Both sides filed at once, so the judges' twelve hours started then.
+    let first = fixture.store.judging(pool_id, [61; 32]).unwrap().unwrap();
+    assert_eq!(first.deadline, opened + JUDGE_ANSWER_WINDOW_SECONDS);
     assert!(
         fixture
             .store
@@ -1040,7 +1144,7 @@ fn with_no_majority_the_case_is_redrawn_once_then_goes_to_the_key_holders() {
     assert_eq!(second.round, 2);
     assert_eq!(
         second.deadline,
-        first.deadline + 1 + JUDGE_ANSWER_WINDOW_SECONDS
+        first.deadline + 1 + EVIDENCE_WINDOW_SECONDS + JUDGE_ANSWER_WINDOW_SECONDS
     );
     let second_judges = seeds_of(&second.judges);
     assert_eq!(second_judges.len(), 3);
@@ -1254,7 +1358,8 @@ fn a_payer_that_keeps_skipping_judging_cannot_send_new_orders_until_it_serves() 
             .unwrap();
         assert_eq!(draw.step, JudgeStep::OutsideJudges { attempt: 1 });
     }
-    let after = opened + JUDGE_ANSWER_WINDOW_SECONDS + 1;
+    // Nobody filed evidence either, so the full 24 hours run.
+    let after = opened + EVIDENCE_WINDOW_SECONDS + JUDGE_ANSWER_WINDOW_SECONDS + 1;
     // No fourth payer exists for a redraw, so each case goes to the key holders.
     assert_eq!(
         fixture.store.advance_all_due_judging(after).unwrap(),
@@ -3683,4 +3788,239 @@ fn a_head_is_signed_when_the_record_moves_and_only_key_holders_can_countersign_i
             .unwrap()
             .contains(&pool_id)
     );
+}
+
+/// A stage-two case with three outside judges drawn at `opened`.
+fn evidence_case(name: &str) -> (Fixture, [u8; 32], u64, Vec<u8>) {
+    let (fixture, pool_id) = stage_two(name);
+    for seed in 52..=58 {
+        fixture.register_payer(seed);
+    }
+    let opened = fixture.appealed_order(pool_id, 61, 100) + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    (fixture, pool_id, opened, seeds_of(&draw.judges))
+}
+
+#[test]
+fn judges_vote_only_after_both_sides_filed_or_twelve_hours_passed() {
+    use EvidenceParty::{Payer, Provider};
+    use JudgeOutcome::Refund;
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-two-clocks");
+    let status = fixture
+        .store
+        .evidence_status(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.closes_at, opened + EVIDENCE_WINDOW_SECONDS);
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, opened + 10),
+        Err(SequencerStoreError::EvidenceWindowOpen)
+    ));
+    // The provider files. One side is not enough to open the votes.
+    let filed = fixture
+        .file(pool_id, 61, Provider, &[], opened + 600)
+        .unwrap();
+    assert_eq!(filed.filed_at, opened + 600);
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, opened + 700),
+        Err(SequencerStoreError::EvidenceWindowOpen)
+    ));
+    // Filing the same thing again changes nothing; something else is refused.
+    assert_eq!(
+        fixture
+            .store
+            .submit_evidence(&filed.record, &filed.sealed, opened + 650)
+            .unwrap(),
+        filed
+    );
+    let mut other = fixture.store.evidence_filings(pool_id, [61; 32]).unwrap();
+    assert_eq!(other.len(), 1);
+    let mut changed = other.remove(0);
+    changed.sealed.push(0);
+    assert!(matches!(
+        fixture
+            .store
+            .submit_evidence(&changed.record, &changed.sealed, opened + 650),
+        Err(SequencerStoreError::InvalidEvidence)
+    ));
+    // The payer files: the window closes now and the judges' 12 hours start.
+    let closed = opened + 3_600;
+    fixture.file(pool_id, 61, Payer, &[], closed).unwrap();
+    let status = fixture
+        .store
+        .evidence_status(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.closes_at, closed);
+    assert!(status.provider_filed && status.payer_filed);
+    assert_eq!(
+        fixture
+            .store
+            .judging(pool_id, [61; 32])
+            .unwrap()
+            .unwrap()
+            .deadline,
+        closed + JUDGE_ANSWER_WINDOW_SECONDS
+    );
+    assert_eq!(
+        fixture
+            .vote_only(pool_id, 61, judges[0], Refund, closed + 10)
+            .unwrap(),
+        None
+    );
+    // Nothing more can be filed once the window has closed.
+    assert!(matches!(
+        fixture.file(pool_id, 61, Payer, &[], closed + 20),
+        Err(SequencerStoreError::EvidenceAlreadyFiled)
+    ));
+}
+
+#[test]
+fn evidence_must_be_sealed_to_exactly_the_drawn_judges_by_the_right_side() {
+    use EvidenceParty::Provider;
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-recipients");
+    let keys: Vec<[u8; 32]> = judges.iter().map(|seed| key(*seed)).collect();
+    // Missing a judge, or adding someone who was not drawn, is refused.
+    assert!(matches!(
+        fixture.file(pool_id, 61, Provider, &keys[..2], opened + 10),
+        Err(SequencerStoreError::InvalidEvidence)
+    ));
+    let outsider = (52..=58).find(|seed| !judges.contains(seed)).unwrap();
+    let mut wider = keys.clone();
+    wider.push(key(outsider));
+    assert!(matches!(
+        fixture.file(pool_id, 61, Provider, &wider, opened + 10),
+        Err(SequencerStoreError::InvalidEvidence)
+    ));
+    // Signed by someone else than the side it names: refused.
+    let filed = fixture
+        .file(pool_id, 61, Provider, &[], opened + 20)
+        .unwrap();
+    let mut record = filed.record.record.clone();
+    record.party = EvidenceParty::Payer;
+    record.party_key = key(10);
+    record.bundle_hash = Sha256::digest(&filed.sealed).into();
+    let forged = SignedEvidenceV1::sign(record, &secret(10)).unwrap();
+    assert!(matches!(
+        fixture
+            .store
+            .submit_evidence(&forged, &filed.sealed, opened + 30),
+        Err(SequencerStoreError::InvalidEvidence)
+    ));
+    // A drawn judge can open what was filed and check it against the record.
+    let opened_statement = open_statement(
+        &filed.sealed,
+        &filed.record.record.seal_context(),
+        &secret(judges[1]),
+    )
+    .unwrap();
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(&opened_statement)),
+        filed.record.record.statement_hash
+    );
+    // After twelve hours the window is closed for a side that never filed.
+    assert!(matches!(
+        fixture.file(
+            pool_id,
+            61,
+            EvidenceParty::Payer,
+            &[],
+            opened + EVIDENCE_WINDOW_SECONDS
+        ),
+        Err(SequencerStoreError::EvidenceWindowClosed)
+    ));
+}
+
+#[test]
+fn a_side_that_files_nothing_loses_and_with_no_filings_the_judges_decide() {
+    use JudgeOutcome::{NoRefund, Refund};
+    // Only the provider files: a vote to refund the payer is refused.
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-silent-payer");
+    fixture
+        .file(pool_id, 61, EvidenceParty::Provider, &[], opened + 60)
+        .unwrap();
+    let after = opened + EVIDENCE_WINDOW_SECONDS;
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, after),
+        Err(SequencerStoreError::VoteForSilentParty)
+    ));
+    assert_eq!(
+        fixture
+            .vote_only(pool_id, 61, judges[0], NoRefund, after)
+            .unwrap(),
+        None
+    );
+    // Only the payer files: the provider cannot win.
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-silent-provider");
+    fixture
+        .file(pool_id, 61, EvidenceParty::Payer, &[], opened + 60)
+        .unwrap();
+    let after = opened + EVIDENCE_WINDOW_SECONDS;
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], NoRefund, after),
+        Err(SequencerStoreError::VoteForSilentParty)
+    ));
+    assert!(
+        fixture
+            .vote_only(pool_id, 61, judges[0], Refund, after)
+            .is_ok()
+    );
+    // Neither side files: the judges vote freely after twelve hours.
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-silent-both");
+    let after = opened + EVIDENCE_WINDOW_SECONDS;
+    assert!(
+        fixture
+            .vote_only(pool_id, 61, judges[0], NoRefund, after)
+            .is_ok()
+    );
+    let decision = fixture
+        .vote_only(pool_id, 61, judges[1], NoRefund, after + 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.record.outcome, NoRefund);
+}
+
+#[test]
+fn new_judges_get_the_first_statements_again_and_no_new_side_can_join() {
+    use EvidenceParty::{Payer, Provider};
+    use JudgeOutcome::Refund;
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-second-round");
+    // Only the provider filed in the first round, and nobody voted.
+    fixture
+        .file(pool_id, 61, Provider, &[], opened + 60)
+        .unwrap();
+    let first = fixture.store.judging(pool_id, [61; 32]).unwrap().unwrap();
+    let redrawn = fixture
+        .store
+        .advance_judging(pool_id, [61; 32], first.deadline + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(redrawn.round, 2);
+    let second_opened = redrawn.opened_at;
+    // The payer, silent in the first round, cannot file now.
+    assert!(matches!(
+        fixture.file(pool_id, 61, Payer, &[], second_opened + 10),
+        Err(SequencerStoreError::EvidenceWindowClosed)
+    ));
+    // The provider seals the same statement to the new judges, which opens
+    // the votes at once: it was the only side expected.
+    fixture
+        .file(pool_id, 61, Provider, &[], second_opened + 20)
+        .unwrap();
+    let status = fixture
+        .store
+        .evidence_status(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.round, 2);
+    assert_eq!(status.closes_at, second_opened + 20);
+    let new_judge = seeds_of(&redrawn.judges)[0];
+    assert!(!judges.is_empty());
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, new_judge, Refund, second_opened + 30),
+        Err(SequencerStoreError::VoteForSilentParty)
+    ));
 }

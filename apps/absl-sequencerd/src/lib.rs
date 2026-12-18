@@ -20,13 +20,14 @@ use absl_adapters::{
     },
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        FeeGaugeState, JudgeStep, PayerStanding, PaymentProof, ProviderOrderPackage, QueueReceipt,
-        RefundSigning, RelayParty, SequencerStoreError, SqliteSequencerStore, SuccessionReason,
-        WitnessedHead,
+        EvidenceFiling, EvidenceStatus, FeeGaugeState, JudgeStep, PayerStanding, PaymentProof,
+        ProviderOrderPackage, QueueReceipt, RefundSigning, RelayParty, SequencerStoreError,
+        SqliteSequencerStore, SuccessionReason, WitnessedHead,
     },
 };
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1, SignedProviderAdmissionV1},
+    evidence::{EvidenceParty, SignedEvidenceV1, seal_recipients},
     fiat_offer::{AcceptedFiatOfferV1, SignedFiatOfferV1},
     invoice_binding::SignedInvoiceBindingV1,
     judge_vote::{JudgeOutcome, SignedJudgeVoteV1},
@@ -36,6 +37,7 @@ use absl_protocol::{
     payer_registration::SignedPayerRegistrationV1,
     pool_lifecycle::{PoolOrderActionV1, SignedPoolLifecycleEventV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    provider_rails::SignedProviderRailsV1,
     relay_access::SignedRelayAccessV1,
     terms::TermsV2,
 };
@@ -1157,6 +1159,10 @@ pub fn router(state: AppState) -> Router {
         .route(OPERATOR_REGISTER_POOL_ROUTE, post(operator_register_pool))
         .route("/v1/payers", post(register_payer))
         .route("/v1/providers", post(admit_provider))
+        .route(
+            "/v1/providers/{provider_key}/rails",
+            get(provider_rails).post(publish_provider_rails),
+        )
         .route("/v1/pools/{pool_id}/committee", get(pool_committee))
         .route("/v1/pools/{pool_id}/registration", get(pool_registration))
         .route(
@@ -1178,6 +1184,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/payment-proof",
             get(order_payment_proof).post(submit_payment_proof),
+        )
+        .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/evidence",
+            get(order_evidence).post(submit_evidence),
         )
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/candidates",
@@ -1420,6 +1430,72 @@ async fn admit_provider(
         .admit_provider(&admission, unix_time())
         .map_err(map_store_error)?;
     Ok((StatusCode::CREATED, Json(json!({"admitted": true}))))
+}
+
+fn rails_json(list: &SignedProviderRailsV1) -> Result<serde_json::Value, ApiError> {
+    let record = &list.record;
+    let rails = record
+        .rails
+        .iter()
+        .map(|rail| {
+            Ok(json!({
+                "name": rail.name,
+                "rail_id": encode_hex(&rail.rail_id().map_err(|_| bad_request())?),
+                "currency": String::from_utf8_lossy(&rail.currency),
+                "proof": rail.proof.name(),
+            }))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(json!({
+        "provider_key": encode_hex(&record.provider_key),
+        "sequence": record.sequence,
+        "issued_at": record.issued_at,
+        "rails": rails,
+        "record_hex": encode_hex(&list.encode().map_err(|_| bad_request())?),
+    }))
+}
+
+/// Public: the rails a provider pays out on, each with the proof it will
+/// show the judges if a payout is disputed.
+async fn provider_rails(
+    State(state): State<AppState>,
+    Path(provider_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let provider = decode_fixed::<32>(&provider_hex).map_err(|_| bad_request())?;
+    let list = state
+        .store
+        .provider_rails(provider)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "this provider has published no rails",
+        })?;
+    Ok(Json(rails_json(&list)?))
+}
+
+/// A provider publishes its rails list. The provider's signature on the
+/// list is the proof; it must be for the provider named in the path.
+async fn publish_provider_rails(
+    State(state): State<AppState>,
+    Path(provider_hex): Path<String>,
+    Json(body): Json<HexBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let provider = decode_fixed::<32>(&provider_hex).map_err(|()| bad_request())?;
+    let bytes = decode_hex(&body.record_hex).map_err(|_| bad_request())?;
+    let list = SignedProviderRailsV1::decode(&bytes).map_err(|_| bad_request())?;
+    if list.record.provider_key != provider {
+        return Err(bad_request());
+    }
+    let stored = state
+        .store
+        .publish_provider_rails(&list, unix_time())
+        .map_err(map_store_error)?;
+    let code = if stored {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((code, Json(rails_json(&list)?)))
 }
 
 /// Public: who holds the keys to a pool's collateral.
@@ -1845,6 +1921,107 @@ async fn submit_payment_proof(
     Ok((StatusCode::CREATED, Json(payment_proof_json(&proof))))
 }
 
+fn evidence_filing_json(filing: &EvidenceFiling) -> Result<serde_json::Value, ApiError> {
+    let record = &filing.record.record;
+    Ok(json!({
+        "round": record.round,
+        "party": match record.party {
+            EvidenceParty::Provider => "provider",
+            EvidenceParty::Payer => "payer",
+        },
+        "party_key": encode_hex(&record.party_key),
+        "statement_hash": encode_hex(&record.statement_hash),
+        "bundle_hash": encode_hex(&record.bundle_hash),
+        "filed_at": filing.filed_at,
+        "sealed_to": seal_recipients(&filing.sealed)
+            .map_err(|_| bad_request())?
+            .iter()
+            .map(|key| encode_hex(key))
+            .collect::<Vec<_>>(),
+        "record_hex": encode_hex(&filing.record.encode().map_err(|_| bad_request())?),
+        "bundle_hex": encode_hex(&filing.sealed),
+    }))
+}
+
+fn evidence_status_json(status: &EvidenceStatus) -> serde_json::Value {
+    json!({
+        "round": status.round,
+        "closes_at": status.closes_at,
+        "provider_filed": status.provider_filed,
+        "payer_filed": status.payer_filed,
+        "provider_filed_first_round": status.provider_filed_first_round,
+        "payer_filed_first_round": status.payer_filed_first_round,
+    })
+}
+
+/// Public: every statement filed in an order's dispute. The statements are
+/// sealed: only the judges each one names can open it. Anyone can see who
+/// filed what, and when.
+async fn order_evidence(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let status = state
+        .store
+        .evidence_status(pool_id, order_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no judges have been drawn for this order",
+        })?;
+    let filings = state
+        .store
+        .evidence_filings(pool_id, order_id)
+        .map_err(map_store_error)?
+        .iter()
+        .map(evidence_filing_json)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(json!({
+        "window": evidence_status_json(&status),
+        "filings": filings,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceBody {
+    /// The party's signed ABSL-EVIDENCE/1 record.
+    record_hex: String,
+    /// The statement sealed to the round's judges (ABSL-SEALED/1).
+    bundle_hex: String,
+}
+
+/// The provider or the payer files its statement, sealed to the judges
+/// drawn for the current round.
+async fn submit_evidence(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<EvidenceBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|()| bad_request())?;
+    let record =
+        SignedEvidenceV1::decode(&decode_hex(&body.record_hex).map_err(|_| bad_request())?)
+            .map_err(|_| bad_request())?;
+    if record.record.pool_id != pool_id || record.record.order_id != order_id {
+        return Err(bad_request());
+    }
+    let sealed = decode_hex(&body.bundle_hex).map_err(|_| bad_request())?;
+    let now = unix_time();
+    let filing = state
+        .store
+        .submit_evidence(&record, &sealed, now)
+        .map_err(map_store_error)?;
+    let code = if filing.filed_at == now {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((code, Json(evidence_filing_json(&filing)?)))
+}
+
 /// Who could be drawn as an outside judge, published as soon as the appeal
 /// is seen and before the block that picks among them exists.
 async fn order_judging_candidates(
@@ -1956,6 +2133,20 @@ async fn order_judging(
             .payment_proof(pool_id, order_id)
             .map_err(map_store_error)?
             .is_some(),
+        "evidence": state
+            .store
+            .evidence_status(pool_id, order_id)
+            .map_err(map_store_error)?
+            .map(|status| evidence_status_json(&status)),
+        "rail": state
+            .store
+            .order_rail(pool_id, order_id)
+            .map_err(map_store_error)?
+            .map(|rail| json!({
+                "name": rail.rail_name,
+                "proof_required": rail.proof.name(),
+                "rails_sequence": rail.rails_sequence,
+            })),
     })))
 }
 
@@ -2737,6 +2928,42 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::TopUpWaitsForRefund => ApiError {
             code: StatusCode::CONFLICT,
             message: "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
+        },
+        SequencerStoreError::InvalidProviderRails => ApiError {
+            code: StatusCode::BAD_REQUEST,
+            message: "the rails list is malformed, dated in the future, or not signed by its provider",
+        },
+        SequencerStoreError::StaleProviderRails => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "a newer rails list is already held for this provider",
+        },
+        SequencerStoreError::InvalidEvidence => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the evidence does not fit this order, round or its judges, or is not signed by that side",
+        },
+        SequencerStoreError::EvidenceAlreadyFiled => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "this side has already filed other evidence for this round",
+        },
+        SequencerStoreError::EvidenceWindowClosed => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the evidence window is closed for this side",
+        },
+        SequencerStoreError::EvidenceWindowOpen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "votes open when both sides have filed or 12 hours after the draw",
+        },
+        SequencerStoreError::VoteForSilentParty => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "a side that filed no evidence while the other side did cannot win",
+        },
+        SequencerStoreError::RailNotListed => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the offer's rail is not on the provider's rails list in that currency",
+        },
+        SequencerStoreError::ProviderNotAdmitted => ApiError {
+            code: StatusCode::FORBIDDEN,
+            message: "provider is not admitted",
         },
         SequencerStoreError::InvalidPaymentPreimage => ApiError {
             code: StatusCode::UNPROCESSABLE_ENTITY,

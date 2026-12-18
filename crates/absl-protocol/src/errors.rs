@@ -35,6 +35,9 @@ pub enum ProtocolError {
     InvalidRelayAccess,
     InvalidPayerBlock,
     InvalidLedgerHead,
+    InvalidProviderRails,
+    InvalidEvidence,
+    InvalidSeal,
     InvalidProviderAdmission,
     InvalidCommitteeSeat,
     InvalidJudgeVote,
@@ -98,6 +101,15 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidCommitteeSeat => {
                 "committee seat is malformed, reuses a key across roles, or is not doubly signed"
+            }
+            Self::InvalidEvidence => {
+                "evidence record is malformed or not signed by the party it names"
+            }
+            Self::InvalidSeal => {
+                "sealed statement is malformed, not sealed to this key, or was changed"
+            }
+            Self::InvalidProviderRails => {
+                "provider rails list is malformed, lists a rail twice or without a valid currency, or is not signed by its provider"
             }
             Self::InvalidLedgerHead => {
                 "ledger head is malformed, not signed by its sequencer key, or its countersignature is invalid"

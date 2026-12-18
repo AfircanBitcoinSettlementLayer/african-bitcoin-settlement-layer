@@ -181,6 +181,66 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
     let order_path = format!("/v1/pools/{}/orders/{}", hex(&pool), hex(&ORDER));
     let start = now();
 
+    // 0. The provider is admitted and publishes the rails it pays out on.
+    //    A list signed by someone else is refused.
+    {
+        use absl_protocol::{
+            committee_seat::{ProviderAdmissionV1, SignedProviderAdmissionV1},
+            provider_rails::{ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1},
+        };
+        let admission = SignedProviderAdmissionV1::sign(
+            ProviderAdmissionV1 {
+                chain_genesis_hash: CHAIN,
+                provider_key: xonly(PROVIDER),
+                registrar_key: xonly(SEQUENCER),
+                identity_commitment: [0x1d; 32],
+                registered_at: start - 10,
+                valid_until: start + 86_400,
+            },
+            &secret(PROVIDER),
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+        let (status, _) = post(
+            &app,
+            "/v1/providers",
+            json!({"record_hex": hex(&admission.encode().unwrap())}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rails_path = format!("/v1/providers/{}/rails", hex(&xonly(PROVIDER)));
+        let (status, _) = get(&app, &rails_path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let list = SignedProviderRailsV1::sign(
+            ProviderRailsV1 {
+                chain_genesis_hash: CHAIN,
+                provider_key: xonly(PROVIDER),
+                sequence: 1,
+                issued_at: start,
+                rails: vec![ListedRail {
+                    name: "mpesa-tz".into(),
+                    currency: *b"TZS",
+                    proof: RailProof::OperatorStatement,
+                }],
+            },
+            &secret(PROVIDER),
+        )
+        .unwrap();
+        let body = json!({"record_hex": hex(&list.encode().unwrap())});
+        let wrong_path = format!("/v1/providers/{}/rails", hex(&xonly(PAYER)));
+        let (status, _) = post(&app, &wrong_path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post(&app, &rails_path, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = post(&app, &rails_path, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, shown) = get(&app, &rails_path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["rails"][0]["name"], "mpesa-tz");
+        assert_eq!(shown["rails"][0]["currency"], "TZS");
+        assert_eq!(shown["rails"][0]["proof"], "operator_statement");
+    }
+
     // 1. The payer is admitted, then submits a signed intent.
     let payer_registration = SignedPayerRegistrationV1::sign(
         PayerRegistrationV1 {

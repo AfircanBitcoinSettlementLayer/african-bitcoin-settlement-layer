@@ -69,6 +69,9 @@ use absl_protocol::{
         CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
         SignedProviderAdmissionV1,
     },
+    evidence::{
+        EvidenceParty, EvidenceV1, SignedEvidenceV1, open_statement, seal_context, seal_statement,
+    },
     fiat_offer::{
         DeliveryClass, DeliveryKind, FiatOfferV1, SignedFiatOfferV1, rail_id, recipient_commitment,
     },
@@ -81,6 +84,7 @@ use absl_protocol::{
     pool_block::SignedPoolBlockV1,
     pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
+    provider_rails::{ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1},
     refund::refund_commitment,
     relay_access::{RelayAccessV1, SignedRelayAccessV1},
     terms::TermsV2,
@@ -796,6 +800,43 @@ fn run() -> Step<()> {
             count(key_holders + 1)
         ),
     )?;
+    // The provider publishes the rails it pays out on, each with the proof it
+    // will show the judges if a payout is disputed.
+    let rails = SignedProviderRailsV1::sign(
+        ProviderRailsV1 {
+            chain_genesis_hash: chain_id,
+            provider_key,
+            sequence: 1,
+            issued_at: started,
+            rails: vec![
+                ListedRail {
+                    name: "mpesa-tz".into(),
+                    currency: *b"TZS",
+                    proof: RailProof::OperatorStatement,
+                },
+                ListedRail {
+                    name: "crdb-tz".into(),
+                    currency: *b"TZS",
+                    proof: RailProof::BankStatement,
+                },
+            ],
+        },
+        &keys.secret("provider"),
+    )
+    .map_err(fail("rails"))?;
+    let rails_path = format!("/v1/providers/{}/rails", hex(&provider_key));
+    api.post(
+        &rails_path,
+        &json!({"record_hex": hex(&rails.encode().map_err(fail("encode rails"))?)}),
+        201,
+    )?;
+    let (_, listed) = api.get(&rails_path)?;
+    check(
+        listed["rails"].as_array().map(Vec::len) == Some(2)
+            && listed["rails"][0]["proof"] == "operator_statement"
+            && listed["rails"][1]["proof"] == "bank_statement",
+        "the provider published its rails, each with the proof it will show the judges",
+    )?;
     // At stage two a case goes to registered payers drawn by lot, so other
     // payers must exist.
     let outside: Vec<String> = (1..=OUTSIDE_JUDGE_POOL)
@@ -1146,34 +1187,38 @@ fn run() -> Step<()> {
         &keys.secret("provider"),
     )
     .map_err(fail("invoice binding"))?;
-    let rail = rail_id("mpesa-tz").map_err(fail("rail"))?;
-    let wanted_recipient =
-        recipient_commitment(&rail, &keys.bytes("recipient-salt"), b"+255700000001")
-            .map_err(fail("recipient commitment"))?;
-    let offer = SignedFiatOfferV1::sign(
-        FiatOfferV1 {
-            chain_genesis_hash: chain_id,
-            pool_id,
-            order_id,
-            sats_amount: order_sats,
-            request_commitment,
-            terms_digest,
-            provider_key,
-            payer_key,
-            currency: *b"TZS",
-            local_amount_minor: 7_500_000,
-            rail_id: rail,
-            delivery_kind: DeliveryKind::Money,
-            delivery_class: DeliveryClass::Fast,
-            delivery_window_seconds: 900,
-            recipient_commitment: wanted_recipient,
-            issued_at: created,
-            expires_at: created + 120,
-        },
-        &keys.secret("provider"),
-    )
-    .map_err(fail("fiat offer"))?;
-    let package_with = |invoice_bolt11: String| -> Result<Value, String> {
+    let offer_on = |rail_name: &str| -> Result<SignedFiatOfferV1, String> {
+        let rail = rail_id(rail_name).map_err(fail("rail"))?;
+        let wanted_recipient =
+            recipient_commitment(&rail, &keys.bytes("recipient-salt"), b"+255700000001")
+                .map_err(fail("recipient commitment"))?;
+        SignedFiatOfferV1::sign(
+            FiatOfferV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                sats_amount: order_sats,
+                request_commitment,
+                terms_digest,
+                provider_key,
+                payer_key,
+                currency: *b"TZS",
+                local_amount_minor: 7_500_000,
+                rail_id: rail,
+                delivery_kind: DeliveryKind::Money,
+                delivery_class: DeliveryClass::Fast,
+                delivery_window_seconds: 900,
+                recipient_commitment: wanted_recipient,
+                issued_at: created,
+                expires_at: created + 120,
+            },
+            &keys.secret("provider"),
+        )
+        .map_err(fail("fiat offer"))
+    };
+    let offer = offer_on("mpesa-tz")?;
+    let wanted_recipient = offer.offer.recipient_commitment;
+    let package_on = |invoice_bolt11: String, offer: &SignedFiatOfferV1| -> Result<Value, String> {
         Ok(json!({
             "invoice_bolt11": invoice_bolt11,
             "terms_hex": hex(&terms.encode().map_err(fail("encode terms"))?),
@@ -1181,6 +1226,22 @@ fn run() -> Step<()> {
             "signed_fiat_offer_hex": hex(&offer.encode().map_err(fail("encode offer"))?),
         }))
     };
+    let package_with = |invoice_bolt11: String| package_on(invoice_bolt11, &offer);
+    // The provider never listed tigopesa-tz: an offer on it is refused, even
+    // with a correct invoice.
+    let (unlisted_rail, _) = api.request(
+        "POST",
+        &format!("{order_path}/package"),
+        None,
+        Some(&package_on(
+            invoice(order_sats)?,
+            &offer_on("tigopesa-tz")?,
+        )?),
+    )?;
+    check(
+        unlisted_rail == 409,
+        "an offer on a rail the provider never listed is refused",
+    )?;
     let (not_an_invoice, _) = api.request(
         "POST",
         &format!("{order_path}/package"),
@@ -1461,7 +1522,118 @@ fn run() -> Step<()> {
         .ok_or("the draw has no round")?;
 
     // ------------------------------------------------------------------
-    step(10, "Votes over HTTP: refund, no refund, refund");
+    step(
+        10,
+        "Both sides file sealed statements; then votes over HTTP: refund, no refund, refund",
+    );
+    let sign_vote = |operator: &str, outcome: JudgeOutcome| -> Step<Value> {
+        let signed = SignedJudgeVoteV1::sign(
+            JudgeVoteV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                round,
+                judge_key: keys.public(operator),
+                outcome,
+                reasons_commitment: keys.bytes(&format!("reasons-{operator}")),
+                issued_at: unix_now(),
+            },
+            &keys.secret(operator),
+        )
+        .map_err(fail("sign vote"))?;
+        Ok(json!({"record_hex": hex(&signed.encode().map_err(fail("encode vote"))?)}))
+    };
+    let (early_vote, _) = api.request(
+        "POST",
+        &format!("{order_path}/judging/votes"),
+        None,
+        Some(&sign_vote(&judges[0], JudgeOutcome::Refund)?),
+    )?;
+    check(
+        early_vote == 409,
+        "a vote before either side has filed its statement is refused: the 12 hours for evidence come first",
+    )?;
+    let drawn_keys: Vec<[u8; 32]> = judges.iter().map(|label| keys.public(label)).collect();
+    let file = |party: EvidenceParty, label: &str, statement: &[u8]| -> Step<Value> {
+        let context = seal_context(&pool_id, &order_id, round, party);
+        let sealed = seal_statement(
+            statement,
+            &drawn_keys,
+            &context,
+            &keys.secret(&format!("seal-{label}")),
+            keys.bytes(&format!("content-{label}")),
+            keys.bytes(&format!("nonce-{label}"))[..12]
+                .try_into()
+                .map_err(fail("nonce"))?,
+        )
+        .map_err(fail("seal statement"))?;
+        let record = SignedEvidenceV1::sign(
+            EvidenceV1 {
+                chain_genesis_hash: chain_id,
+                pool_id,
+                order_id,
+                round,
+                party,
+                party_key: keys.public(label),
+                statement_hash: Sha256::digest(statement).into(),
+                bundle_hash: Sha256::digest(&sealed).into(),
+                issued_at: unix_now(),
+            },
+            &keys.secret(label),
+        )
+        .map_err(fail("sign evidence"))?;
+        api.post(
+            &format!("{order_path}/evidence"),
+            &json!({
+                "record_hex": hex(&record.encode().map_err(fail("encode evidence"))?),
+                "bundle_hex": hex(&sealed),
+            }),
+            201,
+        )
+    };
+    let provider_statement: &[u8] =
+        b"Operator statement: payout to the number in the signed offer, reference QFX81K2";
+    let payer_statement: &[u8] = b"My M-Pesa statement shows no deposit for this order";
+    let filed = file(EvidenceParty::Provider, "provider", provider_statement)?;
+    let (_, waiting) = api.get(&format!("{order_path}/judging"))?;
+    check(
+        filed["sealed_to"].as_array().map(Vec::len) == Some(judges.len())
+            && waiting["evidence"]["provider_filed"] == true
+            && waiting["evidence"]["payer_filed"] == false,
+        "the provider files its statement sealed to the drawn judges; votes still wait for the payer",
+    )?;
+    file(EvidenceParty::Payer, "payer", payer_statement)?;
+    let (_, evidence) = api.get(&format!("{order_path}/evidence"))?;
+    let (_, ready) = api.get(&format!("{order_path}/judging"))?;
+    check(
+        evidence["filings"].as_array().map(Vec::len) == Some(2)
+            && ready["evidence"]["closes_at"].as_u64() <= Some(unix_now())
+            && ready["answer_by"].as_u64()
+                <= Some(unix_now() + absl_adapters::sequencer::JUDGE_ANSWER_WINDOW_SECONDS),
+        "the payer files too: the evidence window closes at once and the judges' 12 hours start",
+    )?;
+    // A drawn judge opens both statements and checks them against the
+    // hashes the public record keeps. The service could not open them.
+    let mut opened_both = true;
+    for filing in evidence["filings"].as_array().ok_or("no filings")? {
+        let record = SignedEvidenceV1::decode(&decode_hex(
+            filing["record_hex"].as_str().ok_or("no record")?,
+        )?)
+        .map_err(fail("decode evidence"))?;
+        let sealed = decode_hex(filing["bundle_hex"].as_str().ok_or("no bundle")?)?;
+        let statement = open_statement(
+            &sealed,
+            &record.record.seal_context(),
+            &keys.secret(&judges[0]),
+        )
+        .map_err(fail("open statement"))?;
+        opened_both &= <[u8; 32]>::from(Sha256::digest(&statement)) == record.record.statement_hash
+            && open_statement(&sealed, &record.record.seal_context(), &sequencer).is_err();
+    }
+    check(
+        opened_both,
+        "a drawn judge opens both statements and they match their public hashes; the sequencer's key opens neither",
+    )?;
     let vote = |operator: &str, outcome: JudgeOutcome| -> Step<Value> {
         let at = unix_now();
         let signed = SignedJudgeVoteV1::sign(
@@ -1549,6 +1721,7 @@ fn run() -> Step<()> {
     check(
         judged["decision"]["outcome"] == "refund"
             && judged["sats_paid_proven"] == true
+            && judged["rail"]["proof_required"] == "operator_statement"
             && judged["decision"]["votes_for"] == 2
             && judged["decision"]["votes_hex"].as_array().map(Vec::len) == Some(3),
         "the public route shows a full refund, two of three, with all three votes",

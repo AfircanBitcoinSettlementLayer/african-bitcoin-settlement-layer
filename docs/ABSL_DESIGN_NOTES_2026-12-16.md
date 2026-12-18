@@ -1,6 +1,6 @@
 # Design notes, 16 December 2026: payment proof, evidence, and protecting the provider
 
-**Status:** agreed in discussion. Section 1 is built (16 December 2026); nothing else on this page is built yet. Each item says whether it is decided or still open.
+**Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026); the rest of the page is not built yet. Each item says whether it is decided or still open.
 
 These notes cover three questions that the code does not answer today:
 
@@ -27,6 +27,7 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 
 - **The provider lists its payment rails.** Each provider publishes the kinds of payout it accepts (for example M-Pesa). An order can only use a listed rail.
 - **Each rail names its proof.** A rail is listed together with the proof it requires in a dispute. For M-Pesa that is the operator's record of the transfer: confirmation code, amount, number and time. A rail with no checkable record, such as cash in hand, cannot be listed.
+- **Built 2026-12-18.** A provider signs its list of rails (`ABSL-RAILS/1`, `spec/schemas/provider-rails-v1.md`) and publishes it at `POST /v1/providers/{provider_key}/rails`; anyone can read it there. Each rail carries one of three proofs: the operator's statement (mobile money), the bank's statement, or the biller's receipt (a service such as an electricity token). There is no value for "no proof". A newer list replaces the older one and an old list cannot be replayed. The service refuses an order package whose offer names a rail that is not on the provider's current list in that currency, and each accepted order keeps the rail and proof it was made under; the judging route shows it as `rail.proof_required`.
 - **Both sides hand in a full statement.** A screenshot of one message is easy to edit. So in a dispute:
   - the provider hands in the operator's full statement of its payouts for that day;
   - the payer hands in the receiver's statement for the same period. The receiver is usually the payer's customer, so the payer has to get it from them.
@@ -36,12 +37,12 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 - **Evidence is private.** A statement shows other customers' names and numbers. It goes only to the judges on that case, encrypted. The public record keeps only a hash of it, so the evidence cannot be swapped later and nobody outside can read it.
 - **The wrong-number case.** If the provider's statement shows the payout but the receiver's shows nothing, the money went to another number. The number is fixed in the signed offer before anyone pays, so the judges compare: the provider paid the number in the offer, no refund; the provider paid a different number, full refund.
 - **Faked evidence.** A provider shown to have faked evidence is out of the network for good.
+- **Built 2026-12-18.** Each side files a signed record (`ABSL-EVIDENCE/1`, `spec/schemas/evidence-v1.md`) with the statement sealed to the round's drawn judges at `POST .../evidence`. Only those judges can open it; the service cannot. The record keeps the statement's hash. Votes are refused until both sides have filed or 12 hours have passed; the judges' 12 hours start then. If only one side filed, votes for the other side are refused. If neither filed, the judges decide freely. New judges in a later round get the same statement sealed to them again; a side that did not file in the first round cannot join later.
 
 **Limit, stated plainly:** this is not mathematics like the preimage. A mobile-money operator signs nothing for ABSL. The rules make a lie harder and more costly than paying; they do not make it impossible.
 
 **Still open:**
 - the exact proof each rail needs, rail by rail and country by country;
-- how the statements are encrypted to the judges and how the hash is recorded;
 - what a judge does when a statement cannot be obtained in 12 hours in some region.
 
 ## 3. Protecting the provider's collateral

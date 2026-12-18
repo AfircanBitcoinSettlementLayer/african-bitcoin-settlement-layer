@@ -310,6 +310,31 @@ CREATE TABLE IF NOT EXISTS sequencer_order_relay (
     accepted_at INTEGER CHECK(accepted_at IS NULL OR accepted_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_evidence (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    round INTEGER NOT NULL CHECK(round BETWEEN 1 AND 4),
+    party INTEGER NOT NULL CHECK(party IN (1, 2)),
+    record BLOB NOT NULL,
+    sealed BLOB NOT NULL,
+    filed_at INTEGER NOT NULL CHECK(filed_at > 0),
+    PRIMARY KEY (pool_id, order_id, round, party)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_provider_rails (
+    provider_key BLOB PRIMARY KEY CHECK(length(provider_key) = 32),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    encoded BLOB NOT NULL,
+    received_at INTEGER NOT NULL CHECK(received_at > 0)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_order_rails (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    rail_name TEXT NOT NULL,
+    rail_id BLOB NOT NULL CHECK(length(rail_id) = 32),
+    proof INTEGER NOT NULL CHECK(proof BETWEEN 1 AND 3),
+    rails_sequence INTEGER NOT NULL CHECK(rails_sequence > 0),
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_payment_proofs (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -425,6 +450,25 @@ pub enum SequencerStoreError {
     TopUpAlreadyOpen,
     /// The preimage does not hash to the payment hash in the order's Terms.
     InvalidPaymentPreimage,
+    /// The rails list is malformed or not signed by its provider.
+    InvalidProviderRails,
+    /// The evidence record or its sealed statement does not fit the order,
+    /// the round or its judges.
+    InvalidEvidence,
+    /// The party has already filed something else for this round.
+    EvidenceAlreadyFiled,
+    /// The round's evidence window has closed, or this party may not file in
+    /// it.
+    EvidenceWindowClosed,
+    /// Votes are refused until the evidence window closes.
+    EvidenceWindowOpen,
+    /// A vote for a side that filed nothing while the other side filed.
+    VoteForSilentParty,
+    /// A rails list must have a higher sequence than the one already held.
+    StaleProviderRails,
+    /// The offer names a rail the provider has not listed, or lists in
+    /// another currency.
+    RailNotListed,
     /// The pool has no signed head with this hash.
     UnknownLedgerHead,
     /// The countersignature is not a key holder's of this pool over this
@@ -592,6 +636,30 @@ impl std::fmt::Display for SequencerStoreError {
                 "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
             ),
             Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
+            Self::InvalidEvidence => f.write_str(
+                "the evidence does not fit this order, round or its judges, or is not signed by the party",
+            ),
+            Self::EvidenceAlreadyFiled => {
+                f.write_str("this party has already filed other evidence for this round")
+            }
+            Self::EvidenceWindowClosed => {
+                f.write_str("the evidence window is closed for this party")
+            }
+            Self::EvidenceWindowOpen => f.write_str(
+                "votes open when both sides have filed their evidence or 12 hours after the draw",
+            ),
+            Self::VoteForSilentParty => f.write_str(
+                "a side that filed no evidence while the other side did cannot win",
+            ),
+            Self::InvalidProviderRails => f.write_str(
+                "the rails list is malformed, dated in the future, or not signed by its provider",
+            ),
+            Self::StaleProviderRails => f.write_str(
+                "a newer rails list is already held for this provider",
+            ),
+            Self::RailNotListed => f.write_str(
+                "the offer's rail is not on the provider's rails list in that currency",
+            ),
             Self::InvalidPaymentPreimage => f.write_str(
                 "the preimage does not hash to the payment hash in the order's Terms",
             ),
@@ -1493,6 +1561,14 @@ impl SqliteSequencerStore {
         {
             return Err(SequencerStoreError::NotADrawnJudge);
         }
+        evidence::check_vote_against_evidence(
+            &transaction,
+            pool_id,
+            order_id,
+            &draw,
+            record.outcome,
+            now,
+        )?;
         let encoded = vote.encode()?;
         let existing: Option<Vec<u8>> = transaction
             .query_row(
@@ -3906,6 +3982,14 @@ impl SqliteSequencerStore {
         {
             return Err(SequencerStoreError::FiatOfferExpired);
         }
+        rails::bind_order_rail(
+            &transaction,
+            pool_id,
+            order_id,
+            provider_key,
+            package.offer.offer.rail_id,
+            package.offer.offer.currency,
+        )?;
         transaction.execute(
             "UPDATE sequencer_order_relay SET bolt11=?3, terms=?4, signed_binding=?5, signed_offer=?6, delivered_at=?7 WHERE pool_id=?1 AND order_id=?2",
             params![
@@ -5004,9 +5088,8 @@ fn write_judge_draw(
             outside_judges_per_case(context.stage),
         ),
     };
-    let deadline = now
-        .checked_add(JUDGE_ANSWER_WINDOW_SECONDS)
-        .ok_or(SequencerStoreError::IntegerRange)?;
+    let deadline =
+        evidence::new_draw_deadline(transaction, pool_id, order_id, round, &judges, now)?;
     transaction.execute(
         "INSERT INTO sequencer_judge_draws(pool_id, order_id, round, step, entropy, opened_at, deadline) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
@@ -5688,6 +5771,12 @@ mod heads;
 pub use heads::WitnessedHead;
 mod payment;
 pub use payment::PaymentProof;
+mod rails;
+pub use rails::OrderRail;
+mod evidence;
+pub use evidence::{
+    EVIDENCE_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, MAX_SEALED_STATEMENT_BYTES,
+};
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
 

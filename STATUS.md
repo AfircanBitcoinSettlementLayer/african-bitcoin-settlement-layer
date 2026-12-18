@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 275 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 287 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -34,6 +34,8 @@ Neither means safe for real money.
 | Record checker | `abslctl check-pool` replays a pool's whole public record with no key and no trust in the daemon. | Signet |
 | Signed heads | The sequencer signs where each pool's record stands. The pool's key holders countersign and keep it, so a second record or hidden entries can be proven (`abslctl witness-head`, `abslctl prove-fault`). | Signet |
 | Proof of payment | The service reads the Lightning invoice itself and refuses one that does not match the signed Terms. A payer proves the sats were paid by showing the invoice's preimage; a wrong one is refused. | Signet, with the run playing the provider's Lightning node; the invoice reader is tested against invoices from the BOLT11 specification |
+| Payment rails | A provider signs and publishes the rails it pays out on, each with the proof it will show the judges. An order can only use a listed rail, and keeps the proof it was accepted under. | Signet, stage 1 (18 December 2026) |
+| Evidence and the two clocks | Each side files its statement sealed to the drawn judges; only they can open it, and the public record keeps its hash. Votes wait until both sides have filed or 12 hours have passed. A side that files nothing while the other files cannot win. | Signet, stage 1 (18 December 2026) |
 | Payer rules | Payer registration, a limit per payer, and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
 
@@ -47,7 +49,6 @@ In the order they are planned.
 
 Decided on 16 December 2026 and written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_2026-12-16.md):
 
-- **Evidence the fiat was delivered:** providers list their payment rails, each rail names its proof, both sides hand in full statements seen only by the judges, and evidence has its own 12 hours before the judges' 12 hours.
 - **Protecting the provider:** the provider signs each order's refund in advance and the pool needs its signature as well as the key holders', so key holders can only complete a refund for a real order and its exact amount. The pool is held as 20 notes so one refund does not disturb the others, and each refund is signed at three fee levels.
 
 ### Next

@@ -340,7 +340,54 @@ fn setup_with(
     // A third payer, so tests can offer an order to a pool that two payers
     // have already filled without tripping the per-payer limit.
     admit_payer(&store, [1; 32], &secret(25), &sequencer_secret);
+    // The provider is admitted and publishes the rails it pays out on.
+    admit_provider_with_rails(&store, &secret(20), &sequencer_secret);
     (store, pool_id)
+}
+
+fn admit_provider_with_rails(
+    store: &SqliteSequencerStore,
+    provider_secret: &SecretKey,
+    sequencer_secret: &SecretKey,
+) {
+    use absl_protocol::{
+        committee_seat::{ProviderAdmissionV1, SignedProviderAdmissionV1},
+        provider_rails::{ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1},
+    };
+    store
+        .admit_provider(
+            &SignedProviderAdmissionV1::sign(
+                ProviderAdmissionV1 {
+                    chain_genesis_hash: [1; 32],
+                    provider_key: xonly(provider_secret),
+                    registrar_key: xonly(sequencer_secret),
+                    identity_commitment: [0x1d; 32],
+                    registered_at: 1,
+                    valid_until: 30 * 86_400 + 1,
+                },
+                provider_secret,
+                sequencer_secret,
+            )
+            .unwrap(),
+            50,
+        )
+        .unwrap();
+    let rails = SignedProviderRailsV1::sign(
+        ProviderRailsV1 {
+            chain_genesis_hash: [1; 32],
+            provider_key: xonly(provider_secret),
+            sequence: 1,
+            issued_at: 50,
+            rails: vec![ListedRail {
+                name: "mpesa-tz".into(),
+                currency: *b"TZS",
+                proof: RailProof::OperatorStatement,
+            }],
+        },
+        provider_secret,
+    )
+    .unwrap();
+    assert!(store.publish_provider_rails(&rails, 50).unwrap());
 }
 
 /// Register `payer_secret`'s key as a payer, admitted by the sequencer key.
@@ -1666,4 +1713,150 @@ fn fee_gauge_limits_new_orders_to_what_the_reserve_can_refund() {
         store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, stale_at - 1), stale_at),
         Err(SequencerStoreError::FeeReserveInsufficient)
     ));
+}
+
+#[test]
+fn an_order_can_only_use_a_rail_its_provider_listed_with_a_proof() {
+    use absl_protocol::provider_rails::{
+        ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1,
+    };
+    let (store, pool_id) = setup();
+    let intent = signed_intent(pool_id, 131, 132);
+    store.submit_intent(&intent, 110).unwrap();
+    let block = store
+        .commit_next_block(pool_id, 120, 120, &secret(21))
+        .unwrap()
+        .unwrap();
+    // The package's offer pays out on mpesa-tz in TZS.
+    let package = provider_package(&block, &intent);
+    let list = |sequence: u64, rails: Vec<(&str, [u8; 3], RailProof)>, issued_at: u64| {
+        SignedProviderRailsV1::sign(
+            ProviderRailsV1 {
+                chain_genesis_hash: [1; 32],
+                provider_key: xonly(&secret(20)),
+                sequence,
+                issued_at,
+                rails: rails
+                    .into_iter()
+                    .map(|(name, currency, proof)| ListedRail {
+                        name: name.into(),
+                        currency,
+                        proof,
+                    })
+                    .collect(),
+            },
+            &secret(20),
+        )
+        .unwrap()
+    };
+    let deliver = || store.deliver_order_package(pool_id, [131; 32], &package, 130);
+
+    // The fixture listed mpesa-tz. The provider replaces the list with one
+    // that does not have it: the order's rail is no longer offered.
+    assert!(
+        store
+            .publish_provider_rails(
+                &list(
+                    2,
+                    vec![("tigopesa-tz", *b"TZS", RailProof::OperatorStatement)],
+                    60
+                ),
+                60
+            )
+            .unwrap()
+    );
+    assert!(matches!(deliver(), Err(SequencerStoreError::RailNotListed)));
+    // An old list cannot be replayed to bring the rail back.
+    assert!(matches!(
+        store.publish_provider_rails(
+            &list(
+                1,
+                vec![("mpesa-tz", *b"TZS", RailProof::OperatorStatement)],
+                70
+            ),
+            70
+        ),
+        Err(SequencerStoreError::StaleProviderRails)
+    ));
+    // Listed in another currency is not the same rail.
+    store
+        .publish_provider_rails(
+            &list(
+                3,
+                vec![("mpesa-tz", *b"KES", RailProof::OperatorStatement)],
+                80,
+            ),
+            80,
+        )
+        .unwrap();
+    assert!(matches!(deliver(), Err(SequencerStoreError::RailNotListed)));
+    // A list dated in the future, or signed for someone not admitted, is
+    // refused.
+    assert!(matches!(
+        store.publish_provider_rails(
+            &list(
+                4,
+                vec![("mpesa-tz", *b"TZS", RailProof::OperatorStatement)],
+                1_000
+            ),
+            80
+        ),
+        Err(SequencerStoreError::InvalidProviderRails)
+    ));
+    let stranger = SignedProviderRailsV1::sign(
+        ProviderRailsV1 {
+            chain_genesis_hash: [1; 32],
+            provider_key: xonly(&secret(77)),
+            sequence: 1,
+            issued_at: 80,
+            rails: vec![ListedRail {
+                name: "mpesa-tz".into(),
+                currency: *b"TZS",
+                proof: RailProof::OperatorStatement,
+            }],
+        },
+        &secret(77),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.publish_provider_rails(&stranger, 80),
+        Err(SequencerStoreError::ProviderNotAdmitted)
+    ));
+
+    // Listed again in TZS: the package is accepted, and the order keeps the
+    // rail and proof it was accepted under.
+    let current = list(
+        5,
+        vec![
+            ("mpesa-tz", *b"TZS", RailProof::OperatorStatement),
+            ("luku-tz", *b"TZS", RailProof::BillerReceipt),
+        ],
+        90,
+    );
+    assert!(store.publish_provider_rails(&current, 90).unwrap());
+    // The same list again changes nothing.
+    assert!(!store.publish_provider_rails(&current, 95).unwrap());
+    assert!(store.order_rail(pool_id, [131; 32]).unwrap().is_none());
+    deliver().unwrap();
+    let bound = store.order_rail(pool_id, [131; 32]).unwrap().unwrap();
+    assert_eq!(bound.rail_name, "mpesa-tz");
+    assert_eq!(bound.proof, RailProof::OperatorStatement);
+    assert_eq!(bound.rails_sequence, 5);
+    // A later list that drops the rail does not change an accepted order.
+    store
+        .publish_provider_rails(
+            &list(6, vec![("luku-tz", *b"TZS", RailProof::BillerReceipt)], 100),
+            100,
+        )
+        .unwrap();
+    assert_eq!(store.order_rail(pool_id, [131; 32]).unwrap(), Some(bound));
+    assert_eq!(
+        store
+            .provider_rails(xonly(&secret(20)))
+            .unwrap()
+            .unwrap()
+            .record
+            .sequence,
+        6
+    );
 }

@@ -15,12 +15,14 @@
 - [`pool-succession-v1.md`](pool-succession-v1.md): how the collateral left after a refund is registered as the pool, what happens to open orders, and the top-up.
 - [`fee-gauge-v1.md`](fee-gauge-v1.md): draft fee-reserve gauge: payout size model, feerate reading, and the admission rule.
 - [`ledger-head-v1.md`](ledger-head-v1.md): draft sequencer-signed ledger head, the key holders' countersignature, and when two heads prove the sequencer showed two records.
+- [`provider-rails-v1.md`](provider-rails-v1.md): draft provider-signed list of the rails it pays out on, each with the proof it will show in a dispute.
 - [`payer-block-v1.md`](payer-block-v1.md): draft provider-signed payer block, the per-payer limit, and the public pool status route.
 - [`relay-access-v1.md`](relay-access-v1.md): draft signed access record and the sequencer's private order relay routes (intent, invoice package, fiat offer, acceptance).
 - [`payer-registration-v1.md`](payer-registration-v1.md): draft registration for the single payer role; required before any order intent is queued.
 - [`refund-commitment-v2.md`](refund-commitment-v2.md): on-chain refund-script commitment.
 - [`payer-receipt-v1.md`](payer-receipt-v1.md): payer-signed payment claim, not settlement proof.
 - [`exposure-checkpoint-fork-v1.md`](exposure-checkpoint-fork-v1.md): provider log entries, optional checkpoints, fork evidence, and deterministic reconciliation summary.
+- [`evidence-v1.md`](evidence-v1.md): a side's signed evidence record and its statement sealed to the drawn judges; the two clocks.
 - [`dispute-vote-v1.md`](dispute-vote-v1.md): draft BIP340-signed dispute ballot commit/reveal records.
 - [`dispute-case-event-v1.md`](dispute-case-event-v1.md): initial signed, append-only case-event envelope for Block 6.
 - [`../vectors/dispute-v1/`](../vectors/dispute-v1/): self-generated Block 5 signed-ballot, entropy, panel-selection, and frozen-panel-commitment vectors.
