@@ -64,6 +64,7 @@ use absl_adapters::{
 use absl_engine::capacity::{
     FEE_CEILING_SAT_PER_VB, PAYOUT_SIZE_MODEL_V1, required_fee_reserve_sats,
 };
+use absl_engine::committee::NOTES_PER_POOL;
 use absl_protocol::{
     committee_seat::{
         CommitteeSeatV1, ProviderAdmissionV1, SeatHolderClass, SignedCommitteeSeatV1,
@@ -310,7 +311,7 @@ fn legacy_bytes(transaction: &Transaction) -> Vec<u8> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/19] {title}");
+    println!("\n[{number:>2}/21] {title}");
 }
 
 /// 1000000 as "1,000,000".
@@ -771,10 +772,50 @@ fn run() -> Step<()> {
     );
     let sequencer = keys.secret("sequencer");
     let sequencer_key = keys.public("sequencer");
+    // Every key the run hands to a program is in a file locked with a
+    // passphrase: the daemon's and each key holder's operator key.
+    let passphrase_file = work_dir.join(format!("absl-daemon-run-{started}-passphrase"));
+    std::fs::write(&passphrase_file, "absl signet run passphrase\n")
+        .map_err(fail("passphrase file"))?;
+    let lock_key = |name: &str, secret: &SecretKey| -> Step<PathBuf> {
+        let path = work_dir.join(format!("absl-daemon-run-{started}-{name}.key"));
+        let locked = Command::new(&abslctl_binary)
+            .args(["key", "lock", "--out"])
+            .arg(&path)
+            .env("ABSL_KEY_TO_LOCK_HEX", hex(&secret.secret_bytes()))
+            .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+        if !locked.status.success() {
+            return Err(format!(
+                "abslctl key lock failed: {}",
+                String::from_utf8_lossy(&locked.stderr).trim()
+            ));
+        }
+        Ok(path)
+    };
+    let sequencer_key_file = lock_key("sequencer", &sequencer)?;
+    let sequencer_file_text =
+        std::fs::read_to_string(&sequencer_key_file).map_err(fail("key file"))?;
+    check(
+        sequencer_file_text.starts_with("ABSL-KEY/1 ")
+            && !sequencer_file_text.contains(&hex(&sequencer.secret_bytes())),
+        "the sequencer key is kept in a file locked with a passphrase, never in the clear",
+    )?;
     let daemon_settings = |pools: &Path| -> Vec<(&'static str, String)> {
         vec![
             ("ABSL_SEQUENCER_DB", database.display().to_string()),
-            ("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes())),
+            (
+                "ABSL_SEQUENCER_KEY_FILE",
+                sequencer_key_file.display().to_string(),
+            ),
+            (
+                "ABSL_KEY_PASSPHRASE_FILE",
+                passphrase_file.display().to_string(),
+            ),
+            // The run cannot wait three weeks: payers get a minute to
+            // appeal after the provider asks to leave.
+            ("ABSL_EXIT_WINDOW_SECONDS", "60".to_owned()),
             ("ABSL_SEQUENCER_BIND", bind.clone()),
             ("ABSL_BITCOIN_PRIMARY_RPC_ADDR", node1_rpc.clone()),
             ("ABSL_BITCOIN_PRIMARY_COOKIE", cookie1.display().to_string()),
@@ -979,11 +1020,24 @@ fn run() -> Step<()> {
         unsigned == 401,
         "a register-pool request without the sequencer key's signature is refused",
     )?;
-    let command = Command::new(&abslctl_binary)
+    // A key handed over in the clear is refused.
+    let plain = Command::new(&abslctl_binary)
         .args(["register-pool", "--pool"])
         .arg(&entry_file)
         .args(["--fee-reserve", &fee_reserve.to_string(), "--daemon", &bind])
         .env("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes()))
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    check(
+        !plain.status.success() && String::from_utf8_lossy(&plain.stderr).contains("in the clear"),
+        "a sequencer key given in the clear is refused",
+    )?;
+    let command = Command::new(&abslctl_binary)
+        .args(["register-pool", "--pool"])
+        .arg(&entry_file)
+        .args(["--fee-reserve", &fee_reserve.to_string(), "--daemon", &bind])
+        .env("ABSL_SEQUENCER_KEY_FILE", &sequencer_key_file)
+        .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
         .output()
         .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
     for line in String::from_utf8_lossy(&command.stdout).lines() {
@@ -1008,7 +1062,8 @@ fn run() -> Step<()> {
         .args(["register-pool", "--pool"])
         .arg(&entry_file)
         .args(["--fee-reserve", &fee_reserve.to_string(), "--daemon", &bind])
-        .env("ABSL_SEQUENCER_KEY_HEX", hex(&sequencer.secret_bytes()))
+        .env("ABSL_SEQUENCER_KEY_FILE", &sequencer_key_file)
+        .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
         .output()
         .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
     check(
@@ -1099,17 +1154,21 @@ fn run() -> Step<()> {
     check(true, "the daemon committed a block that accepts the order")?;
     // The first key holder checks the record, countersigns the sequencer's
     // signed head and keeps it.
-    let witness = |operator: &str, state: &Path| {
+    let witness = |operator: &str, state: &Path| -> Step<std::process::Output> {
+        let key_file = work_dir.join(format!("absl-daemon-run-{started}-{operator}.key"));
+        let key_file = if key_file.exists() {
+            key_file
+        } else {
+            lock_key(operator, &keys.secret(operator))?
+        };
         Command::new(&abslctl_binary)
             .args(["witness-head", "--pool", &pool_hex, "--sequencer-key"])
             .arg(hex(&sequencer_key))
             .arg("--state")
             .arg(state)
             .args(["--daemon", &bind])
-            .env(
-                "ABSL_WITNESS_KEY_HEX",
-                hex(&keys.secret(operator).secret_bytes()),
-            )
+            .env("ABSL_WITNESS_KEY_FILE", &key_file)
+            .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
             .output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
@@ -2597,6 +2656,342 @@ fn run() -> Step<()> {
         !check_with(&keys.public("someone-else"))?.status.success(),
         "checked against any other sequencer key, the same record is rejected",
     )?;
+    // ------------------------------------------------------------------
+    step(
+        20,
+        "The provider renews its free notes with the key holders, so no note's six-month door opens while the pool runs",
+    );
+    let renewal_route = format!("/v1/pools/{full_hex}/renewal");
+    let (_, ages) = api.get(&renewal_route)?;
+    let oldest = ages["oldest_note_height"]
+        .as_u64()
+        .ok_or("no note heights")?;
+    check(
+        ages["notes"].as_array().map(Vec::len) == Some(NOTES_PER_POOL)
+            && ages["tip_height"].is_u64()
+            && ages["door_opens_height"].as_u64() == Some(oldest + 26_280)
+            && ages["renew_from_height"].as_u64() == Some(oldest + 17_520),
+        &format!(
+            "the service knows each note's block: the oldest was made in block {oldest}; due for renewal from block {}, the provider's door opens at block {}",
+            oldest + 17_520,
+            oldest + 26_280
+        ),
+    )?;
+    let held_by_orders = ages["notes"].as_array().map_or(0, |notes| {
+        notes
+            .iter()
+            .filter(|note| note["held_by_an_order"] == true)
+            .count()
+    });
+    let (renew_code, asked_renewal) =
+        api.post_signed(&renewal_route, &json!({}), &keys.secret("provider"))?;
+    if renew_code != 201 {
+        return Err(format!(
+            "the renewal was not opened: {renew_code} {asked_renewal}\ndaemon log:\n{}",
+            daemon.log_tail()
+        ));
+    }
+    let renewal = &asked_renewal["renewal"];
+    let renewed_notes = renewal["renewed_notes"]
+        .as_u64()
+        .ok_or("no renewed notes")? as usize;
+    let renewal_fee = renewal["miner_fee_sats"].as_u64().ok_or("no renewal fee")?;
+    check(
+        held_by_orders >= 1 && renewed_notes + held_by_orders == NOTES_PER_POOL,
+        &format!(
+            "the renewal takes the {renewed_notes} free notes; the {} held by the open order stay, as its refund was signed on them",
+            notes_text(held_by_orders)
+        ),
+    )?;
+    let renewal_sighashes: Vec<[u8; 32]> = renewal["sighashes"]
+        .as_array()
+        .ok_or("no renewal sighashes")?
+        .iter()
+        .map(|sighash| {
+            decode_hex(sighash.as_str().unwrap_or_default())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or("a renewal sighash is not 32 bytes".to_owned())
+        })
+        .collect::<Step<_>>()?;
+    let sign_renewal = |label: &str| -> Step<Value> {
+        let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
+        let signatures: Vec<String> = renewal_sighashes
+            .iter()
+            .map(|sighash| {
+                hex(&secp
+                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(*sighash), &keypair)
+                    .serialize())
+            })
+            .collect();
+        api.post(
+            &format!("{renewal_route}/signatures"),
+            &json!({
+                "committee_key_hex": hex(&keys.public(label)),
+                "signatures_hex": signatures,
+            }),
+            202,
+        )
+    };
+    let mut renewal_state = Value::Null;
+    for label in &committee[..threshold] {
+        renewal_state = sign_renewal(label)?;
+    }
+    check(
+        renewal_state["renewal"]["complete"] == false,
+        &format!(
+            "{} key holders alone cannot renew the notes: the provider must sign too",
+            count(threshold)
+        ),
+    )?;
+    let renewal_state = sign_renewal("provider")?;
+    check(
+        renewal_state["renewal"]["complete"] == true,
+        "with the provider's signature the renewal is complete",
+    )?;
+    let renewal_txid_shown = renewal_state["renewal"]["txid"]
+        .as_str()
+        .ok_or("no renewal txid")?
+        .to_owned();
+    println!("        renewal transaction: {renewal_txid_shown}");
+    let renewal_txid = Txid::from_str(&renewal_txid_shown)
+        .map_err(fail("renewal txid"))?
+        .to_byte_array();
+    let renewal_unsigned: Transaction = deserialize(&decode_hex(
+        renewal["raw_transaction_hex"]
+            .as_str()
+            .ok_or("no renewal transaction")?,
+    )?)
+    .map_err(fail("renewal transaction"))?;
+    let renewed_input = PoolOutPointV1 {
+        txid: renewal_unsigned.input[0]
+            .previous_output
+            .txid
+            .to_byte_array(),
+        vout: renewal_unsigned.input[0].previous_output.vout,
+    };
+    let renewal_seen = chain.settle(|| {
+        let first = node1.get_spending_transaction(renewed_input).ok()??;
+        let second = node2.get_spending_transaction(renewed_input).ok()??;
+        (first.txid == renewal_txid && second.txid == renewal_txid).then_some(())
+    });
+    check(
+        renewal_seen.is_some(),
+        "both nodes accepted the renewal: the provider's and the key holders' signatures are valid on every note",
+    )?;
+    chain.mine(REFUND_CONFIRMATIONS)?;
+    let renewed_status = api
+        .wait_for(
+            &format!("/v1/pools/{full_hex}/status"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, status| status["successor_pool_id"].is_string(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon did not register the renewed pool; daemon log:\n{}",
+                daemon.log_tail()
+            )
+        })?;
+    let live_hex = field(&renewed_status, "successor_pool_id")?.to_owned();
+    println!("        renewed pool id: {live_hex}");
+    let live_collateral = pool_sats - renewal_fee;
+    let live = api
+        .wait_for(
+            &format!("/v1/pools/{live_hex}/status"),
+            4 * DAEMON_TICK_SECONDS,
+            |code, _| code == 200,
+        )
+        .ok_or("the renewed pool has no status")?;
+    check(
+        live["collateral_sats"].as_u64() == Some(live_collateral),
+        &format!(
+            "six confirmations: the renewed notes are the pool, {} sats after a {renewal_fee}-sat fee taken from one note",
+            sats(live_collateral)
+        ),
+    )?;
+    let (_, renewed_ages) = api.get(&format!("/v1/pools/{live_hex}/renewal"))?;
+    let made_again = renewed_ages["notes"].as_array().map_or(0, |notes| {
+        notes
+            .iter()
+            .filter(|note| {
+                note["made_at_height"]
+                    .as_u64()
+                    .is_some_and(|height| height > oldest)
+            })
+            .count()
+    });
+    check(
+        made_again == renewed_notes,
+        &format!(
+            "the {renewed_notes} renewed notes start their six months again from the renewal's block"
+        ),
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        21,
+        "The provider leaves: no new orders, a window for appeals, then the key holders sign its notes back",
+    );
+    let full_hex = live_hex;
+    let full_path = format!("/v1/pools/{full_hex}");
+    let full_id: [u8; 32] = decode_hex(&full_hex)?
+        .try_into()
+        .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
+    let (exit_code, exit) = api.post_signed(
+        &format!("{full_path}/exit"),
+        &json!({}),
+        &keys.secret("provider"),
+    )?;
+    check(
+        exit_code == 201 && exit["release_after"].is_u64(),
+        "the provider asked to leave; payers have the appeal window (one minute in this run, three weeks for real)",
+    )?;
+    let third_at = unix_now();
+    let third_intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: full_id,
+            order_id: keys.bytes("order-3"),
+            sats_amount: order_sats,
+            refund_commitment: refund_commitment(
+                &chain_id,
+                &keys.bytes("refund-salt-3"),
+                refund_script.as_bytes(),
+            )
+            .map_err(fail("refund commitment"))?,
+            wallet_nonce: keys.bytes("wallet-nonce-3"),
+        },
+        third_at - 1,
+        third_at + 150,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("third order intent"))?;
+    let (third_code, _) = api.request(
+        "POST",
+        "/v1/intents",
+        None,
+        Some(&json!({"record_hex": hex(&third_intent.encode().map_err(fail("encode intent"))?)})),
+    )?;
+    check(
+        third_code == 409,
+        "a new order for the leaving pool is refused",
+    )?;
+    let release_route = format!("{full_path}/exit/release");
+    let release_body = json!({"payout_script_pubkey_hex": hex(provider_script.as_bytes())});
+    let (early_code, _) =
+        api.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+    check(
+        early_code == 409,
+        "the notes cannot be released while the appeal window runs",
+    )?;
+    let release_after = exit["release_after"].as_u64().ok_or("no release time")?;
+    let wait = release_after.saturating_sub(unix_now()) + 2;
+    println!("        waiting {wait} seconds for the appeal window to close...");
+    std::thread::sleep(Duration::from_secs(wait));
+    let (release_code, opened) =
+        api.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+    if release_code != 201 {
+        return Err(format!(
+            "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
+            daemon.log_tail()
+        ));
+    }
+    let release = &opened["release"];
+    let release_sighashes: Vec<[u8; 32]> = release["sighashes"]
+        .as_array()
+        .ok_or("no release sighashes")?
+        .iter()
+        .map(|sighash| {
+            decode_hex(sighash.as_str().unwrap_or_default())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or("a release sighash is not 32 bytes".to_owned())
+        })
+        .collect::<Step<_>>()?;
+    let released_sats = release["released_sats"]
+        .as_u64()
+        .ok_or("no released sats")?;
+    let release_fee = release["miner_fee_sats"].as_u64().ok_or("no release fee")?;
+    check(
+        release_sighashes.len() == NOTES_PER_POOL && released_sats + release_fee == live_collateral,
+        &format!(
+            "the window is over and nothing is open: one transaction returns all twenty notes, {} sats to the provider after a {release_fee}-sat fee",
+            sats(released_sats)
+        ),
+    )?;
+    let sign_release = |label: &str| -> Step<Value> {
+        let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
+        let signatures: Vec<String> = release_sighashes
+            .iter()
+            .map(|sighash| {
+                hex(&secp
+                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(*sighash), &keypair)
+                    .serialize())
+            })
+            .collect();
+        api.post(
+            &format!("{full_path}/exit/signatures"),
+            &json!({
+                "committee_key_hex": hex(&keys.public(label)),
+                "signatures_hex": signatures,
+            }),
+            202,
+        )
+    };
+    let mut signed_release = Value::Null;
+    for label in &committee[..threshold] {
+        signed_release = sign_release(label)?;
+    }
+    check(
+        signed_release["release"]["complete"] == false,
+        &format!(
+            "{} key holders alone cannot release the notes: the provider must sign too",
+            count(threshold)
+        ),
+    )?;
+    let signed_release = sign_release("provider")?;
+    check(
+        signed_release["release"]["complete"] == true,
+        "with the provider's signature the release is complete",
+    )?;
+    let release_txid_shown = signed_release["release"]["txid"]
+        .as_str()
+        .ok_or("no release txid")?
+        .to_owned();
+    println!("        release transaction: {release_txid_shown}");
+    let release_txid = Txid::from_str(&release_txid_shown)
+        .map_err(fail("release txid"))?
+        .to_byte_array();
+    let first_note = PoolOutPointV1 {
+        txid: renewal_txid,
+        vout: 0,
+    };
+    let release_seen = chain.settle(|| {
+        let first = node1.get_spending_transaction(first_note).ok()??;
+        let second = node2.get_spending_transaction(first_note).ok()??;
+        (first.txid == release_txid && second.txid == release_txid).then_some(())
+    });
+    check(
+        release_seen.is_some(),
+        "both nodes accepted the release: the provider's and the key holders' signatures are valid on every note",
+    )?;
+    chain.mine(REFUND_CONFIRMATIONS)?;
+    api.wait_for(
+        &format!("{full_path}/exit"),
+        8 * DAEMON_TICK_SECONDS,
+        |_, exit| exit["release"]["released_at"].is_u64(),
+    )
+    .ok_or_else(|| {
+        format!(
+            "the daemon did not record the release; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
+    check(
+        true,
+        "six confirmations: the daemon records that the provider has left",
+    )?;
+
     // For the checker's own tests: save what the daemon published.
     if let Ok(target) = std::env::var("ABSL_LIVE_SAVE_RECORD") {
         let mut paths = vec![
@@ -2645,6 +3040,8 @@ fn run() -> Step<()> {
     println!("  successor collateral  {leftover} sats");
     println!("  top-up transaction    {top_up_txid_shown}");
     println!("  top-up miner fee      {top_up_fee} sats, paid by the provider");
+    println!("  renewal transaction   {renewal_txid_shown}");
+    println!("  exit release          {release_txid_shown}");
     println!("  ledger database       {}", database.display());
     println!("  daemon log            {}", daemon_log.display());
     Ok(())

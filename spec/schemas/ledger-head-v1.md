@@ -53,7 +53,7 @@ Two heads of which one extends the other, or the same position signed twice at d
 
 ## 5. What a key holder does
 
-`abslctl witness-head --pool <id> --sequencer-key <key> --state <file>`, with the operator key in `ABSL_WITNESS_KEY_HEX`:
+`abslctl witness-head --pool <id> --sequencer-key <key> --state <file>`, with the operator key in the locked key file `ABSL_WITNESS_KEY_FILE` (see `abslctl key`):
 
 1. reads the service's latest signed head, then replays the pool's whole public record, as `abslctl check-pool` does;
 2. checks that the record contains that head, and the head kept in the state file from last time;

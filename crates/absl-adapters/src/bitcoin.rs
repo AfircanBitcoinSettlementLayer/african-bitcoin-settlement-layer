@@ -826,6 +826,9 @@ pub struct VerifiedPoolCollateral {
     /// The value of each output, in the order the request listed them.
     /// Empty where the verifier does not report them.
     pub note_values: Vec<u64>,
+    /// The block each output was confirmed in, in the same order. Empty
+    /// where the verifier does not report them.
+    pub note_heights: Vec<u32>,
     pub tip_height: u32,
     pub lowest_confirmation_height: u32,
     pub tip_hash: [u8; 32],

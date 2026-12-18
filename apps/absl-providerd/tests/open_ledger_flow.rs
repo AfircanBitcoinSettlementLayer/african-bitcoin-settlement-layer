@@ -99,6 +99,7 @@ fn accepted_intent_invoice_settlement_and_paid_lifecycle_are_connected() {
     let store = SqliteSequencerStore::in_memory(sequencer_key).unwrap();
     let verified = VerifiedPoolCollateral {
         note_values: Vec::new(),
+        note_heights: Vec::new(),
         outpoint_set_commitment,
         collateral_sats: registration.record.collateral_sats,
         tip_height: 100,

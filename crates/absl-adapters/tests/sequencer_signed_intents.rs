@@ -323,6 +323,7 @@ fn setup_with(
     let pool_id = record.pool_id;
     let verified = VerifiedPoolCollateral {
         note_values: Vec::new(),
+        note_heights: Vec::new(),
         outpoint_set_commitment,
         collateral_sats,
         tip_height: 100,

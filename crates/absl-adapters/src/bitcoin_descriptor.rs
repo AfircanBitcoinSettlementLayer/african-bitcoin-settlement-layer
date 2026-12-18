@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 use crate::bitcoin_script::{
     BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1, Block7ProfileError, CToEScriptError,
     F1ScriptError, ProviderCsvScriptError, ValidatedBlock7KeyProfileV1,
-    build_committee_6_of_9_leaf, build_e3_provider_exit_leaf, build_e4_backup_exit_leaf,
-    build_f1_csv_6_of_9_leaf, build_f4_provider_recovery_leaf, build_f5_backup_recovery_leaf,
-    build_provider_committee_6_of_9_leaf,
+    build_c_provider_recovery_leaf, build_committee_6_of_9_leaf, build_e3_provider_exit_leaf,
+    build_e4_backup_exit_leaf, build_f1_csv_6_of_9_leaf, build_f4_provider_recovery_leaf,
+    build_f5_backup_recovery_leaf, build_provider_committee_6_of_9_leaf,
 };
 
 const BIP341_NUMS_X: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
@@ -255,7 +255,10 @@ pub fn build_block7_state_descriptors_v1(
     }
 
     // No path of the open pool can be spent by the key holders alone: every
-    // spend needs the provider's key or its backup key as well.
+    // spend needs the provider's key or its backup key as well. If the key
+    // holders refuse to release a provider's notes, the provider (or his
+    // backup key) can take each note alone about six months after it was
+    // made.
     let c_policies = vec![
         leaf_policy(&build_provider_committee_6_of_9_leaf(
             validated.provider_key.serialize(),
@@ -264,6 +267,12 @@ pub fn build_block7_state_descriptors_v1(
         leaf_policy(&build_provider_committee_6_of_9_leaf(
             validated.backup_key.serialize(),
             &raw_committee(&validated),
+        )?)?,
+        leaf_policy(&build_c_provider_recovery_leaf(
+            validated.provider_key.serialize(),
+        )?)?,
+        leaf_policy(&build_c_provider_recovery_leaf(
+            validated.backup_key.serialize(),
         )?)?,
     ];
     let e_policies = vec![

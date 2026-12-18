@@ -666,6 +666,21 @@ impl SqliteSequencerStore {
                             && !spent.is_empty()
                             && new_notes.iter().all(|note| note.outpoint.vout > 0)
                     }
+                    // Every input is a free note of the pool and comes back
+                    // as one note: the renewal the provider and the key
+                    // holders signed.
+                    SuccessionReason::Renewal => {
+                        let opened: bool = connection.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sequencer_note_renewals WHERE pool_id=?1 AND txid=?2)",
+                            params![predecessor_pool_id.as_slice(), txid.to_byte_array().as_slice()],
+                            |row| row.get(0),
+                        )?;
+                        opened
+                            && !spent.is_empty()
+                            && from_pool.len() == spent.len()
+                            && new_notes.len() == spent.len()
+                            && new_notes.len() == spend.output.len()
+                    }
                     // Input 0 is one note of the pool and comes back full,
                     // with any new notes, all full, at the front.
                     SuccessionReason::TopUp => {
@@ -827,6 +842,18 @@ impl SqliteSequencerStore {
                 ..predecessor_notes
             },
         )?;
+        // Notes the pool kept keep their age; new ones start theirs.
+        super::renewal::record_note_heights(
+            &connection,
+            &request.outpoints,
+            &verified.note_heights,
+            verified.lowest_confirmation_height,
+        )?;
+        // An exit asked for goes on against the successor.
+        connection.execute(
+            "UPDATE sequencer_pool_exits SET pool_id=?2 WHERE pool_id=?1",
+            params![predecessor_pool_id.as_slice(), request.pool_id.as_slice()],
+        )?;
         // A refund round still running goes on against the successor.
         connection.execute(
             "UPDATE sequencer_refund_rounds SET collateral_pool_id=?2 WHERE collateral_pool_id=?1",
@@ -842,6 +869,7 @@ impl SqliteSequencerStore {
                 match reason {
                     SuccessionReason::RefundPaid => 1,
                     SuccessionReason::TopUp => 2,
+                    SuccessionReason::Renewal => 3,
                 },
                 to_i64(now)?
             ],

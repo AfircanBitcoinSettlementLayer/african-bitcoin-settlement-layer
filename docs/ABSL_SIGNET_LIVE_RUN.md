@@ -107,7 +107,7 @@ cargo run --release -p absl-sequencerd --example signet_daemon_run
 The pool is registered with the operator command while the daemon runs:
 
 ```
-ABSL_SEQUENCER_KEY_HEX=... abslctl register-pool --pool pool.json --fee-reserve 166400
+ABSL_SEQUENCER_KEY_FILE=sequencer.key ABSL_KEY_PASSPHRASE_FILE=passphrase abslctl register-pool --pool pool.json --fee-reserve 166400
 ```
 
 The daemon checks the seats, verifies the collateral on both nodes, signs the
@@ -156,8 +156,30 @@ key holders countersign the newest head, each after checking the record still
 contains the head it kept; a key with no seat is refused. The run then plays a
 lying sequencer once, signing a second head for another record, and
 `abslctl prove-fault` proves the fault from the two heads alone. The last step
-runs `abslctl check-pool --kept-head` against the key holder's kept head. The
-run has nineteen steps.
+runs `abslctl check-pool --kept-head` against the key holder's kept head.
+
+## Locked keys and leaving in the run
+
+The run locks the sequencer key and each key holder's key in `ABSL-KEY/1`
+files with `abslctl key lock`, and gives the daemon and `abslctl` only the
+files and a passphrase file. It checks that a key given in the clear is
+refused.
+
+Then the provider renews its notes. The service shows the block each note
+was made in and when it is due. The renewal takes every free note; the notes
+the open second order holds stay, as its refund was signed on them. The key
+holders' signatures alone do not complete it; the provider's does. Six
+blocks deep, the daemon registers the renewed notes as the pool, and they
+start their six months again.
+
+In the last step the provider leaves. It asks to exit; a new order for the
+pool is refused, and the release is refused while the appeal window runs (one
+minute in this run, set with `ABSL_EXIT_WINDOW_SECONDS`; three weeks for
+real). After the window, with nothing open, one transaction returns all
+twenty notes to the provider. The key holders' signatures alone do not
+complete it; the provider's does. Both nodes accept it, and after six
+confirmations the daemon records that the provider has left. The run has
+twenty-one steps.
 
 ## The same run at stage two
 

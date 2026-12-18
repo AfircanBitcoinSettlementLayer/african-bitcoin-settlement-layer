@@ -1,6 +1,6 @@
 # ABSL status: what is done and what is left
 
-**Last updated:** 16 December 2026.
+**Last updated:** 18 December 2026.
 
 This page is the short answer. It is updated whenever a piece is finished. Where an older page in this repository says something different, this page is the newer one.
 
@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 294 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 300 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -39,6 +39,10 @@ Neither means safe for real money.
 | Proof of payment | The service reads the Lightning invoice itself and refuses one that does not match the signed Terms. A payer proves the sats were paid by showing the invoice's preimage; a wrong one is refused. | Signet, with the run playing the provider's Lightning node; the invoice reader is tested against invoices from the BOLT11 specification |
 | Payment rails | A provider signs and publishes the rails it pays out on, each with the proof it will show the judges. An order can only use a listed rail, and keeps the proof it was accepted under. | Signet, stage 1 (18 December 2026) |
 | Evidence and the two clocks | Each side files its statement sealed to the drawn judges; only they can open it, and the public record keeps its hash. Votes wait until both sides have filed or 12 hours have passed. A side that files nothing while the other files cannot win. | Signet, stage 1 (18 December 2026) |
+| A provider leaving | The provider asks to leave; the pool takes no new orders; payers have 3 weeks to appeal; then, with nothing open, the provider and the key holders sign all its notes back to it in one transaction. | Signet, stage 1 (18 December 2026) |
+| The 6-month door | If the key holders refuse the release, the provider (or its backup key) can take each note alone about 6 months (26,280 blocks) after it was made. The key holders have no such path. | Tests |
+| Renewing notes | The provider and the key holders sign one transaction that makes every free note again at the pool's script, so its six months start over; the fee comes from one note. Notes held by an open order wait for the next renewal. Notes are due about every 4 months, and a note about 5 months old is not given to new orders. | Signet, stage 1 (18 December 2026) |
+| Locked keys | Every key a program uses is kept in a file locked with a passphrase (`ABSL-KEY/1`, Argon2id and XChaCha20-Poly1305); a key in the clear is refused outside tests. `abslctl key new`, `lock`, `show`. | Signet, stage 1 (18 December 2026) |
 | Payer rules | Payer registration, a limit per payer, and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
 
@@ -50,9 +54,10 @@ In the order they are planned.
 
 ### Agreed, not built yet
 
-Decided on 16 December 2026 and written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_2026-12-16.md):
+Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_2026-12-16.md):
 
-- **Protecting the provider:** the provider signs each order's refund in advance, so key holders can only complete a refund for a real order and its exact amount. (The lock that needs the provider's signature is built.) The pool is held as 20 notes so one refund does not disturb the others, and each refund is signed at three fee levels.
+- **Removing the old exit states E and F** from the code. Pools no longer move into them; leaving is the release above.
+- **Splitting keys** into shares held by different people: an option for later, not required.
 
 ### Next
 
@@ -67,13 +72,13 @@ Decided on 16 December 2026 and written up in [`docs/ABSL_DESIGN_NOTES_2026-12-1
 - **The checker does not talk to Bitcoin.** It does not confirm that the collateral exists, that a draw value is a real block, or that a refund is confirmed.
 - **Fees:** a refund or top-up that is stuck with too low a fee cannot be bumped yet.
 - **Chain reorganisations** are handled only by pausing or halting a pool.
-- **Moving a pool to a bigger stage,** and a provider leaving or changing its key holders, are not built as full flows.
+- **Moving a pool to a bigger stage,** and a provider changing its key holders, are not built as full flows.
 - **Commands:** there is no `abslctl` command yet for a top-up or for building a pool's entry file.
 
 ### Not started
 
 - **Lightning.** Invoices are read and a payment can be proven by its preimage, but no real Lightning node is connected: in the runs, the run itself plays the provider's node. The LNURL verify call is not built.
-- **Security of the service.** No TLS, no login on the public routes, keys are read from the environment, and there are no backups or rate limits.
+- **Security of the service.** No TLS, no login on the public routes, and there are no backups or rate limits. Keys are locked with a passphrase, but the passphrase is given to the program in a file or the environment.
 - **A second implementation.** An independent verifier and SDK for wallets and providers.
 - **The rulebook.** The written rules have to be rewritten to match what is built, including the removal of partial refunds.
 - **An outside audit,** then a capped pilot. No real funds before both.

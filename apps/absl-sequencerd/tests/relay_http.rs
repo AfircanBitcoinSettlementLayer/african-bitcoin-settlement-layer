@@ -169,6 +169,7 @@ async fn open_ledger_order_runs_end_to_end_over_http() {
             registration,
             &VerifiedPoolCollateral {
                 note_values: Vec::new(),
+                note_heights: Vec::new(),
                 outpoint_set_commitment: commitment,
                 collateral_sats: 10_000,
                 tip_height: 100,

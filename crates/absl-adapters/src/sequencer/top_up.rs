@@ -473,6 +473,9 @@ pub(super) fn refund_must_wait_for_top_up(
     connection: &Connection,
     pool_id: PoolId,
 ) -> Result<bool, SequencerStoreError> {
+    if super::renewal::refund_must_wait_for_renewal(connection, pool_id)? {
+        return Ok(true);
+    }
     let Some(open) = open_top_up_row(connection, pool_id)? else {
         return Ok(false);
     };
@@ -511,6 +514,9 @@ fn open_note_top_up(
     }
     if open_top_up_row(transaction, pool_id)?.is_some() {
         return Err(SequencerStoreError::TopUpAlreadyOpen);
+    }
+    if super::renewal::renewal_is_open(transaction, pool_id)? {
+        return Err(SequencerStoreError::RenewalOpen);
     }
     if funding.is_empty()
         || funding
@@ -580,6 +586,26 @@ fn open_note_top_up(
     let deadline = now
         .checked_add(TOP_UP_SIGNING_WINDOW_SECONDS)
         .ok_or(SequencerStoreError::IntegerRange)?;
+    // The same top-up asked for again after it was dropped for a refund
+    // replaces the dropped one: it never reached the Bitcoin nodes.
+    let txid = unsigned.compute_txid().to_byte_array();
+    let dropped: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_top_ups WHERE txid=?1 AND closed=1 AND broadcast_at IS NULL)",
+        params![txid.as_slice()],
+        |row| row.get(0),
+    )?;
+    if dropped {
+        for table in [
+            "sequencer_top_up_signatures",
+            "sequencer_top_up_witnesses",
+            "sequencer_top_ups",
+        ] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE txid=?1"),
+                params![txid.as_slice()],
+            )?;
+        }
+    }
     let new_collateral_sats = (collateral_sats - note.value_sats)
         .checked_add(pool.full_note_sats * (1 + extra as u64))
         .ok_or(SequencerStoreError::IntegerRange)?;
@@ -602,6 +628,14 @@ fn open_note_top_up(
         ],
     )?;
     latest_top_up(transaction, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)
+}
+
+/// True when the pool has a top-up in progress.
+pub(super) fn top_up_is_open(
+    connection: &Connection,
+    pool_id: PoolId,
+) -> Result<bool, SequencerStoreError> {
+    Ok(open_top_up_row(connection, pool_id)?.is_some())
 }
 
 /// The pool's top-up that is still in progress, if any.

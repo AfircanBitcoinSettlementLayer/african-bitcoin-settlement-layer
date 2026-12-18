@@ -18,7 +18,7 @@
 //! `register-pool` asks the running service to check the pool's committee
 //! seats, verify its collateral on both Bitcoin nodes, sign the registration
 //! and start watching the collateral. Nothing is stopped or restarted. The
-//! request is signed with the sequencer key from `ABSL_SEQUENCER_KEY_HEX`, so
+//! request is signed with the sequencer key from the locked key file `ABSL_SEQUENCER_KEY_FILE`, so
 //! only whoever holds that key can make the sequencer sign.
 
 use std::{
@@ -53,7 +53,7 @@ abslctl: operator commands for a running absl-sequencerd
     --daemon       Where the service listens. Default: ABSL_SEQUENCER_BIND,
                    or 127.0.0.1:8090.
 
-  The sequencer key is read from ABSL_SEQUENCER_KEY_HEX.
+  The sequencer key is read from the key file ABSL_SEQUENCER_KEY_FILE.
 
   abslctl check-pool --pool <pool id> --sequencer-key <public key>
                      [--kept-head <file>] [--daemon <host:port>]
@@ -75,7 +75,20 @@ abslctl: operator commands for a running absl-sequencerd
     the head kept in --state from last time, countersigns the service's
     latest signed head, sends the countersignature and keeps the head in
     --state. It signs nothing if anything is wrong. The key holder's
-    operator key is read from ABSL_WITNESS_KEY_HEX.
+    operator key is read from the key file ABSL_WITNESS_KEY_FILE.
+
+  abslctl key new --out <file>
+  abslctl key lock --out <file>
+  abslctl key show --file <file>
+
+    Keys are kept in files locked with a passphrase (ABSL-KEY/1): a stolen
+    file is useless without it. `new` makes a new key; `lock` locks an
+    existing key read from ABSL_KEY_TO_LOCK_HEX; `show` prints a file's
+    public key without opening it. The passphrase is read from
+    ABSL_KEY_PASSPHRASE_FILE or ABSL_KEY_PASSPHRASE, or typed in. Programs
+    load a key with <NAME>_FILE (for example ABSL_SEQUENCER_KEY_FILE) and
+    the same passphrase setting. Keep the passphrase, and a copy of the file,
+    offline: neither can be recovered.
 
   abslctl prove-fault --sequencer-key <public key> --first <file>
                       --second <file>
@@ -91,6 +104,7 @@ fn main() -> ExitCode {
         Some("check-pool") => check_pool_command(&arguments[1..]),
         Some("witness-head") => witness_head_command(&arguments[1..]),
         Some("prove-fault") => prove_fault_command(&arguments[1..]),
+        Some("key") => key_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -143,6 +157,69 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The passphrase for a key file: from ABSL_KEY_PASSPHRASE_FILE,
+/// ABSL_KEY_PASSPHRASE, or typed on standard input.
+fn passphrase() -> Result<String, String> {
+    if let Ok(file) = std::env::var("ABSL_KEY_PASSPHRASE_FILE") {
+        return std::fs::read_to_string(&file)
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+            .map_err(|error| format!("cannot read {file}: {error}"));
+    }
+    if let Ok(passphrase) = std::env::var("ABSL_KEY_PASSPHRASE") {
+        return Ok(passphrase);
+    }
+    eprint!("passphrase: ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| format!("cannot read the passphrase: {error}"))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn key_command(arguments: &[String]) -> Result<(), String> {
+    use absl_protocol::keyfile;
+    let write_new = |path: &str, secret: &SecretKey| -> Result<(), String> {
+        if std::path::Path::new(path).exists() {
+            return Err(format!("{path} exists; a key file is never overwritten"));
+        }
+        let text = keyfile::lock(secret, &passphrase()?).map_err(|error| error.to_string())?;
+        std::fs::write(path, text).map_err(|error| format!("cannot write {path}: {error}"))?;
+        println!("Locked key written to {path}");
+        println!("  public key   {}", hex(&keyfile::public_key(secret)));
+        Ok(())
+    };
+    match arguments.first().map(String::as_str) {
+        Some("new") => {
+            refuse_unknown(&arguments[1..], &["--out"])?;
+            let out = flag(&arguments[1..], "--out")?.ok_or("--out is required")?;
+            write_new(
+                out,
+                &keyfile::new_secret().map_err(|error| error.to_string())?,
+            )
+        }
+        Some("lock") => {
+            refuse_unknown(&arguments[1..], &["--out"])?;
+            let out = flag(&arguments[1..], "--out")?.ok_or("--out is required")?;
+            let secret = std::env::var("ABSL_KEY_TO_LOCK_HEX")
+                .ok()
+                .and_then(|text| decode_hex(text.trim()))
+                .and_then(|bytes| SecretKey::from_slice(&bytes).ok())
+                .ok_or("ABSL_KEY_TO_LOCK_HEX must hold the key to lock, 64 hex characters")?;
+            write_new(out, &secret)
+        }
+        Some("show") => {
+            refuse_unknown(&arguments[1..], &["--file"])?;
+            let file = flag(&arguments[1..], "--file")?.ok_or("--file is required")?;
+            let text = std::fs::read_to_string(file)
+                .map_err(|error| format!("cannot read {file}: {error}"))?;
+            let public = keyfile::file_public_key(&text).map_err(|error| error.to_string())?;
+            println!("{}", hex(&public));
+            Ok(())
+        }
+        _ => Err(format!("key needs new, lock or show\n\n{USAGE}")),
+    }
+}
+
 fn register_pool(arguments: &[String]) -> Result<(), String> {
     let known = ["--pool", "--fee-reserve", "--order-limit", "--daemon"];
     if let Some(unknown) = arguments
@@ -159,11 +236,7 @@ fn register_pool(arguments: &[String]) -> Result<(), String> {
         .or_else(|| std::env::var("ABSL_SEQUENCER_BIND").ok())
         .unwrap_or_else(|| DEFAULT_DAEMON.to_owned());
 
-    let secret = std::env::var("ABSL_SEQUENCER_KEY_HEX")
-        .ok()
-        .and_then(|value| decode_hex(&value))
-        .and_then(|bytes| SecretKey::from_slice(&bytes).ok())
-        .ok_or("ABSL_SEQUENCER_KEY_HEX is missing or is not a valid key")?;
+    let secret = absl_protocol::keyfile::load_from_env("ABSL_SEQUENCER_KEY")?;
 
     let raw = std::fs::read_to_string(pool_path)
         .map_err(|error| format!("cannot read {pool_path}: {error}"))?;
@@ -330,11 +403,7 @@ fn witness_head_command(arguments: &[String]) -> Result<(), String> {
     let sequencer_key = key_flag(arguments, "--sequencer-key")?;
     let state_path = flag(arguments, "--state")?.ok_or("--state is required")?;
     let daemon = daemon_flag(arguments)?;
-    let secret = std::env::var("ABSL_WITNESS_KEY_HEX")
-        .ok()
-        .and_then(|text| decode_hex(text.trim()))
-        .and_then(|bytes| SecretKey::from_slice(&bytes).ok())
-        .ok_or("ABSL_WITNESS_KEY_HEX must hold the key holder's operator key, 64 hex characters")?;
+    let secret = absl_protocol::keyfile::load_from_env("ABSL_WITNESS_KEY")?;
 
     let kept: Vec<SignedLedgerHeadV1> = if std::path::Path::new(state_path).exists() {
         let head = read_head(state_path)?;

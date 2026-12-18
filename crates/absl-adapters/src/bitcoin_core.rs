@@ -952,6 +952,7 @@ impl BitcoinCoreQuorumVerifier {
             || first.outpoint_set_commitment != second.outpoint_set_commitment
             || first.collateral_sats != second.collateral_sats
             || first.note_values != second.note_values
+            || first.note_heights != second.note_heights
             || first.lowest_confirmation_height != second.lowest_confirmation_height
         {
             return Err(BitcoinVerificationError::NodeDisagreement);
@@ -986,6 +987,7 @@ impl BitcoinCoreQuorumVerifier {
             outpoint_set_commitment: first.outpoint_set_commitment,
             collateral_sats: first.collateral_sats,
             note_values: first.note_values.clone(),
+            note_heights: first.note_heights.clone(),
             tip_height: first.snapshot.tip_height,
             lowest_confirmation_height: first.lowest_confirmation_height,
             tip_hash: first.snapshot.tip_hash,
@@ -1023,6 +1025,7 @@ struct NodeVerification {
     outpoint_set_commitment: [u8; 32],
     collateral_sats: u64,
     note_values: Vec<u64>,
+    note_heights: Vec<u32>,
     lowest_confirmation_height: u32,
     report_hash: [u8; 32],
 }
@@ -1061,6 +1064,7 @@ fn verify_node(
     let mut lowest_confirmation_height = u32::MAX;
     let mut checked_utxos = Vec::with_capacity(request.outpoints.len());
     let mut note_values = Vec::with_capacity(request.outpoints.len());
+    let mut note_heights = Vec::with_capacity(request.outpoints.len());
     let mut hash = Sha256::new();
     hash.update(REPORT_DOMAIN);
     hash.update(operator_id);
@@ -1104,6 +1108,7 @@ fn verify_node(
         hash.update(utxo.confirmations.to_be_bytes());
         hash.update(&utxo.script_pubkey);
         note_values.push(utxo.value_sats);
+        note_heights.push(confirmation_height);
         checked_utxos.push((*outpoint, utxo));
     }
 
@@ -1137,6 +1142,7 @@ fn verify_node(
         outpoint_set_commitment: commitment,
         collateral_sats: total,
         note_values,
+        note_heights,
         lowest_confirmation_height,
         report_hash: hash.finalize().into(),
     })

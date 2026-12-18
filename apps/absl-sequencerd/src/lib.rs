@@ -20,9 +20,10 @@ use absl_adapters::{
     },
     bitcoin_script::Block7KeyProfileV1,
     sequencer::{
-        EvidenceFiling, EvidenceStatus, FeeGaugeState, JudgeStep, PayerStanding, PaymentProof,
-        ProviderOrderPackage, QueueReceipt, RefundSigning, RelayParty, SequencerStoreError,
-        SqliteSequencerStore, SuccessionReason, WitnessedHead,
+        EXIT_APPEAL_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, ExitStatus, FeeGaugeState,
+        JudgeStep, NoteAges, NoteRenewal, PayerStanding, PaymentProof, ProviderOrderPackage,
+        QueueReceipt, RefundSigning, RelayParty, SequencerStoreError, SqliteSequencerStore,
+        SuccessionReason, WitnessedHead,
     },
 };
 use absl_protocol::{
@@ -185,9 +186,10 @@ impl IntoResponse for ApiError {
 /// cannot be opened, or the listener cannot bind.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let database = PathBuf::from(required_env("ABSL_SEQUENCER_DB")?);
-    let key_bytes = decode_hex(&required_env("ABSL_SEQUENCER_KEY_HEX")?)
-        .map_err(|_| "ABSL_SEQUENCER_KEY_HEX must be valid even-length hex")?;
-    let secret = SecretKey::from_slice(&key_bytes)?;
+    // The sequencer key comes from a key file locked with a passphrase
+    // (ABSL_SEQUENCER_KEY_FILE). A key in the clear is refused unless
+    // ABSL_ALLOW_PLAIN_KEYS=1 is set for a test.
+    let secret = absl_protocol::keyfile::load_from_env("ABSL_SEQUENCER_KEY")?;
     let public_key = secp256k1::XOnlyPublicKey::from_keypair(&secp256k1::Keypair::from_secret_key(
         &secp256k1::Secp256k1::new(),
         &secret,
@@ -608,6 +610,8 @@ fn advance_judging(
         .advance_all_due_judging(now)
         .map_err(|_| "judging_not_advanced")?;
     let (tip_height, tip_hash) = verifier.agreed_tip().map_err(|error| error.reason_code())?;
+    // The store needs the tip to know how old each note is.
+    let _ = store.record_chain_tip(tip_height);
     let mut chains: Vec<[u8; 32]> = requests
         .iter()
         .map(|request| request.chain_genesis_hash)
@@ -903,6 +907,50 @@ fn advance_top_ups(
         Ok(0) | Err(_) => {}
         Ok(closed) => eprintln!("top-ups: {closed} closed"),
     }
+    // Renewed notes: hand the signed renewal to the nodes. The successor is
+    // registered once it is six blocks deep, like a top-up's.
+    for (pool_id, signed) in store.renewals_to_broadcast().unwrap_or_default() {
+        let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
+            continue;
+        };
+        match verifier.broadcast_refund(request, &signed) {
+            Ok(RefundChainState::Seen { .. }) => {
+                let _ = store.record_renewal_broadcast(pool_id, now);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "renewal of pool {} not broadcast: {}",
+                encode_hex(&pool_id),
+                error.reason_code()
+            ),
+        }
+    }
+    // A provider leaving: hand its signed release to the nodes and record
+    // when it is deep enough.
+    for (pool_id, signed) in store.exit_releases_to_broadcast().unwrap_or_default() {
+        let head = store.collateral_pool(pool_id).unwrap_or(pool_id);
+        let Some(request) = requests.iter().find(|request| request.pool_id == head) else {
+            continue;
+        };
+        match verifier.broadcast_refund(request, &signed) {
+            Ok(RefundChainState::Seen { confirmations }) => {
+                if let Ok(true) =
+                    store.record_exit_release(pool_id, confirmations, REFUND_CONFIRMATIONS, now)
+                {
+                    eprintln!(
+                        "pool {}: the provider has left; its notes are released",
+                        encode_hex(&pool_id)
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "exit release of pool {} not broadcast: {}",
+                encode_hex(&pool_id),
+                error.reason_code()
+            ),
+        }
+    }
 }
 
 /// Register the successor of every pool whose collateral was spent by a paid
@@ -948,7 +996,11 @@ fn advance_successions(
             ) else {
                 continue;
             };
-            for reason in [SuccessionReason::RefundPaid, SuccessionReason::TopUp] {
+            for reason in [
+                SuccessionReason::RefundPaid,
+                SuccessionReason::TopUp,
+                SuccessionReason::Renewal,
+            ] {
                 match store.register_successor_pool(
                     request.pool_id,
                     &successor,
@@ -967,6 +1019,7 @@ fn advance_successions(
                             match reason {
                                 SuccessionReason::RefundPaid => "paid refund",
                                 SuccessionReason::TopUp => "top-up",
+                                SuccessionReason::Renewal => "renewal of its notes",
                             }
                         );
                         added.push(successor);
@@ -1026,6 +1079,7 @@ fn advance_successions(
                         match reason {
                             SuccessionReason::RefundPaid => "paid refund",
                             SuccessionReason::TopUp => "top-up",
+                            SuccessionReason::Renewal => "renewal of its notes",
                         }
                     );
                     added.push(successor);
@@ -1271,6 +1325,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/pools/{pool_id}/top-up",
             get(pool_top_up).post(request_top_up),
+        )
+        .route(
+            "/v1/pools/{pool_id}/exit",
+            get(pool_exit).post(request_exit),
+        )
+        .route("/v1/pools/{pool_id}/exit/release", post(open_exit_release))
+        .route(
+            "/v1/pools/{pool_id}/renewal",
+            get(pool_renewal).post(request_renewal),
+        )
+        .route(
+            "/v1/pools/{pool_id}/renewal/signatures",
+            post(submit_renewal_signatures),
+        )
+        .route(
+            "/v1/pools/{pool_id}/exit/signatures",
+            post(submit_exit_signatures),
         )
         .route(
             "/v1/pools/{pool_id}/top-up/signatures",
@@ -1749,6 +1820,260 @@ fn provider_signed(
 /// service looks them up on both nodes, sets the miner fee from the fee
 /// reading, builds the transaction and puts it out for signing. The request
 /// is signed with the pool's provider key.
+fn exit_json(status: &ExitStatus) -> serde_json::Value {
+    json!({
+        "pool_id": encode_hex(&status.pool_id),
+        "requested_at": status.requested_at,
+        "release_after": status.release_after,
+        "release": status.release.as_ref().map(|release| json!({
+            "raw_transaction_hex": encode_hex(&release.raw_transaction),
+            "txid": encode_hex(&release.txid.iter().rev().copied().collect::<Vec<_>>()),
+            "sighashes": release.sighashes.iter().map(|sighash| encode_hex(sighash)).collect::<Vec<_>>(),
+            "released_sats": release.released_sats,
+            "miner_fee_sats": release.miner_fee_sats,
+            "signatures_needed": release.signatures_needed,
+            "provider_signed": release.provider_signed,
+            "signers": release.signers.iter().map(|key| encode_hex(key)).collect::<Vec<_>>(),
+            "complete": release.complete,
+            "signed_transaction_hex": release.signed_transaction.as_deref().map(encode_hex),
+            "broadcast_at": release.broadcast_at,
+            "released_at": release.released_at,
+        })),
+    })
+}
+
+fn renewal_json(ages: Option<&NoteAges>, renewal: Option<&NoteRenewal>) -> serde_json::Value {
+    json!({
+        "tip_height": ages.and_then(|ages| ages.tip_height),
+        "oldest_note_height": ages.and_then(NoteAges::oldest_height),
+        "renew_from_height": ages.and_then(NoteAges::renew_from_height),
+        "no_orders_from_height": ages.and_then(NoteAges::no_orders_from_height),
+        "door_opens_height": ages.and_then(NoteAges::door_opens_height),
+        "due": ages.is_some_and(NoteAges::due),
+        "notes": ages.map(|ages| ages.notes.iter().map(|age| json!({
+            "txid": age.note.outpoint.txid.to_string(),
+            "vout": age.note.outpoint.vout,
+            "value_sats": age.note.value_sats,
+            "made_at_height": age.made_at_height,
+            "held_by_an_order": age.held,
+        })).collect::<Vec<_>>()),
+        "renewal": renewal.map(|renewal| json!({
+            "pool_id": encode_hex(&renewal.pool_id),
+            "raw_transaction_hex": encode_hex(&renewal.raw_transaction),
+            "txid": encode_hex(&renewal.txid.iter().rev().copied().collect::<Vec<_>>()),
+            "sighashes": renewal.sighashes.iter().map(|sighash| encode_hex(sighash)).collect::<Vec<_>>(),
+            "renewed_notes": renewal.renewed_notes,
+            "renewed_sats": renewal.renewed_sats,
+            "miner_fee_sats": renewal.miner_fee_sats,
+            "signatures_needed": renewal.signatures_needed,
+            "provider_signed": renewal.provider_signed,
+            "signers": renewal.signers.iter().map(|key| encode_hex(key)).collect::<Vec<_>>(),
+            "complete": renewal.complete,
+            "signed_transaction_hex": renewal.signed_transaction.as_deref().map(encode_hex),
+            "broadcast_at": renewal.broadcast_at,
+        })),
+    })
+}
+
+/// Public: how old the pool's notes are, when they are due for renewal,
+/// and the renewal out for signing, if any.
+async fn pool_renewal(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let ages = state.store.note_ages(pool_id).map_err(map_store_error)?;
+    if ages.is_none() {
+        return Err(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "this pool is not held as notes",
+        });
+    }
+    let renewal = state.store.note_renewal(pool_id).map_err(map_store_error)?;
+    Ok(Json(renewal_json(ages.as_ref(), renewal.as_ref())))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalBody {
+    #[serde(default)]
+    feerate_sat_per_vb: Option<u64>,
+}
+
+/// The provider asks to renew every free note of its pool. Signed with the
+/// provider key.
+async fn request_renewal(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request().into_response())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/renewal"),
+        &headers,
+        &body,
+    )
+    .map_err(IntoResponse::into_response)?;
+    let parsed: RenewalBody =
+        serde_json::from_slice(&body).map_err(|_| bad_request().into_response())?;
+    let renewal = state
+        .store
+        .open_note_renewal(pool_id, parsed.feerate_sat_per_vb.unwrap_or(2), unix_time())
+        .map_err(|error| map_store_error(error).into_response())?;
+    let ages = state
+        .store
+        .note_ages(pool_id)
+        .map_err(|error| map_store_error(error).into_response())?;
+    Ok((
+        StatusCode::CREATED,
+        Json(renewal_json(ages.as_ref(), Some(&renewal))),
+    )
+        .into_response())
+}
+
+/// The provider or a key holder signs every input of the renewal.
+async fn submit_renewal_signatures(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<RefundSignatureBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let key = decode_fixed::<32>(&body.committee_key_hex).map_err(|()| bad_request())?;
+    let signatures: Vec<[u8; 64]> = body
+        .signatures_hex
+        .as_ref()
+        .ok_or_else(bad_request)?
+        .iter()
+        .map(|signature| decode_fixed::<64>(signature).map_err(|()| bad_request()))
+        .collect::<Result<_, _>>()?;
+    let renewal = state
+        .store
+        .submit_renewal_signatures(pool_id, key, &signatures)
+        .map_err(map_store_error)?;
+    let ages = state.store.note_ages(pool_id).map_err(map_store_error)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(renewal_json(ages.as_ref(), Some(&renewal))),
+    ))
+}
+
+/// Public: where a provider's exit stands.
+async fn pool_exit(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let status = state
+        .store
+        .exit_status(pool_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no exit was asked for this pool",
+        })?;
+    Ok(Json(exit_json(&status)))
+}
+
+/// The provider asks to leave. The request is signed with the provider key.
+/// From now on the pool takes no new orders; payers have the exit window
+/// (three weeks unless the service was started with a shorter one for a
+/// test run) to appeal.
+async fn request_exit(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request().into_response())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/exit"),
+        &headers,
+        &body,
+    )
+    .map_err(IntoResponse::into_response)?;
+    let status = state
+        .store
+        .request_exit(pool_id, exit_window_seconds(), unix_time())
+        .map_err(|error| map_store_error(error).into_response())?;
+    Ok((StatusCode::CREATED, Json(exit_json(&status))).into_response())
+}
+
+/// The window payers have to appeal after a provider asks to leave.
+fn exit_window_seconds() -> u64 {
+    env::var("ABSL_EXIT_WINDOW_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(EXIT_APPEAL_WINDOW_SECONDS)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitReleaseBody {
+    payout_script_pubkey_hex: String,
+    #[serde(default)]
+    feerate_sat_per_vb: Option<u64>,
+}
+
+/// The provider asks for the release of its notes, once the window has
+/// passed and nothing is open. Signed with the provider key.
+async fn open_exit_release(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request().into_response())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/exit/release"),
+        &headers,
+        &body,
+    )
+    .map_err(IntoResponse::into_response)?;
+    let parsed: ExitReleaseBody =
+        serde_json::from_slice(&body).map_err(|_| bad_request().into_response())?;
+    let script =
+        decode_hex(&parsed.payout_script_pubkey_hex).map_err(|()| bad_request().into_response())?;
+    let status = state
+        .store
+        .open_exit_release(
+            pool_id,
+            &script,
+            parsed.feerate_sat_per_vb.unwrap_or(2),
+            unix_time(),
+        )
+        .map_err(|error| map_store_error(error).into_response())?;
+    Ok((StatusCode::CREATED, Json(exit_json(&status))).into_response())
+}
+
+/// The provider or a key holder signs every input of the release.
+async fn submit_exit_signatures(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<RefundSignatureBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let key = decode_fixed::<32>(&body.committee_key_hex).map_err(|()| bad_request())?;
+    let signatures: Vec<[u8; 64]> = body
+        .signatures_hex
+        .as_ref()
+        .ok_or_else(bad_request)?
+        .iter()
+        .map(|signature| decode_fixed::<64>(signature).map_err(|()| bad_request()))
+        .collect::<Result<_, _>>()?;
+    let status = state
+        .store
+        .submit_exit_signatures(pool_id, key, &signatures)
+        .map_err(map_store_error)?;
+    Ok((StatusCode::ACCEPTED, Json(exit_json(&status))))
+}
+
 async fn request_top_up(
     State(state): State<AppState>,
     Path(pool_hex): Path<String>,
@@ -3192,6 +3517,42 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::StaleProviderRails => ApiError {
             code: StatusCode::CONFLICT,
             message: "a newer rails list is already held for this provider",
+        },
+        SequencerStoreError::PoolExiting => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the provider is leaving: this pool takes no new orders",
+        },
+        SequencerStoreError::ExitNotRequested => ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "no exit was asked for this pool",
+        },
+        SequencerStoreError::ExitWindowOpen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the window for appeals after the exit request has not passed",
+        },
+        SequencerStoreError::ExitBlockedByOpenItems => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "an order, refund or top-up of this pool is still open",
+        },
+        SequencerStoreError::InvalidExitRelease => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the release does not fit, or a signature is not the provider's or a key holder's over every input",
+        },
+        SequencerStoreError::RenewalBlocked => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "a refund, top-up or exit of this pool is under way; its notes are renewed after it",
+        },
+        SequencerStoreError::RenewalOpen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the pool's notes are being renewed",
+        },
+        SequencerStoreError::RenewalNotOpen => ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "the pool has no renewal out for signing",
+        },
+        SequencerStoreError::InvalidRenewal => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the renewal does not fit, or a signature is not the provider's or a key holder's over every input",
         },
         SequencerStoreError::CollateralNotInNotes => ApiError {
             code: StatusCode::UNPROCESSABLE_ENTITY,

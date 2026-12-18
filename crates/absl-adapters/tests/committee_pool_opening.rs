@@ -4264,3 +4264,337 @@ fn a_refund_signed_in_advance_must_be_the_providers_on_every_input_at_every_leve
         kept
     );
 }
+
+#[test]
+fn a_leaving_provider_takes_no_orders_waits_out_the_appeals_and_is_released_with_the_key_holders() {
+    use absl_adapters::sequencer::EXIT_APPEAL_WINDOW_SECONDS;
+    use miniscript::bitcoin::{Transaction, consensus::deserialize};
+    assert_eq!(EXIT_APPEAL_WINDOW_SECONDS, 21 * 24 * 60 * 60);
+    let (fixture, pool_id) = stage_one("exit");
+    let store = &fixture.store;
+    // An order is appealed before the provider asks to leave.
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let asked = appealed_at + 100;
+    assert!(matches!(
+        store.open_exit_release(pool_id, &refund_script(), 2, asked),
+        Err(SequencerStoreError::ExitNotRequested)
+    ));
+    let exit = store
+        .request_exit(pool_id, EXIT_APPEAL_WINDOW_SECONDS, asked)
+        .unwrap();
+    assert_eq!(exit.release_after, asked + EXIT_APPEAL_WINDOW_SECONDS);
+    // Asking again changes nothing.
+    assert_eq!(
+        store
+            .request_exit(pool_id, EXIT_APPEAL_WINDOW_SECONDS, asked + 50)
+            .unwrap(),
+        exit
+    );
+    // From now on the pool takes no new orders.
+    assert!(matches!(
+        store.submit_intent(&fixture.intent(pool_id, PAYER, 70, asked + 10), asked + 15),
+        Err(SequencerStoreError::PoolExiting)
+    ));
+    // Nothing is released while payers can still appeal.
+    let after = exit.release_after;
+    assert!(matches!(
+        store.open_exit_release(pool_id, &refund_script(), 2, after - 1),
+        Err(SequencerStoreError::ExitWindowOpen)
+    ));
+    // Nor while an appeal is open.
+    assert!(matches!(
+        store.open_exit_release(pool_id, &refund_script(), 2, after),
+        Err(SequencerStoreError::ExitBlockedByOpenItems)
+    ));
+    // The appeal is ruled: no refund. Nothing is open any more.
+    store
+        .open_judging(pool_id, [61; 32], [61; 32], after + 10)
+        .unwrap();
+    for judge in [31, 32] {
+        fixture
+            .vote(pool_id, 61, judge, JudgeOutcome::NoRefund, after + 20)
+            .unwrap();
+    }
+    let opened = store
+        .open_exit_release(pool_id, &refund_script(), 2, after + 30)
+        .unwrap();
+    let release = opened.release.clone().unwrap();
+    // Every note of the pool goes to the provider's address in one
+    // transaction; the fee comes out of the notes.
+    let tx: Transaction = deserialize(&release.raw_transaction).unwrap();
+    assert_eq!(tx.input.len(), 20);
+    assert_eq!(tx.output.len(), 1);
+    assert_eq!(
+        tx.output[0].script_pubkey.as_bytes(),
+        refund_script().as_slice()
+    );
+    assert_eq!(release.released_sats + release.miner_fee_sats, 1_000_000);
+    assert_eq!(release.sighashes.len(), 20);
+    let sign_all = |seed: u8| -> Vec<[u8; 64]> {
+        release
+            .sighashes
+            .iter()
+            .map(|sighash| sign_refund(seed, *sighash))
+            .collect()
+    };
+    // Someone who is neither the provider nor a key holder counts for
+    // nothing; nor does a signature on only some inputs.
+    assert!(matches!(
+        store.submit_exit_signatures(pool_id, key(99), &sign_all(99)),
+        Err(SequencerStoreError::InvalidExitRelease)
+    ));
+    assert!(matches!(
+        store.submit_exit_signatures(pool_id, key(1), &sign_all(1)[..19]),
+        Err(SequencerStoreError::InvalidExitRelease)
+    ));
+    // The key holders alone do not complete it.
+    let mut state = None;
+    for seed in [1, 2, 3] {
+        state = Some(
+            store
+                .submit_exit_signatures(pool_id, key(seed), &sign_all(seed))
+                .unwrap(),
+        );
+    }
+    assert!(!state.unwrap().release.unwrap().complete);
+    assert!(store.exit_releases_to_broadcast().unwrap().is_empty());
+    // With the provider's signatures it is complete and goes to the nodes.
+    let done = store
+        .submit_exit_signatures(pool_id, key(10), &sign_all(10))
+        .unwrap()
+        .release
+        .unwrap();
+    assert!(done.complete && done.provider_signed);
+    let signed: Transaction = deserialize(done.signed_transaction.as_deref().unwrap()).unwrap();
+    // Each input carries the provider and exactly two key holders.
+    assert!(
+        signed.input.iter().all(|input| input
+            .witness
+            .iter()
+            .filter(|item| item.len() == 64)
+            .count()
+            == 3)
+    );
+    assert_eq!(store.exit_releases_to_broadcast().unwrap().len(), 1);
+    assert!(
+        !store
+            .record_exit_release(pool_id, 0, 6, after + 40)
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_exit_release(pool_id, 6, 6, after + 50)
+            .unwrap()
+    );
+    assert!(store.exit_releases_to_broadcast().unwrap().is_empty());
+    let finished = store
+        .exit_status(pool_id)
+        .unwrap()
+        .unwrap()
+        .release
+        .unwrap();
+    assert_eq!(
+        (finished.broadcast_at, finished.released_at),
+        (Some(after + 40), Some(after + 50))
+    );
+}
+
+#[test]
+fn free_notes_are_renewed_by_the_provider_and_key_holders_and_old_notes_back_no_new_orders() {
+    use absl_adapters::sequencer::{
+        NOTE_NO_ORDERS_AFTER_BLOCKS, NOTE_RENEW_AFTER_BLOCKS, SuccessionReason,
+    };
+    use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+    assert_eq!(NOTE_RENEW_AFTER_BLOCKS, 17_520);
+    assert_eq!(NOTE_NO_ORDERS_AFTER_BLOCKS, 21_900);
+    let (fixture, pool_id) = stage_one("renewal");
+    let store = &fixture.store;
+    let (request, script) = request_for(10, &[1, 2, 3], 42);
+    // Each note's age is known: the mock nodes show it six blocks deep at
+    // tip 1,000, so it was made in block 995.
+    let ages = store.note_ages(pool_id).unwrap().unwrap();
+    assert_eq!(ages.notes.len(), 20);
+    assert!(ages.notes.iter().all(|age| age.made_at_height == Some(995)));
+    assert_eq!(ages.renew_from_height(), Some(995 + 17_520));
+    assert_eq!(ages.no_orders_from_height(), Some(995 + 21_900));
+    assert_eq!(ages.door_opens_height(), Some(995 + 26_280));
+    store.record_chain_tip(995 + 17_519).unwrap();
+    assert!(!store.note_ages(pool_id).unwrap().unwrap().due());
+    store.record_chain_tip(995 + 17_520).unwrap();
+    assert!(store.note_ages(pool_id).unwrap().unwrap().due());
+
+    // One order holds a note: its refund was signed in advance and spends
+    // exactly that note, so it is not renewed.
+    fixture.open_order(pool_id, 61, 100);
+    let held = store.order_notes(pool_id, [61; 32]).unwrap();
+    assert_eq!(held.len(), 1);
+
+    // Five months on, old notes back no new order.
+    store.record_chain_tip(995 + 21_900).unwrap();
+    let at = 2_000;
+    store
+        .submit_intent(&fixture.intent(pool_id, PAYER, 62, at), at + 10)
+        .unwrap();
+    assert!(
+        store
+            .commit_next_block(pool_id, at + 20, at + 20, &secret(SEQUENCER))
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.order_notes(pool_id, [62; 32]).unwrap().is_empty());
+
+    // The provider asks for a renewal: every free note, made again at the
+    // pool's script; the fee comes out of the last note.
+    assert!(matches!(
+        store.submit_renewal_signatures(pool_id, key(1), &[[0; 64]]),
+        Err(SequencerStoreError::RenewalNotOpen)
+    ));
+    let renewal = store.open_note_renewal(pool_id, 2, at + 100).unwrap();
+    assert_eq!(
+        store.open_note_renewal(pool_id, 2, at + 200).unwrap(),
+        renewal
+    );
+    let tx: Transaction = deserialize(&renewal.raw_transaction).unwrap();
+    assert_eq!((tx.input.len(), tx.output.len()), (19, 19));
+    assert!(
+        tx.input
+            .iter()
+            .all(|input| input.previous_output != held[0].outpoint)
+    );
+    assert!(
+        tx.output
+            .iter()
+            .all(|output| output.script_pubkey.as_bytes() == script.as_slice())
+    );
+    assert!(
+        tx.output[..18]
+            .iter()
+            .all(|output| output.value.to_sat() == 50_000)
+    );
+    assert_eq!(
+        tx.output[18].value.to_sat(),
+        50_000 - renewal.miner_fee_sats
+    );
+    assert_eq!(renewal.renewed_sats + renewal.miner_fee_sats, 19 * 50_000);
+    // While it is out, no top-up starts and the provider cannot be
+    // released.
+    assert!(store.exit_status(pool_id).unwrap().is_none());
+
+    let sign_all = |seed: u8| -> Vec<[u8; 64]> {
+        renewal
+            .sighashes
+            .iter()
+            .map(|sighash| sign_refund(seed, *sighash))
+            .collect()
+    };
+    assert!(matches!(
+        store.submit_renewal_signatures(pool_id, key(99), &sign_all(99)),
+        Err(SequencerStoreError::InvalidRenewal)
+    ));
+    // The key holders alone do not complete it.
+    for seed in [1, 2, 3] {
+        assert!(
+            !store
+                .submit_renewal_signatures(pool_id, key(seed), &sign_all(seed))
+                .unwrap()
+                .complete
+        );
+    }
+    assert!(store.renewals_to_broadcast().unwrap().is_empty());
+    let done = store
+        .submit_renewal_signatures(pool_id, key(10), &sign_all(10))
+        .unwrap();
+    assert!(done.complete && done.provider_signed);
+    let signed = done.signed_transaction.clone().unwrap();
+    assert_eq!(
+        store.renewals_to_broadcast().unwrap(),
+        vec![(pool_id, signed.clone())]
+    );
+    store.record_renewal_broadcast(pool_id, at + 300).unwrap();
+
+    // Six blocks deep: the renewed notes and the held one are the pool.
+    let renewed = successor_of(&request, &signed, 0);
+    let verifier = fixture.successor_verifier(pool_id, &signed, 0, script.clone());
+    // A renewal claimed as a top-up is refused.
+    assert!(matches!(
+        store.register_successor_pool(
+            pool_id,
+            &renewed,
+            &signed,
+            SuccessionReason::TopUp,
+            0,
+            at + 400,
+            &verifier,
+            &secret(SEQUENCER),
+        ),
+        Err(SequencerStoreError::InvalidSuccession)
+    ));
+    let registered = store
+        .register_successor_pool(
+            pool_id,
+            &renewed,
+            &signed,
+            SuccessionReason::Renewal,
+            0,
+            at + 400,
+            &verifier,
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    assert_eq!(
+        registered.record.collateral_sats,
+        1_000_000 - renewal.miner_fee_sats
+    );
+    assert_eq!(store.collateral_pool(pool_id).unwrap(), renewed.pool_id);
+    let notes = store.pool_notes(renewed.pool_id).unwrap().unwrap();
+    assert_eq!(notes.notes.len(), 20);
+    assert!(notes.notes.contains(&held[0]));
+    let txid = deserialize::<Transaction>(&signed)
+        .unwrap()
+        .compute_txid()
+        .to_byte_array();
+    assert_eq!(
+        notes
+            .notes
+            .iter()
+            .filter(|note| note.outpoint.txid.to_byte_array() == txid)
+            .count(),
+        19
+    );
+    // The renewal is done; nothing is left to broadcast.
+    assert!(store.note_renewal(renewed.pool_id).unwrap().is_none());
+    assert!(store.renewals_to_broadcast().unwrap().is_empty());
+}
+
+#[test]
+fn a_decided_refund_drops_a_renewal_not_yet_with_the_nodes_and_an_exit_blocks_one() {
+    let (fixture, pool_id) = stage_one("renewal-refund");
+    let store = &fixture.store;
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    store
+        .open_note_renewal(pool_id, 2, appealed_at + 10)
+        .unwrap();
+    // The case is ruled a refund: the round starts, and the renewal is
+    // dropped instead of going to the nodes.
+    store
+        .open_judging(pool_id, [61; 32], [61; 32], appealed_at + 20)
+        .unwrap();
+    for judge in [31, 32] {
+        fixture
+            .vote(pool_id, 61, judge, JudgeOutcome::Refund, appealed_at + 30)
+            .unwrap();
+    }
+    let _ = store.renewals_to_broadcast().unwrap();
+    assert!(store.renewals_to_broadcast().unwrap().is_empty());
+    assert!(matches!(
+        store.open_note_renewal(pool_id, 2, appealed_at + 40),
+        Err(SequencerStoreError::RenewalBlocked)
+    ));
+
+    let (fixture, pool_id) = stage_one("renewal-exit");
+    fixture.store.request_exit(pool_id, 60, 1_000).unwrap();
+    assert!(matches!(
+        fixture.store.open_note_renewal(pool_id, 2, 1_010),
+        Err(SequencerStoreError::RenewalBlocked)
+    ));
+}

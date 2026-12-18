@@ -12,11 +12,13 @@ The database is one shared SQLite file on one sequencer host. SQLite serializes 
 
 ## Start locally
 
-Use a dedicated test key and database. Never place a real key in shell history, source control, or a shared terminal transcript.
+Use a dedicated test key and database. Keys live only in files locked with a passphrase (`ABSL-KEY/1`: Argon2id, 64 MiB, then XChaCha20-Poly1305). A key in the clear (`ABSL_SEQUENCER_KEY_HEX`) is refused unless `ABSL_ALLOW_PLAIN_KEYS=1` is set, which is for tests only. Keep the passphrase and a copy of the key file offline: neither can be recovered.
 
 ```sh
+abslctl key new --out sequencer.key        # asks for the passphrase
 export ABSL_SEQUENCER_DB="./absl-sequencer.sqlite"
-export ABSL_SEQUENCER_KEY_HEX="<64-hex-character-test-secret-key>"
+export ABSL_SEQUENCER_KEY_FILE="./sequencer.key"
+export ABSL_KEY_PASSPHRASE_FILE="./passphrase"   # or ABSL_KEY_PASSPHRASE
 export ABSL_SEQUENCER_BIND="127.0.0.1:8090"
 cargo run --offline -p absl-sequencerd
 ```
@@ -59,31 +61,10 @@ All record bodies use canonical protocol bytes encoded as lowercase or uppercase
 | `GET /v1/pools/{pool_id}/orders/{order_id}/notes` | Public: the notes an order was given (`txid`, `vout`, `value_sats`) and `presigned_feerates`, the fee levels at which its refund is signed in advance. HTTP 404 for an order with no notes. |
 | `POST /v1/pools/{pool_id}/orders/{order_id}/refund-presign/levels` | `{"intent_hex","salt_hex","script_pubkey_hex"}`: the payer's signed intent and the refund script it committed to. Returns the order's refund at 2, 15 and 100 sat/vB, unsigned: `raw_transaction_hex`, `fee_sats` and one `sighashes` entry per input. A script that does not open the commitment is refused (422). |
 | `POST /v1/pools/{pool_id}/orders/{order_id}/refund-presign` | The same body with `signatures_hex[level][input]`: the provider's signature on every input of every level, cheapest first. HTTP 201 when every signature is the provider's; 422 otherwise. Until this is done, the order's package is refused with HTTP 409. |
-| `POST /v1/pools/{pool_id}/orders/{order_id}/evidence` | The provider or the payer files its statement as `{"record_hex":"...","bundle_hex":"..."}`: a signed `ABSL-EVIDENCE/1` record and the statement sealed to the round's drawn judges (`ABSL-SEALED/1`). HTTP 201 when filed, 200 for the same filing again, 409 when the side already filed something else or its window is closed, 422 when the record or seal does not fit the order, round or judges. |
-| `GET /v1/pools/{pool_id}/orders/{order_id}/evidence` | Public: `window` (`round`, `closes_at`, who filed in this round and in the first) and every filing, still sealed: `party`, `statement_hash`, `sealed_to`, `filed_at`, `record_hex`, `bundle_hex`. The judging route shows the window as `evidence`. |
-| `POST /v1/pools/{pool_id}/orders/{order_id}/judging/votes` | A drawn judge casts a signed `ABSL-JVOTE/1` vote as `{"record_hex":"..."}`. Returns HTTP 202, with `decision_hex` when this vote decides the case. HTTP 409 before the evidence window closes (both sides filed, or 12 hours after the draw), and for a vote for a side that filed nothing while the other side filed. |
-| `POST /v1/pools/{pool_id}/orders/{order_id}/refund-destination` | The payer reveals the refund script it committed to: `{"intent_hex":"...","salt_hex":"...","script_pubkey_hex":"..."}`. Accepted only if it opens the commitment in the accepted order's signed intent. |
-| `GET /v1/pools/{pool_id}/orders/{order_id}/refund` | Public: the refund transaction out for signing, the message to sign, the fee, the signatures held, `signed_transaction_hex` once enough are held, the `txid`, `orders` (every order the transaction refunds), and `broadcast_at` and `paid_at` once the daemon has sent it and seen it six blocks deep. HTTP 404 until one is opened. |
-| `POST /v1/pools/{pool_id}/orders/{order_id}/refund/signatures` | A key holder or the pool's provider posts `{"committee_key_hex":"...","signature_hex":"..."}`, or `"signatures_hex": [...]` with one signature per input for a refund that spends several notes (the provider puts its own key in the key field; for a refund signed in advance its signatures are already on it). Accepted only if it is a valid signature by a committee key of the pool, or by its provider, over the refund transaction. `complete` only once the provider and the key holders' threshold have signed: the pool's lock has no path for the key holders alone. `provider_signed` shows whether the provider has. |
-| `POST /v1/pools/{pool_id}/payer-blocks` | Provider blocks or unblocks a payer in its own pool with a signed `ABSL-PBLOCK/1` record as `{"record_hex":"..."}`. New intents only; queued and open orders are untouched. |
-| `GET /v1/pools/{pool_id}/payer-blocks/{payer_key}` | The provider's current instruction for that payer, if any. |
-| `GET /v1/pools/{pool_id}/head` | Return the latest committed block sequence and hash, or `null` before the first block. |
-| `GET /v1/pools/{pool_id}/blocks/{sequence}` | Return a signed canonical block as hex. |
-| `GET /v1/pools/{pool_id}/orders/{order_id}/block` | Return `queued`, `accepted`, `rejected`, or `unknown`; accepted/rejected responses include the signed block. |
-
-An HTTP 202 means “the sequencer durably queued this request.” It does not mean capacity was reserved. A rejected block decision is final for that intent ID; a new attempt needs a fresh order ID and intent. Queue sequence, not request arrival timestamp from the wallet, determines order inside the pool batch.
-
-## Durability and fail-closed behavior
-
-- Queue position assignment is serialized with an immediate SQLite write transaction.
-- Block creation, signature, head update, and queue completion are committed atomically.
-- Before each block, the daemon re-decodes and verifies every stored signed block, checks pool identity and consecutive ancestry, replays accepted entries, and confirms the stored head matches replay. Corrupt or inconsistent history prevents that batch from being committed.
-- Missing pool, malformed intent, wrong chain, duplicate order ID, or unavailable sequencer means no accepted reservation is returned.
-- Full-sats principal is reserved. Per-order requests over 25% of NetBase or requests that exceed the configured aggregate cap are rejected; no partial reservation is created.
-- Reservations remain active indefinitely in this Block 3 slice because sequencer-signed release/status records and their lifecycle rules are not implemented yet. Do not use it for live orders.
-
-## Not implemented / not claimed
-
-The service trusts the sequencer operator and the imported pool registration. It does not prove that collateral exists, remains unspent, has enough confirmations, belongs to the stated Script, or is not partially reused in another outpoint set. Registration does not verify outpoint overlap across different set commitments. There is no authentication, TLS, rate limiting, key manager, multi-host consensus, fork gossip, public replication, release lifecycle, invoice mediation, provider/wallet integration, or production backup/restore procedure. Pool status cannot be independently trusted until those controls and their verification rules exist.
-
-The source code is a prototype implementation of Block 3's queue and batch-commit mechanism. It is not a completed insured settlement system and must not be connected to mainnet funds.
+| `GET /v1/pools/{pool_id}/renewal` | How old the pool's notes are: each note's `made_at_height` and whether an order holds it, the `tip_height`, and for the oldest note `renew_from_height` (+17,520 blocks, about 4 months), `no_orders_from_height` (+21,900, about 5 months: older notes back no new order) and `door_opens_height` (+26,280, about 6 months: the provider could take it alone). `due` is true once renewal is due. Shows the renewal out for signing, if any. |
+| `POST /v1/pools/{pool_id}/renewal` | Provider-signed. Opens the renewal of every free note: the same notes again at the pool's script, the fee at `feerate_sat_per_vb` (default 2) taken from the last one. 409 while a refund is decided or unpaid, a top-up is open, or the provider is leaving. Asking again returns the same transaction. |
+| `POST /v1/pools/{pool_id}/renewal/signatures` | `{"committee_key_hex","signatures_hex"}`: one signature per renewed note. Needs the provider and the key-holder threshold; the daemon then broadcasts it and, six blocks deep, registers the renewed notes as the pool (succession reason 3, renewal). |
+| `GET /v1/pools/{pool_id}/exit` | The pool's exit: `requested_at`, `window_ends_at`, whether it is `blocked` by open items, and the release if one is open. |
+| `POST /v1/pools/{pool_id}/exit` | Provider-signed. The provider asks to leave. From then the pool takes no new orders (intents get HTTP 409), and payers have 3 weeks (`ABSL_EXIT_WINDOW_SECONDS`, default 1,814,400) to appeal anything not yet settled. |
+| `POST /v1/pools/{pool_id}/exit/release` | Provider-signed. After the window, and only when nothing is open (no paid or appealed order, no delivered unsettled order, no unpaid refund, no open top-up), opens the release: every note to `payout_script_pubkey_hex` at `feerate_sat_per_vb` (default 2). Returns the sighashes. 409 while the window runs or items are open. |
+| `POST /v1/pools/{pool_id}/exit/signatures` | `{"operator_key_hex","signatures_hex"}`: one signature per note. The release needs the provider and the key-holder threshold; the daemon then broadcasts it and records it once confirmed. |

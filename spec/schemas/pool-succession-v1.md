@@ -16,13 +16,14 @@ The sequencer accepts a successor only when all of these hold:
 
 1. the predecessor has no successor yet and has exactly one collateral output;
 2. the supplied spending transaction's first input spends that output, and its ID is the new output's transaction ID;
-3. the reason is one of the two below;
+3. the reason is one of those below;
 4. both Bitcoin nodes show the new output confirmed, unspent, at the committee script, with the value the transaction gives it.
 
 | Reason | What the spending transaction must be | Size check |
 |---|---|---|
 | Refund paid | a refund this sequencer has recorded as paid; the successor is its last output | may be **below** the stage's fixed size, never above its maximum |
 | Top-up | its first output holds more than the predecessor did | must meet the stage's size exactly |
+| Renewal (code 3) | the renewal of the pool's free notes that the provider and the key holders signed: every input a note of the pool, every output a note at the pool's script, one for each input | none: the fee comes from one note, which the provider may top up |
 
 ## 2. Orders that were open when the collateral moved
 

@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS sequencer_pool_successions (
     successor_pool_id BLOB NOT NULL UNIQUE CHECK(length(successor_pool_id) = 32),
     spending_txid BLOB NOT NULL CHECK(length(spending_txid) = 32),
     successor_vout INTEGER NOT NULL CHECK(successor_vout >= 0),
-    reason INTEGER NOT NULL CHECK(reason IN (1, 2)),
+    reason INTEGER NOT NULL CHECK(reason IN (1, 2, 3)),
     rolled_at INTEGER NOT NULL CHECK(rolled_at > 0)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_refund_destinations (
@@ -344,6 +344,46 @@ CREATE TABLE IF NOT EXISTS sequencer_presigned_refunds (
     sighashes BLOB NOT NULL,
     provider_signatures BLOB NOT NULL,
     PRIMARY KEY (pool_id, order_id, feerate)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_pool_exits (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    requested_at INTEGER NOT NULL CHECK(requested_at > 0),
+    release_after INTEGER NOT NULL CHECK(release_after >= requested_at),
+    raw_transaction BLOB,
+    sighashes BLOB,
+    released_sats INTEGER,
+    miner_fee_sats INTEGER,
+    signatures_needed INTEGER,
+    opened_at INTEGER,
+    broadcast_at INTEGER,
+    released_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_note_renewals (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    raw_transaction BLOB NOT NULL,
+    sighashes BLOB NOT NULL,
+    renewed_sats INTEGER NOT NULL CHECK(renewed_sats > 0),
+    miner_fee_sats INTEGER NOT NULL CHECK(miner_fee_sats > 0),
+    signatures_needed INTEGER NOT NULL CHECK(signatures_needed > 0),
+    opened_at INTEGER NOT NULL,
+    broadcast_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_note_heights (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    vout INTEGER NOT NULL CHECK(vout >= 0),
+    height INTEGER NOT NULL CHECK(height >= 0),
+    PRIMARY KEY (txid, vout)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_chain_tip (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    height INTEGER NOT NULL CHECK(height >= 0)
+);
+CREATE TABLE IF NOT EXISTS sequencer_exit_signatures (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    signer_key BLOB NOT NULL CHECK(length(signer_key) = 32),
+    signatures BLOB NOT NULL CHECK(length(signatures) >= 64 AND length(signatures) % 64 = 0),
+    PRIMARY KEY (txid, signer_key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_evidence (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -487,6 +527,28 @@ pub enum SequencerStoreError {
     InvalidPaymentPreimage,
     /// The rails list is malformed or not signed by its provider.
     InvalidProviderRails,
+    /// The provider asked to exit: the pool takes no new orders.
+    PoolExiting,
+    /// No exit was asked for this pool.
+    ExitNotRequested,
+    /// The three weeks for appeals after an exit request have not passed.
+    ExitWindowOpen,
+    /// An order, refund or top-up of the pool is still open.
+    ExitBlockedByOpenItems,
+    /// The release does not fit, or a signature is not the provider's or a
+    /// key holder's over every input.
+    InvalidExitRelease,
+    /// A refund, top-up or exit of the pool is under way: its notes are not
+    /// renewed now.
+    RenewalBlocked,
+    /// The pool has no renewal out for signing.
+    RenewalNotOpen,
+    /// The renewal does not fit (no free note, or the fee does not fit in
+    /// the last note), or a signature is not the provider's or a key
+    /// holder's over every input.
+    InvalidRenewal,
+    /// The pool's notes are being renewed.
+    RenewalOpen,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -683,6 +745,27 @@ impl std::fmt::Display for SequencerStoreError {
                 "a refund is to be paid from this collateral first; ask for the top-up once it is paid",
             ),
             Self::TopUpNotOpen => f.write_str("the pool has no top-up in progress"),
+            Self::PoolExiting => {
+                f.write_str("the provider is leaving: this pool takes no new orders")
+            }
+            Self::ExitNotRequested => f.write_str("no exit was asked for this pool"),
+            Self::ExitWindowOpen => f.write_str(
+                "the three weeks for appeals after the exit request have not passed",
+            ),
+            Self::ExitBlockedByOpenItems => f.write_str(
+                "an order, refund or top-up of this pool is still open; the notes stay until it is settled",
+            ),
+            Self::InvalidExitRelease => f.write_str(
+                "the release does not fit, or a signature is not the provider's or a key holder's over every input",
+            ),
+            Self::RenewalBlocked => f.write_str(
+                "a refund, top-up or exit of this pool is under way; its notes are renewed after it",
+            ),
+            Self::RenewalNotOpen => f.write_str("the pool has no renewal out for signing"),
+            Self::InvalidRenewal => f.write_str(
+                "the renewal does not fit, or a signature is not the provider's or a key holder's over every input",
+            ),
+            Self::RenewalOpen => f.write_str("the pool's notes are being renewed"),
             Self::CollateralNotInNotes => f.write_str(
                 "the pool must open as twenty equal notes, one twentieth of its collateral each",
             ),
@@ -928,6 +1011,9 @@ pub enum SuccessionReason {
     RefundPaid,
     /// The provider topped the collateral back up. Wire code 2.
     TopUp,
+    /// The provider and the key holders renewed the pool's free notes, so
+    /// no note's six-month door opens while the pool runs. Wire code 3.
+    Renewal,
 }
 
 /// A pool's collateral moved: the predecessor is retired and the successor
@@ -1180,6 +1266,12 @@ impl SqliteSequencerStore {
                 .lock()
                 .map_err(|_| SequencerStoreError::LockPoisoned)?;
             notes::record_pool_notes(&connection, request.pool_id, &pool_notes)?;
+            renewal::record_note_heights(
+                &connection,
+                &request.outpoints,
+                &verified.note_heights,
+                verified.lowest_confirmation_height,
+            )?;
         }
         Ok(signed)
     }
@@ -2466,6 +2558,8 @@ impl SqliteSequencerStore {
                     paid && vout + 1 == spend.output.len()
                 }
                 SuccessionReason::TopUp => vout == 0 && value > predecessor.collateral_sats,
+                // Only pools held as notes are renewed.
+                SuccessionReason::Renewal => false,
             };
             if !allowed {
                 return Err(SequencerStoreError::InvalidSuccession);
@@ -2520,6 +2614,7 @@ impl SqliteSequencerStore {
         let verified = match reason {
             SuccessionReason::RefundPaid => verifier.verify_successor_collateral(request),
             SuccessionReason::TopUp => verifier.verify_pool_collateral(request),
+            SuccessionReason::Renewal => return Err(SequencerStoreError::InvalidSuccession),
         }
         .map_err(SequencerStoreError::BitcoinVerification)?;
         if verified.collateral_sats != expected_value {
@@ -2566,6 +2661,7 @@ impl SqliteSequencerStore {
                 match reason {
                     SuccessionReason::RefundPaid => 1,
                     SuccessionReason::TopUp => 2,
+                    SuccessionReason::Renewal => 3,
                 },
                 to_i64(now)?
             ],
@@ -3535,6 +3631,10 @@ impl SqliteSequencerStore {
         if pool_succession(&transaction, intent.pool_id)?.is_some() {
             return Err(SequencerStoreError::PoolRetired);
         }
+        // A provider that asked to leave takes no new orders.
+        if exit::exit_of(&transaction, intent.pool_id)?.is_some() {
+            return Err(SequencerStoreError::PoolExiting);
+        }
         if pool_below_floor(&transaction, &registration.record)? {
             return Err(SequencerStoreError::PoolBelowFloor);
         }
@@ -3713,6 +3813,9 @@ impl SqliteSequencerStore {
             std::collections::HashMap::new();
         if let Some(pool) = notes::pool_notes(&transaction, pool_id)? {
             let mut free = notes::free_notes(&transaction, &pool, &self.sequencer_key)?;
+            // A note about five months old backs no new order: its six-month
+            // door must never open under an open order.
+            renewal::keep_young_notes(&transaction, &mut free)?;
             requests.retain(|request| {
                 if request.expires_at < block_time {
                     return true;
@@ -5060,6 +5163,7 @@ fn pool_succession(
             reason: match reason {
                 1 => SuccessionReason::RefundPaid,
                 2 => SuccessionReason::TopUp,
+                3 => SuccessionReason::Renewal,
                 _ => return Err(SequencerStoreError::Corrupt("succession reason")),
             },
             rolled_at: positive(rolled_at)?,
@@ -6098,6 +6202,12 @@ mod rails;
 pub use rails::OrderRail;
 mod notes;
 pub use notes::{PoolNotes, PresignedRefund};
+mod exit;
+pub use exit::{EXIT_APPEAL_WINDOW_SECONDS, ExitRelease, ExitStatus};
+mod renewal;
+pub use renewal::{
+    NOTE_NO_ORDERS_AFTER_BLOCKS, NOTE_RENEW_AFTER_BLOCKS, NoteAge, NoteAges, NoteRenewal,
+};
 mod evidence;
 pub use evidence::{
     EVIDENCE_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, MAX_SEALED_STATEMENT_BYTES,

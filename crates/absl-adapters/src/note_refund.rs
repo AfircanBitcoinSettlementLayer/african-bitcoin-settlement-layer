@@ -70,8 +70,9 @@ pub fn note_refund_vbytes(
     // The leaf: the provider's key and CHECKSIGVERIFY, each key holder's key
     // and CHECKSIG or CHECKSIGADD, the threshold and NUMEQUAL.
     let script = 34 * (1 + key_holders) + 3;
-    // Two leaves under the internal key: a control block of 33 + 32 bytes.
-    let control = 65;
+    // Four leaves under the internal key: a control block of 33 + 2 * 32
+    // bytes.
+    let control = 97;
     // version, input count, inputs, output count, outputs, locktime
     let base = 4
         + varint(inputs)

@@ -338,7 +338,7 @@ fn full_c_e_f_descriptors_include_the_versioned_rulebook_leaf_sets() {
     tweaks[2][31] = 3;
 
     let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
-    assert_eq!(descriptors.c.leaves.len(), 2);
+    assert_eq!(descriptors.c.leaves.len(), 4);
     assert_eq!(descriptors.e.leaves.len(), 5);
     assert_eq!(descriptors.f.leaves.len(), 5);
     assert!(descriptors.c.descriptor.contains('#'));
@@ -472,7 +472,7 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
         tweaks[1][31] = 2;
         tweaks[2][31] = 3;
         let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
-        assert_eq!(descriptors.c.leaves.len(), 2);
+        assert_eq!(descriptors.c.leaves.len(), 4);
         assert_eq!(descriptors.e.leaves.len(), 5);
         assert_eq!(descriptors.f.leaves.len(), 5);
     }
@@ -570,6 +570,80 @@ mod p1_refund {
             }
         }
         Some(count)
+    }
+
+    #[test]
+    fn the_provider_alone_can_take_a_note_only_six_months_after_it_was_made() {
+        use absl_adapters::bitcoin_script::C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS;
+        assert_eq!(C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS, 26_280);
+        let profile = Block7KeyProfileV1 {
+            committee_keys: (1..=3).map(xonly_key).collect(),
+            ..signet_profile()
+        }
+        .validate()
+        .unwrap();
+        let mut tweaks = [[0; 32]; 3];
+        tweaks[0][31] = 1;
+        tweaks[1][31] = 2;
+        tweaks[2][31] = 3;
+        let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+        let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
+        let prevout = TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: collateral_script,
+        };
+        // The provider's door names only the provider's key; the backup's
+        // only the backup key. Neither names a key holder.
+        let provider_door = &descriptors.c.leaves[2];
+        let backup_door = &descriptors.c.leaves[3];
+        for (door, own, other) in [(provider_door, 10, 11), (backup_door, 11, 10)] {
+            assert!(door.script_hex.contains(&super::hex_key(xonly_key(own))));
+            assert!(!door.script_hex.contains(&super::hex_key(xonly_key(other))));
+            for seed in 1..=3 {
+                assert!(!door.script_hex.contains(&super::hex_key(xonly_key(seed))));
+            }
+        }
+        let spend_at = |sequence: u32,
+                        door: &absl_adapters::bitcoin_descriptor::CompiledTaprootLeaf,
+                        seed: u8| {
+            let unsigned = Transaction {
+                version: miniscript::bitcoin::transaction::Version::TWO,
+                lock_time: miniscript::bitcoin::absolute::LockTime::ZERO,
+                input: vec![miniscript::bitcoin::TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([42; 32]),
+                        vout: 0,
+                    },
+                    sequence: Sequence(sequence),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(49_000),
+                    script_pubkey: ScriptBuf::from_bytes(hex(
+                        "0014abababababababababababababababababababab",
+                    )),
+                }],
+            };
+            let sighash = absl_adapters::bitcoin_tx::script_spend_sighash(
+                &unsigned,
+                std::slice::from_ref(&prevout),
+                door,
+            )
+            .unwrap();
+            let mut signed = unsigned;
+            signed.input[0].witness =
+                absl_adapters::bitcoin_tx::committee_spend_witness(door, &[sign(seed, sighash)])
+                    .unwrap();
+            valid_signatures(&signed, &prevout)
+        };
+        for (door, seed) in [(provider_door, 10), (backup_door, 11)] {
+            // One block short of six months: refused.
+            assert_eq!(spend_at(26_279, door, seed), None);
+            // Six months on: the provider (or the backup key) alone.
+            assert_eq!(spend_at(26_280, door, seed), Some(1));
+        }
+        // Nobody else can use the door, however long they wait.
+        assert_eq!(spend_at(26_280, provider_door, 1), None);
     }
 
     #[test]

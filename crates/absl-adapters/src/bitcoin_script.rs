@@ -22,6 +22,11 @@ pub fn committee_threshold(key_holders: usize) -> Option<usize> {
         .map(|stage| stage.rules().threshold)
 }
 pub const F1_CSV_DELAY_BLOCKS: u16 = 288;
+/// The open pool's door for the provider alone: about six months (182.5
+/// days of 144 blocks) after a note was made. If the key holders refuse to
+/// release a provider's notes, he waits this out. A working pool's notes are
+/// renewed well before it opens.
+pub const C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS: u16 = 26_280;
 pub const E3_PROVIDER_CSV_DELAY_BLOCKS: u16 = 5_184;
 pub const E4_BACKUP_CSV_DELAY_BLOCKS: u16 = 5_040;
 pub const F4_PROVIDER_CSV_DELAY_BLOCKS: u16 = 26_064;
@@ -257,6 +262,13 @@ pub fn build_f5_backup_recovery_leaf(
     backup_key_bytes: [u8; 32],
 ) -> Result<ScriptBuf, ProviderCsvScriptError> {
     build_provider_csv_leaf(backup_key_bytes, F5_BACKUP_CSV_DELAY_BLOCKS)
+}
+
+/// The open pool's six-month door for the provider alone.
+pub fn build_c_provider_recovery_leaf(
+    provider_key_bytes: [u8; 32],
+) -> Result<ScriptBuf, ProviderCsvScriptError> {
+    build_provider_csv_leaf(provider_key_bytes, C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS)
 }
 
 /// Build a 6-of-9 committee authorization leaf without a timelock.
