@@ -179,7 +179,7 @@ real). After the window, with nothing open, one transaction returns all
 twenty notes to the provider. The key holders' signatures alone do not
 complete it; the provider's does. Both nodes accept it, and after six
 confirmations the daemon records that the provider has left. The run has
-twenty-one steps.
+twenty-two steps.
 
 ## Provider commands in the run (20 December 2026)
 
@@ -209,3 +209,29 @@ public before the draw block is mined, a payer registered after that is not
 added, and `abslctl check-pool` repeats the draw from the list. The four key holders then sign the
 refund, and later the top-up, exactly as at stage one. The floor is
 1,000,000 sats.
+
+## The same run at stage three
+
+```
+ABSL_LIVE_STAGE=3 cargo run --release -p absl-sequencerd --example signet_daemon_run
+```
+
+The pool holds 2,000,000 sats under nine key holders, of whom six sign, in a
+network of ten providers. Five registered payers are drawn by lot; votes go
+refund, no refund, refund, no refund, and the fifth decides: three of five.
+Six key holders sign the refund, the top-up, the renewal and the release.
+
+## A cheating sequencer, the watchdog and a new key (20 December 2026)
+
+Steps 21 and 22 of every run. `abslctl watch --once` first finds the service
+well. The two heads from step 18 become a proof with `abslctl prove-fault
+--out`, and `abslctl report-fault` shows it to the service, which freezes its
+own key: a new order is refused with HTTP 423, the watchdog raises the alarm
+and exits 4, and a key holder's `witness-head` countersigns nothing. A second
+service starts with a new key, its own database and the next port. Each key
+holder runs `abslctl sign-handover`; fewer than the pool's threshold cannot
+hand it over. The new service takes the pool on with `abslctl register-pool
+--handover-fault --handover-approvals`, checking the notes on both nodes as
+they are after the renewal, and the frozen service is told with `abslctl
+hand-over` and does nothing more for the pool (HTTP 410). In step 22 the
+provider leaves through the new service.

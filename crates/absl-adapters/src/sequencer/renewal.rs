@@ -380,6 +380,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key)?;
         if let Some(open) = renewal_of(&transaction, pool_id)? {
             transaction.commit()?;
             return Ok(open);

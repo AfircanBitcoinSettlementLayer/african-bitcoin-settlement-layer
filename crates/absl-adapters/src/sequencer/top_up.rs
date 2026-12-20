@@ -98,6 +98,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::faults::refuse_if_handed_over(&transaction, request.pool_id, &self.sequencer_key)?;
         let pool_id = request.pool_id;
         let registration: Option<Vec<u8>> = transaction
             .query_row(

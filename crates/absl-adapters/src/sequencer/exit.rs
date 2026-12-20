@@ -181,7 +181,7 @@ pub(super) fn exit_of(
 /// True when anything in the pool chain still needs the collateral: an
 /// order paid, appealed, or open with an invoice shown to its payer; a
 /// refund decided and not yet paid; or a top-up out for signing.
-fn anything_open(
+pub(super) fn anything_open(
     connection: &Connection,
     head: PoolId,
     sequencer_key: &[u8; 32],
@@ -245,6 +245,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key)?;
         let head = collateral_head(&transaction, pool_id)?;
         if notes::pool_notes(&transaction, head)?.is_none() {
             return Err(SequencerStoreError::PoolNotHeldAsNotes);
@@ -288,6 +289,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key)?;
         let status =
             exit_of(&transaction, pool_id)?.ok_or(SequencerStoreError::ExitNotRequested)?;
         if status.release.is_some() {

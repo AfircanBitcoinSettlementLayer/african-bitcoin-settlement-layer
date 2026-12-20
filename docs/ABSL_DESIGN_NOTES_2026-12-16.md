@@ -45,6 +45,17 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 - the exact proof each rail needs, rail by rail and country by country;
 - ~~what a judge does when a statement cannot be obtained in 12 hours in some region.~~ Decided and built 2026-12-20: rails fall into two groups by their proof. Mobile money (and billers) gives each side 12 hours, a bank 48 hours. A side that asked for its statement and has not received it files a signed note (`ABSL-STMT-DELAY/1`, `POST .../evidence/delay`) and gets 12 hours more, once, in the first round. If the statement still does not come, it files nothing and loses as before. What protects against made-up statements is not a short window but the match: both sides' statements must agree with each other and with the time ABSL recorded the payment.
 
+## 2b. A sequencer caught cheating
+
+**Decided and built 2026-12-20.**
+
+- **Proof.** Two heads signed by one sequencer key for one pool that cannot both be true prove it showed two records. Anyone who holds them can show it; nothing else is needed.
+- **Freeze.** From then on the key takes no new orders and opens no new pools. The people who did nothing wrong lose nothing: refunds the provider signed in advance still go to the key holders to sign, appeals are still judged, renewals and exits still work, because none of these depends on the sequencer being honest. Key holders countersign nothing more for the frozen key.
+- **New key.** When a pool has nothing open, its key holders, as many as its collateral needs to spend (2 of 3, 4 of 5, 6 of 9), approve a new sequencer key. The frozen service stops acting for the pool and the new service takes it on with the same approvals. No coin moves, because the sequencer key is not in the collateral's script.
+- **Watchdog.** A separate program checks the service every 30 seconds and raises an alarm when it does not answer, its timers stop, or its key is frozen.
+
+Not decided: whether the sequencer operator should lose anything beyond its role. Today it holds no collateral to lose.
+
 ## 3. Protecting the provider's collateral
 
 ### The gap today

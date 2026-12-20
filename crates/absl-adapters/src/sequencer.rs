@@ -425,6 +425,21 @@ CREATE TABLE IF NOT EXISTS sequencer_statement_delays (
     filed_at INTEGER NOT NULL CHECK(filed_at > 0),
     PRIMARY KEY (pool_id, order_id, party)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_faults (
+    sequencer_key BLOB PRIMARY KEY CHECK(length(sequencer_key) = 32),
+    conflict TEXT NOT NULL,
+    fault BLOB NOT NULL,
+    filed_at INTEGER NOT NULL CHECK(filed_at > 0)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_handovers (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    old_sequencer_key BLOB NOT NULL CHECK(length(old_sequencer_key) = 32),
+    new_sequencer_key BLOB NOT NULL CHECK(length(new_sequencer_key) = 32),
+    fault_hash BLOB NOT NULL CHECK(length(fault_hash) = 32),
+    last_head_hash BLOB NOT NULL CHECK(length(last_head_hash) = 32),
+    approvals BLOB NOT NULL,
+    recorded_at INTEGER NOT NULL CHECK(recorded_at > 0)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_payment_proofs (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -569,6 +584,16 @@ pub enum SequencerStoreError {
     InvalidStatementDelay,
     /// This side already filed a different such note.
     StatementAlreadyDelayed,
+    /// A proof that this sequencer key signed two records has been shown.
+    /// The key takes no new orders and opens no new pools.
+    SequencerKeyFrozen,
+    /// A handover is for a frozen key; this one has no proof against it.
+    SequencerNotFrozen,
+    InvalidHandover,
+    /// A pool is handed over only once nothing is open in it.
+    HandoverBlockedByOpenItems,
+    /// The pool moved to another sequencer key.
+    PoolHandedOver,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -789,6 +814,19 @@ impl std::fmt::Display for SequencerStoreError {
             Self::InvalidStatementDelay => f.write_str(
                 "the note that a statement was asked for is not signed by the order's side, or is not for the first round",
             ),
+            Self::SequencerKeyFrozen => f.write_str(
+                "this sequencer key is frozen: a proof that it signed two records was shown",
+            ),
+            Self::SequencerNotFrozen => {
+                f.write_str("no proof against this sequencer key has been shown")
+            }
+            Self::InvalidHandover => f.write_str(
+                "the handover is not approved by enough of the pool's key holders for one new key",
+            ),
+            Self::HandoverBlockedByOpenItems => {
+                f.write_str("the pool still has something open; it is handed over once nothing is")
+            }
+            Self::PoolHandedOver => f.write_str("the pool moved to another sequencer key"),
             Self::StatementAlreadyDelayed => {
                 f.write_str("this side already filed a note that its statement was delayed")
             }
@@ -1209,6 +1247,75 @@ impl SqliteSequencerStore {
         verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
         signing_key: &SecretKey,
     ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
+        self.verify_and_register_pool_as(
+            request,
+            fee_reserve_sats,
+            aggregate_cap_sats,
+            registry_sequence,
+            previous_registration_hash,
+            seats,
+            now,
+            verifier,
+            signing_key,
+            false,
+        )
+    }
+
+    /// Take on a pool its key holders handed over from a frozen sequencer
+    /// key. The approvals are checked before anything else; the pool is then
+    /// verified on Bitcoin like a new one, except that its notes are as the
+    /// old service left them: up to twenty, the largest a full note, not
+    /// necessarily all equal after refunds and renewals.
+    pub fn take_over_pool(
+        &self,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        fee_reserve_sats: u64,
+        aggregate_cap_sats: u64,
+        seats: &[SignedCommitteeSeatV1],
+        fault: &absl_protocol::sequencer_handover::SequencerFaultV1,
+        approvals: &[absl_protocol::sequencer_handover::SignedSequencerHandoverV1],
+        now: u64,
+        verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
+        signing_key: &SecretKey,
+    ) -> Result<(SignedPoolRegistrationV1, HandoverRecord), SequencerStoreError> {
+        let approved = self.check_incoming_handover(request.pool_id, fault, approvals, seats)?;
+        let registration = self.verify_and_register_pool_as(
+            request,
+            fee_reserve_sats,
+            aggregate_cap_sats,
+            1,
+            [0; 32],
+            seats,
+            now,
+            verifier,
+            signing_key,
+            true,
+        )?;
+        let record = self.record_incoming_handover(fault, &approved, approvals, now)?;
+        Ok((registration, record))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_register_pool_as(
+        &self,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        fee_reserve_sats: u64,
+        aggregate_cap_sats: u64,
+        registry_sequence: u64,
+        previous_registration_hash: [u8; 32],
+        seats: &[SignedCommitteeSeatV1],
+        now: u64,
+        verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
+        signing_key: &SecretKey,
+        taken_over: bool,
+    ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
+        {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|_| SequencerStoreError::LockPoisoned)?;
+            faults::refuse_if_frozen(&connection, &self.sequencer_key)?;
+        }
         if request.state != crate::bitcoin::CollateralState::C
             || request.pool_id
                 != PoolRegistrationV1::derive_pool_id(
@@ -1223,16 +1330,25 @@ impl SqliteSequencerStore {
         // Who holds the keys is checked before any Bitcoin lookup and before
         // the sequencer signs anything.
         self.check_committee_seats(request, seats, now)?;
-        let verified = verifier
-            .verify_pool_collateral(request)
-            .map_err(SequencerStoreError::BitcoinVerification)?;
+        // A pool taken over may be short of its stage's size after refunds,
+        // like a successor; it may never be above it.
+        let verified = if taken_over {
+            verifier.verify_successor_collateral(request)
+        } else {
+            verifier.verify_pool_collateral(request)
+        }
+        .map_err(SequencerStoreError::BitcoinVerification)?;
         // The pool opens as twenty equal notes at its script; refunds and
         // top-ups spend them through the provider-and-key-holders path.
-        let (opening_notes, full_note_sats) = notes::check_opening_notes(
-            &request.outpoints,
-            &verified.note_values,
-            verified.collateral_sats,
-        )?;
+        let (opening_notes, full_note_sats) = if taken_over {
+            notes::check_taken_over_notes(&request.outpoints, &verified.note_values)?
+        } else {
+            notes::check_opening_notes(
+                &request.outpoints,
+                &verified.note_values,
+                verified.collateral_sats,
+            )?
+        };
         let pool_notes = {
             let profile = request
                 .key_profile
@@ -3330,6 +3446,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        faults::refuse_if_frozen(&transaction, &self.sequencer_key)?;
         if let Some(verified) = verified {
             if verified.outpoint_set_commitment != record.outpoint_set_commitment
                 || verified.collateral_sats != record.collateral_sats
@@ -3564,6 +3681,8 @@ impl SqliteSequencerStore {
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        faults::refuse_if_frozen(&connection, &self.sequencer_key)?;
+        faults::refuse_if_handed_over(&connection, intent.pool_id, &self.sequencer_key)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_active_payer(
             &transaction,
@@ -3786,6 +3905,13 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A frozen key accepts nothing new, and a pool that moved to another
+        // key gets no more blocks here.
+        if faults::frozen_key(&transaction, &self.sequencer_key)?.is_some()
+            || faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key).is_err()
+        {
+            return Ok(None);
+        }
         let (registration_bytes, block_seq, head_hash, halted): (Vec<u8>, i64, Vec<u8>, i64) = transaction.query_row(
             "SELECT registration, next_block_sequence, head_hash, halted FROM sequencer_pools WHERE pool_id = ?1",
             params![pool_id.as_slice()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6276,6 +6402,8 @@ pub use evidence::{
     EVIDENCE_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, MAX_SEALED_STATEMENT_BYTES,
     STATEMENT_DELAY_EXTENSION_SECONDS,
 };
+mod faults;
+pub use faults::{FrozenKey, HandoverRecord};
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
 

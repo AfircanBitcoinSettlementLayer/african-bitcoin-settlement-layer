@@ -34,6 +34,7 @@ use absl_protocol::{
 };
 use abslctl::check::{Source, check_pool_against};
 
+mod fault;
 mod provider;
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
@@ -93,10 +94,42 @@ abslctl: operator commands for a running absl-sequencerd
     offline: neither can be recovered.
 
   abslctl prove-fault --sequencer-key <public key> --first <file>
-                      --second <file>
+                      --second <file> [--out <file>]
 
     Checks whether two signed heads, each in a file as hex or as a --state
     file, prove that the sequencer showed two records. Needs no service.
+    --out writes the proof (ABSL-FAULT/1) for the commands below.
+
+  abslctl report-fault --fault <file> [--daemon <host:port>]
+
+    Shows the proof to a service. Against its own key the key is frozen:
+    no new orders and no new pools. Refunds the provider signed in advance,
+    judging, renewals and exits go on.
+
+  abslctl sign-handover --pool <pool id> --fault <file>
+                        --new-sequencer-key <public key> --out <file>
+                        [--kept-head <file>] [--daemon <host:port>]
+
+    For each key holder of the pool, once nothing is open in it. Checks the
+    frozen service and signs an approval (ABSL-HANDOVER/1) of the new key,
+    naming the pool's latest head. The committee key is read from
+    ABSL_COMMITTEE_KEY_FILE.
+
+  abslctl hand-over --pool <pool id> --fault <file> --approvals <f1,f2,...>
+                    [--daemon <host:port>]
+
+    Gives the approvals to the frozen service, which then does nothing more
+    for the pool. The new service takes the pool on with
+    `register-pool --handover-fault <file> --handover-approvals <f1,f2,...>`.
+
+  abslctl watch [--daemon <host:port>] [--every <s>] [--stale-after <s>]
+                [--monitor-stale-after <s>] [--once] [--on-alarm <command>]
+
+    The watchdog. Raises an ALARM when the service does not answer, its
+    one-minute block timer has not run for --stale-after seconds (180), its
+    Bitcoin timer for --monitor-stale-after (1800), or its key is frozen.
+    --on-alarm runs a shell command with the reason in ABSL_ALARM. --once
+    checks once and exits 4 on an alarm, for a scheduled job.
 
 For a pool's provider and its key holders:
 
@@ -145,6 +178,10 @@ fn main() -> ExitCode {
         Some("check-pool") => check_pool_command(&arguments[1..]),
         Some("witness-head") => witness_head_command(&arguments[1..]),
         Some("prove-fault") => prove_fault_command(&arguments[1..]),
+        Some("report-fault") => fault::report_fault_command(&arguments[1..]),
+        Some("sign-handover") => fault::sign_handover_command(&arguments[1..]),
+        Some("hand-over") => fault::hand_over_command(&arguments[1..]),
+        Some("watch") => fault::watch_command(&arguments[1..]),
         Some("key") => key_command(&arguments[1..]),
         Some("pool-entry") => provider::pool_entry_command(&arguments[1..]),
         Some("notes") => provider::notes_command(&arguments[1..]),
@@ -269,7 +306,14 @@ fn key_command(arguments: &[String]) -> Result<(), String> {
 }
 
 fn register_pool(arguments: &[String]) -> Result<(), String> {
-    let known = ["--pool", "--fee-reserve", "--order-limit", "--daemon"];
+    let known = [
+        "--pool",
+        "--fee-reserve",
+        "--order-limit",
+        "--daemon",
+        "--handover-fault",
+        "--handover-approvals",
+    ];
     if let Some(unknown) = arguments
         .iter()
         .find(|argument| argument.starts_with("--") && !known.contains(&argument.as_str()))
@@ -310,6 +354,10 @@ fn register_pool(arguments: &[String]) -> Result<(), String> {
     if let Some(limit) = order_limit {
         body["aggregate_cap_sats"] = json!(limit);
     }
+    let handover = fault::handover_body(arguments)?;
+    if let Some(handover) = &handover {
+        body["handover"] = handover.clone();
+    }
     let body = body.to_string();
     let issued_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -318,6 +366,9 @@ fn register_pool(arguments: &[String]) -> Result<(), String> {
     let signature = sign_operator_request(REGISTER_POOL_ROUTE, issued_at, body.as_bytes(), &secret);
 
     println!("Registering pool {pool_id}");
+    if handover.is_some() {
+        println!("  taken over from a frozen sequencer key, with its key holders' approvals");
+    }
     println!("  service      {daemon}");
     println!("  fee reserve  {fee_reserve} sats");
     let (status, answer) = post(
@@ -452,6 +503,15 @@ fn witness_head_command(arguments: &[String]) -> Result<(), String> {
     let state_path = flag(arguments, "--state")?.ok_or("--state is required")?;
     let daemon = daemon_flag(arguments)?;
     let secret = absl_protocol::keyfile::load_from_env("ABSL_WITNESS_KEY")?;
+    // A key holder does not countersign for a key proven to cheat.
+    if let Ok((200, service)) = request("GET", &daemon, "/v1/sequencer", &[], "") {
+        if !service["frozen"].is_null() {
+            return Err(
+                "the sequencer key is frozen: a proof that it signed two records was shown. Countersign nothing; sign a handover once the pool has nothing open"
+                    .to_owned(),
+            );
+        }
+    }
 
     let kept: Vec<SignedLedgerHeadV1> = if std::path::Path::new(state_path).exists() {
         let head = read_head(state_path)?;
@@ -532,7 +592,10 @@ fn witness_head_command(arguments: &[String]) -> Result<(), String> {
 }
 
 fn prove_fault_command(arguments: &[String]) -> Result<(), String> {
-    refuse_unknown(arguments, &["--sequencer-key", "--first", "--second"])?;
+    refuse_unknown(
+        arguments,
+        &["--sequencer-key", "--first", "--second", "--out"],
+    )?;
     let sequencer_key = key_flag(arguments, "--sequencer-key")?;
     let first = read_head(flag(arguments, "--first")?.ok_or("--first is required")?)?;
     let second = read_head(flag(arguments, "--second")?.ok_or("--second is required")?)?;
@@ -555,6 +618,13 @@ fn prove_fault_command(arguments: &[String]) -> Result<(), String> {
             println!(
                 "FAULT PROVEN ({fault:?}): this sequencer key signed two heads for one pool that cannot both be true."
             );
+            if let Some(out) = flag(arguments, "--out")? {
+                fault::write_fault(
+                    flag(arguments, "--first")?.unwrap_or_default(),
+                    flag(arguments, "--second")?.unwrap_or_default(),
+                    out,
+                )?;
+            }
             Ok(())
         }
         None => {

@@ -972,3 +972,35 @@ pub(super) fn check_opening_notes(
         full,
     ))
 }
+
+/// The notes of a pool taken over from a frozen sequencer: up to twenty,
+/// none dust, the largest counted as a full note.
+pub(super) fn check_taken_over_notes(
+    outpoints: &[absl_protocol::pool_registration::PoolOutPointV1],
+    values: &[u64],
+) -> Result<(Vec<Note>, u64), SequencerStoreError> {
+    let full = values.iter().copied().max().unwrap_or(0);
+    if outpoints.is_empty()
+        || outpoints.len() > NOTES_PER_POOL
+        || values.len() != outpoints.len()
+        || values
+            .iter()
+            .any(|value| *value < crate::note_refund::NOTE_DUST_SATS)
+    {
+        return Err(SequencerStoreError::CollateralNotInNotes);
+    }
+    Ok((
+        outpoints
+            .iter()
+            .zip(values)
+            .map(|(outpoint, value)| Note {
+                outpoint: OutPoint {
+                    txid: Txid::from_byte_array(outpoint.txid),
+                    vout: outpoint.vout,
+                },
+                value_sats: *value,
+            })
+            .collect(),
+        full,
+    ))
+}

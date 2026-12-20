@@ -42,6 +42,8 @@ pub enum ProtocolError {
     InvalidCommitteeSeat,
     InvalidJudgeVote,
     InvalidJudgeDecision,
+    InvalidSequencerFault,
+    InvalidHandover,
 }
 
 impl fmt::Display for ProtocolError {
@@ -96,6 +98,12 @@ impl fmt::Display for ProtocolError {
                 "provider admission is malformed, too long-lived, or not doubly signed"
             }
             Self::InvalidJudgeVote => "judge vote is malformed or not signed by its judge key",
+            Self::InvalidSequencerFault => {
+                "the two heads are not a proof that one sequencer key signed two records"
+            }
+            Self::InvalidHandover => {
+                "the handover is not approved by enough of the pool's key holders for one new sequencer key"
+            }
             Self::InvalidJudgeDecision => {
                 "judging decision is malformed, not a majority, or not signed by its sequencer key"
             }

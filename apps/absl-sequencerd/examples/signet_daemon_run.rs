@@ -17,7 +17,14 @@
 //! With `ABSL_LIVE_STAGE=2` the same run is done at stage two: a pool of
 //! 2,000,000 sats, five key holders of whom four sign, six providers, and a
 //! case judged by three registered payers drawn by lot instead of by the key
-//! holders.
+//! holders. With `ABSL_LIVE_STAGE=3` it is done at stage three: 2,000,000
+//! sats, nine key holders of whom six sign, ten providers, and five payers
+//! drawn by lot judge.
+//!
+//! Near the end the run plays a cheating sequencer: a proof that its key
+//! signed two records freezes it, the watchdog raises the alarm, the key
+//! holders approve a new key, and a second service takes the pool on. The
+//! provider leaves through the new service.
 //!
 //! The pool is registered with the operator command, `abslctl register-pool`,
 //! while the daemon runs: the daemon checks the seats, verifies the collateral
@@ -39,7 +46,7 @@
 //! - `ABSL_LIVE_DAEMON`       default: `absl-sequencerd` beside this example
 //! - `ABSL_LIVE_ABSLCTL`      default: `abslctl` beside the daemon
 //! - `ABSL_LIVE_DAEMON_BIND`  default `127.0.0.1:18090`
-//! - `ABSL_LIVE_STAGE`        default `1`; `2` runs stage two
+//! - `ABSL_LIVE_STAGE`        default `1`; `2` or `3` runs that stage
 
 use std::{
     io::{Read, Write},
@@ -98,7 +105,7 @@ use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Registered payers who can be drawn as outside judges at stage two.
+/// Registered payers who can be drawn as outside judges from stage two.
 const OUTSIDE_JUDGE_POOL: usize = 6;
 /// Tries per mining call. Signet blocks need real proof of work.
 const MINING_TRIES: &str = "2000000000";
@@ -311,7 +318,7 @@ fn legacy_bytes(transaction: &Transaction) -> Vec<u8> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/21] {title}");
+    println!("\n[{number:>2}/22] {title}");
 }
 
 /// 1000000 as "1,000,000".
@@ -343,6 +350,10 @@ fn count(number: usize) -> &'static str {
         4 => "four",
         5 => "five",
         6 => "six",
+        7 => "seven",
+        8 => "eight",
+        9 => "nine",
+        10 => "ten",
         _ => "several",
     }
 }
@@ -573,9 +584,18 @@ fn run() -> Step<()> {
     let (pool_sats, key_holders, threshold): (u64, usize, usize) = match stage {
         1 => (1_000_000, 3, 2),
         2 => (2_000_000, 5, 4),
-        _ => return Err("ABSL_LIVE_STAGE must be 1 or 2".to_owned()),
+        3 => (2_000_000, 9, 6),
+        _ => return Err("ABSL_LIVE_STAGE must be 1, 2 or 3".to_owned()),
     };
     let pool_text = sats(pool_sats);
+    // Outside judges drawn for one case: none at stage one, three at stage
+    // two, five at stage three.
+    let judges_per_case: usize = match stage {
+        1 => 0,
+        2 => 3,
+        _ => 5,
+    };
+    let stage_name = ["one", "two", "three"][stage as usize - 1];
     let floor_text = sats(pool_sats / 2);
     let daemon_binary = match std::env::var("ABSL_LIVE_DAEMON") {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
@@ -937,12 +957,12 @@ fn run() -> Step<()> {
             && listed["rails"][1]["proof"] == "bank_statement",
         "the provider published its rails, each with the proof it will show the judges",
     )?;
-    // At stage two a case goes to registered payers drawn by lot, so other
+    // From stage two a case goes to registered payers drawn by lot, so other
     // payers must exist.
     let outside: Vec<String> = (1..=OUTSIDE_JUDGE_POOL)
         .map(|n| format!("outside-payer-{n}"))
         .collect();
-    if stage == 2 {
+    if stage >= 2 {
         for label in &outside {
             let registration = SignedPayerRegistrationV1::sign(
                 PayerRegistrationV1 {
@@ -967,7 +987,7 @@ fn run() -> Step<()> {
         check(
             true,
             &format!(
-                "{} more payers registered: the people a stage-two case can be drawn from",
+                "{} more payers registered: from stage two, the people a case is drawn from",
                 count(OUTSIDE_JUDGE_POOL)
             ),
         )?;
@@ -1649,9 +1669,18 @@ fn run() -> Step<()> {
     std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 3));
     let (early, _) = api.get(&format!("{order_path}/judging"))?;
     check(early == 404, "no draw from a block that already existed")?;
-    if stage == 2 {
-        // Who can be drawn is public now, before the block that picks exists.
-        let (listed, candidates) = api.get(&format!("{order_path}/judging/candidates"))?;
+    if stage >= 2 {
+        // Who can be drawn is public as soon as the daemon has seen the
+        // appeal, before the block that picks exists. With more key holders
+        // a timer run takes longer on real nodes, so wait for it.
+        let candidates = api
+            .wait_for(
+                &format!("{order_path}/judging/candidates"),
+                8 * DAEMON_TICK_SECONDS,
+                |code, _| code == 200,
+            )
+            .unwrap_or(Value::Null);
+        let listed = if candidates.is_null() { 404 } else { 200 };
         let mut on_list: Vec<String> = candidates["rounds"][0]["candidates"]
             .as_array()
             .map(|keys| {
@@ -1745,8 +1774,14 @@ fn run() -> Step<()> {
             })
             .collect();
         check(
-            draw["judged_by"] == "outside_judges" && drawn.len() == 3 && labels.len() == 3,
-            "the daemon drew three registered payers by lot, as stage two requires",
+            draw["judged_by"] == "outside_judges"
+                && drawn.len() == judges_per_case
+                && labels.len() == judges_per_case,
+            &format!(
+                "the daemon drew {} registered payers by lot, as stage {} requires",
+                count(judges_per_case),
+                stage_name
+            ),
         )?;
         let (_, after) = api.get(&format!("{order_path}/judging/candidates"))?;
         check(
@@ -1758,7 +1793,10 @@ fn run() -> Step<()> {
             !drawn.contains(&hex(&payer_key))
                 && !drawn.contains(&hex(&provider_key))
                 && drawn.iter().all(|key| !seat_holders.contains(key)),
-            "none of the three is the payer in the dispute, the provider or a key holder",
+            &format!(
+                "none of the {} is the payer in the dispute, the provider or a key holder",
+                count(judges_per_case)
+            ),
         )?;
         println!(
             "        drawn: {}",
@@ -1886,7 +1924,9 @@ fn run() -> Step<()> {
             && delayed["window_seconds"] == 24 * 3_600
             && delayed["payer_statement_delayed"] == true
             && delayed["closes_at"].as_u64()
-                == before["window"]["closes_at"].as_u64().map(|at| at + 12 * 3_600),
+                == before["window"]["closes_at"]
+                    .as_u64()
+                    .map(|at| at + 12 * 3_600),
         "mobile money gives 12 hours; the payer's note that its statement has not come adds 12 more, once",
     )?;
     file(EvidenceParty::Payer, "payer", payer_statement)?;
@@ -1943,7 +1983,7 @@ fn run() -> Step<()> {
             202,
         )
     };
-    if stage == 2 {
+    if stage >= 2 {
         // A key holder signs the refund later but does not judge this case.
         let at = unix_now();
         let signed = SignedJudgeVoteV1::sign(
@@ -1995,23 +2035,40 @@ fn run() -> Step<()> {
             "a vote from a key holder, or from a payer who was not drawn, is refused",
         )?;
     }
+    // Votes go refund, no refund, refund, ...; the last one decides.
+    let mut undecided = true;
+    for (index, judge) in judges[..judges.len() - 1].iter().enumerate() {
+        let outcome = if index % 2 == 0 {
+            JudgeOutcome::Refund
+        } else {
+            JudgeOutcome::NoRefund
+        };
+        undecided &= vote(judge, outcome)?["decision_hex"].is_null();
+    }
     check(
-        vote(&judges[0], JudgeOutcome::Refund)?["decision_hex"].is_null()
-            && vote(&judges[1], JudgeOutcome::NoRefund)?["decision_hex"].is_null(),
-        "one vote each way decides nothing",
+        undecided,
+        &format!(
+            "{} votes split evenly decide nothing",
+            count(judges.len() - 1)
+        ),
     )?;
     check(
-        vote(&judges[2], JudgeOutcome::Refund)?["decision_hex"].is_string(),
-        "the third vote returns the sequencer-signed decision",
+        vote(&judges[judges.len() - 1], JudgeOutcome::Refund)?["decision_hex"].is_string(),
+        "the last vote returns the sequencer-signed decision",
     )?;
     let (_, judged) = api.get(&format!("{order_path}/judging"))?;
     check(
         judged["decision"]["outcome"] == "refund"
             && judged["sats_paid_proven"] == true
             && judged["rail"]["proof_required"] == "operator_statement"
-            && judged["decision"]["votes_for"] == 2
-            && judged["decision"]["votes_hex"].as_array().map(Vec::len) == Some(3),
-        "the public route shows a full refund, two of three, with all three votes",
+            && judged["decision"]["votes_for"] == judges.len() / 2 + 1
+            && judged["decision"]["votes_hex"].as_array().map(Vec::len) == Some(judges.len()),
+        &format!(
+            "the public route shows a full refund, {} of {}, with all {} votes",
+            count(judges.len() / 2 + 1),
+            count(judges.len()),
+            count(judges.len())
+        ),
     )?;
 
     // ------------------------------------------------------------------
@@ -2977,14 +3034,349 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         21,
-        "The provider leaves: no new orders, a window for appeals, then the key holders sign its notes back",
+        "A proven fault freezes the sequencer key; the watchdog sees it; the key holders hand the pool to a new key",
+    );
+    // The watchdog: the service answers and its timers run.
+    let watch = |at: &str| {
+        Command::new(&abslctl_binary)
+            .args(["watch", "--once", "--daemon", at])
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
+    };
+    let well = watch(&bind)?;
+    for line in String::from_utf8_lossy(&well.stdout).lines() {
+        println!("        | {line}");
+    }
+    check(
+        well.status.code() == Some(0) && String::from_utf8_lossy(&well.stdout).contains(" OK "),
+        "abslctl watch, the watchdog: the service answers and its block and Bitcoin timers run",
+    )?;
+    // The proof from step 18 is shown to the service.
+    let fault_file = work_dir.join(format!("absl-daemon-run-{started}-fault.txt"));
+    let proof = Command::new(&abslctl_binary)
+        .args(["prove-fault", "--sequencer-key"])
+        .arg(hex(&sequencer_key))
+        .arg("--first")
+        .arg(kept_head(1))
+        .arg("--second")
+        .arg(&forged_file)
+        .arg("--out")
+        .arg(&fault_file)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    let reported = abslctl(
+        &[
+            "report-fault".to_owned(),
+            "--fault".to_owned(),
+            fault_file.display().to_string(),
+            "--daemon".to_owned(),
+            bind.clone(),
+        ],
+        &[],
+    )?;
+    for line in String::from_utf8_lossy(&reported.stdout).lines() {
+        println!("        | {line}");
+    }
+    let (_, service) = api.get("/v1/sequencer")?;
+    check(
+        proof.status.success()
+            && reported.status.success()
+            && service["frozen"]["conflict"] == "TwoBlocksAtOneSequence"
+            && daemon.log_has("SEQUENCER KEY FROZEN"),
+        "abslctl report-fault: the proof is shown and the service freezes its own key",
+    )?;
+    let live_id: [u8; 32] = decode_hex(&live_hex)?
+        .try_into()
+        .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
+    let frozen_at = unix_now();
+    let frozen_intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: live_id,
+            order_id: keys.bytes("order-frozen"),
+            sats_amount: order_sats,
+            refund_commitment: refund_commitment(
+                &chain_id,
+                &keys.bytes("refund-salt-frozen"),
+                refund_script.as_bytes(),
+            )
+            .map_err(fail("refund commitment"))?,
+            wallet_nonce: keys.bytes("wallet-nonce-frozen"),
+        },
+        frozen_at - 1,
+        frozen_at + 150,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("frozen order intent"))?;
+    let (frozen_code, _) = api.request(
+        "POST",
+        "/v1/intents",
+        None,
+        Some(&json!({"record_hex": hex(&frozen_intent.encode().map_err(fail("encode intent"))?)})),
+    )?;
+    check(
+        frozen_code == 423,
+        "a new order is refused: the frozen key takes no new orders",
+    )?;
+    let alarm = watch(&bind)?;
+    for line in String::from_utf8_lossy(&alarm.stdout).lines() {
+        println!("        | {line}");
+    }
+    check(
+        alarm.status.code() == Some(4) && String::from_utf8_lossy(&alarm.stdout).contains("ALARM"),
+        "the watchdog raises the alarm: the key is frozen",
+    )?;
+    let refused_witness = witness(&operators[0], &kept_head(1))?;
+    check(
+        !refused_witness.status.success()
+            && String::from_utf8_lossy(&refused_witness.stderr).contains("frozen"),
+        "a key holder countersigns nothing more for the frozen key",
+    )?;
+
+    // A new sequencer, with a new key, its own database and its own port.
+    let new_sequencer = keys.secret("sequencer-2");
+    let new_sequencer_key = keys.public("sequencer-2");
+    let new_key_file = lock_key("sequencer-2", &new_sequencer)?;
+    let new_bind = {
+        let mut address = api.address;
+        address.set_port(address.port() + 1);
+        address.to_string()
+    };
+    let api2 = Api {
+        address: SocketAddr::from_str(&new_bind).map_err(fail("new daemon address"))?,
+    };
+    if api2.get("/healthz").is_ok() {
+        return Err(format!("something is already listening on {new_bind}"));
+    }
+    let new_database = work_dir.join(format!("absl-daemon-run-{started}-new.sqlite3"));
+    let new_pools_file = work_dir.join(format!("absl-daemon-run-{started}-new-pools.json"));
+    let new_log = work_dir.join(format!("absl-daemon-run-{started}-new.log"));
+    std::fs::write(&new_pools_file, json!({"pools": []}).to_string())
+        .map_err(fail("new pools file"))?;
+    let new_settings: Vec<(&'static str, String)> = daemon_settings(&new_pools_file)
+        .into_iter()
+        .map(|(name, value)| match name {
+            "ABSL_SEQUENCER_DB" => (name, new_database.display().to_string()),
+            "ABSL_SEQUENCER_KEY_FILE" => (name, new_key_file.display().to_string()),
+            "ABSL_SEQUENCER_BIND" => (name, new_bind.clone()),
+            _ => (name, value),
+        })
+        .collect();
+    let daemon2 = Daemon::start(&daemon_binary, &new_log, &new_settings, &api2)?;
+    println!("        new daemon log: {}", new_log.display());
+    for label in std::iter::once("provider").chain(operators.iter().map(String::as_str)) {
+        let record = SignedProviderAdmissionV1::sign(
+            ProviderAdmissionV1 {
+                chain_genesis_hash: chain_id,
+                provider_key: keys.public(label),
+                registrar_key: new_sequencer_key,
+                identity_commitment: keys.bytes(&format!("identity-{label}")),
+                registered_at: started - 60,
+                valid_until: started + 30 * 86_400,
+            },
+            &keys.secret(label),
+            &new_sequencer,
+        )
+        .map_err(fail("provider admission"))?;
+        api2.post(
+            "/v1/providers",
+            &json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}),
+            201,
+        )?;
+    }
+    let payer_again = SignedPayerRegistrationV1::sign(
+        PayerRegistrationV1 {
+            chain_genesis_hash: chain_id,
+            payer_key,
+            registrar_key: new_sequencer_key,
+            identity_commitment: keys.bytes("identity-payer"),
+            affiliated_provider_key: [0; 32],
+            registered_at: started - 60,
+            valid_until: started + 30 * 86_400,
+        },
+        &keys.secret("payer"),
+        &new_sequencer,
+    )
+    .map_err(fail("payer registration"))?;
+    api2.post(
+        "/v1/payers",
+        &json!({"record_hex": hex(&payer_again.encode().map_err(fail("encode payer"))?)}),
+        201,
+    )?;
+    check(
+        true,
+        &format!(
+            "a new sequencer starts with a new key and its own database; the {} providers and the payer join it",
+            count(key_holders + 1)
+        ),
+    )?;
+
+    // Each key holder signs a handover of the pool to the new key.
+    let sign_handover = |label: &str, n: usize| -> Step<PathBuf> {
+        let committee_key_file = lock_key(label, &keys.secret(label))?;
+        let out = work_dir.join(format!("absl-daemon-run-{started}-handover-{n}.txt"));
+        let output = abslctl(
+            &[
+                "sign-handover".to_owned(),
+                "--pool".to_owned(),
+                live_hex.clone(),
+                "--fault".to_owned(),
+                fault_file.display().to_string(),
+                "--new-sequencer-key".to_owned(),
+                hex(&new_sequencer_key),
+                "--daemon".to_owned(),
+                bind.clone(),
+                "--out".to_owned(),
+                out.display().to_string(),
+            ],
+            &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
+        )?;
+        if n == 1 {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                println!("        | {line}");
+            }
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "abslctl sign-handover failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(out)
+    };
+    let approvals: Vec<PathBuf> = committee[..threshold]
+        .iter()
+        .enumerate()
+        .map(|(index, label)| sign_handover(label, index + 1))
+        .collect::<Step<_>>()?;
+    let approval_list = |files: &[PathBuf]| {
+        files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let hand_over = |files: &[PathBuf]| {
+        abslctl(
+            &[
+                "hand-over".to_owned(),
+                "--pool".to_owned(),
+                live_hex.clone(),
+                "--fault".to_owned(),
+                fault_file.display().to_string(),
+                "--approvals".to_owned(),
+                approval_list(files),
+                "--daemon".to_owned(),
+                bind.clone(),
+            ],
+            &[],
+        )
+    };
+    check(
+        !hand_over(&approvals[..threshold - 1])?.status.success(),
+        &format!(
+            "{} key holders cannot hand the pool over: it takes {}, as many as its collateral needs",
+            count(threshold - 1),
+            count(threshold)
+        ),
+    )?;
+    // The new service takes the pool on: the same seats, the notes as they
+    // are now, and the approvals.
+    let (_, live_notes) = api.get(&format!("/v1/pools/{live_hex}/renewal"))?;
+    let live_outpoints: Vec<Value> = live_notes["notes"]
+        .as_array()
+        .ok_or("no notes")?
+        .iter()
+        .map(|note| {
+            let txid = Txid::from_str(note["txid"].as_str().unwrap_or_default())
+                .map_err(fail("note txid"))?;
+            Ok(json!({"txid": hex(&txid.to_byte_array()), "vout": note["vout"]}))
+        })
+        .collect::<Step<_>>()?;
+    let mut live_entry = pool_entry.clone();
+    live_entry["pool_id"] = json!(live_hex);
+    live_entry["outpoints"] = json!(live_outpoints);
+    let live_entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool-handover.json"));
+    std::fs::write(&live_entry_file, live_entry.to_string()).map_err(fail("entry file"))?;
+    let taken = Command::new(&abslctl_binary)
+        .args(["register-pool", "--pool"])
+        .arg(&live_entry_file)
+        .args([
+            "--fee-reserve",
+            &fee_reserve.to_string(),
+            "--daemon",
+            &new_bind,
+        ])
+        .arg("--handover-fault")
+        .arg(&fault_file)
+        .arg("--handover-approvals")
+        .arg(approval_list(&approvals))
+        .env("ABSL_SEQUENCER_KEY_FILE", &new_key_file)
+        .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    for line in String::from_utf8_lossy(&taken.stdout).lines() {
+        println!("        | {line}");
+    }
+    if !taken.status.success() {
+        return Err(format!(
+            "abslctl register-pool --handover failed: {}\nnew daemon log:\n{}",
+            String::from_utf8_lossy(&taken.stderr).trim(),
+            daemon2.log_tail()
+        ));
+    }
+    let moved = hand_over(&approvals)?;
+    for line in String::from_utf8_lossy(&moved.stdout).lines() {
+        println!("        | {line}");
+    }
+    if !moved.status.success() {
+        return Err(format!(
+            "abslctl hand-over was refused: {}\ndaemon log:\n{}",
+            String::from_utf8_lossy(&moved.stderr).trim(),
+            daemon.log_tail()
+        ));
+    }
+    let (_, old_view) = api.get(&format!("/v1/pools/{live_hex}/handover"))?;
+    let (_, new_view) = api2.get(&format!("/v1/pools/{live_hex}/handover"))?;
+    let (_, taken_status) = api2.get(&format!("/v1/pools/{live_hex}/status"))?;
+    check(
+        moved.status.success()
+            && old_view["new_sequencer_key"] == hex(&new_sequencer_key)
+            && new_view["old_sequencer_key"] == hex(&sequencer_key)
+            && new_view["approved_by"].as_array().map(Vec::len) == Some(threshold)
+            && taken_status["collateral_sats"].as_u64() == Some(live_collateral),
+        &format!(
+            "{} key holders approved the new key; the new service checked the collateral on both nodes and took the pool on, {} sats, no coin moved",
+            count(threshold),
+            sats(live_collateral)
+        ),
+    )?;
+    let (gone, _) = api.post_signed(
+        &format!("/v1/pools/{live_hex}/exit"),
+        &json!({}),
+        &keys.secret("provider"),
+    )?;
+    check(
+        gone == 410,
+        "the frozen service does nothing more for the pool",
+    )?;
+    let (_, new_service) = api2.get("/v1/sequencer")?;
+    check(
+        new_service["frozen"].is_null() && new_service["sequencer_key"] == hex(&new_sequencer_key),
+        "the new service's key is not frozen",
+    )?;
+
+    // ------------------------------------------------------------------
+    step(
+        22,
+        "The provider leaves through the new service: no new orders, a window for appeals, then the key holders sign its notes back",
     );
     let full_hex = live_hex;
     let full_path = format!("/v1/pools/{full_hex}");
     let full_id: [u8; 32] = decode_hex(&full_hex)?
         .try_into()
         .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
-    let (exit_code, exit) = api.post_signed(
+    let (exit_code, exit) = api2.post_signed(
         &format!("{full_path}/exit"),
         &json!({}),
         &keys.secret("provider"),
@@ -3013,7 +3405,7 @@ fn run() -> Step<()> {
         &keys.secret("payer"),
     )
     .map_err(fail("third order intent"))?;
-    let (third_code, _) = api.request(
+    let (third_code, _) = api2.request(
         "POST",
         "/v1/intents",
         None,
@@ -3026,7 +3418,7 @@ fn run() -> Step<()> {
     let release_route = format!("{full_path}/exit/release");
     let release_body = json!({"payout_script_pubkey_hex": hex(provider_script.as_bytes())});
     let (early_code, _) =
-        api.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+        api2.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
     check(
         early_code == 409,
         "the notes cannot be released while the appeal window runs",
@@ -3036,11 +3428,11 @@ fn run() -> Step<()> {
     println!("        waiting {wait} seconds for the appeal window to close...");
     std::thread::sleep(Duration::from_secs(wait));
     let (release_code, opened) =
-        api.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+        api2.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
     if release_code != 201 {
         return Err(format!(
             "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
-            daemon.log_tail()
+            daemon2.log_tail()
         ));
     }
     let release = &opened["release"];
@@ -3076,7 +3468,7 @@ fn run() -> Step<()> {
                     .serialize())
             })
             .collect();
-        api.post(
+        api2.post(
             &format!("{full_path}/exit/signatures"),
             &json!({
                 "committee_key_hex": hex(&keys.public(label)),
@@ -3123,7 +3515,7 @@ fn run() -> Step<()> {
         "both nodes accepted the release: the provider's and the key holders' signatures are valid on every note",
     )?;
     chain.mine(REFUND_CONFIRMATIONS)?;
-    api.wait_for(
+    api2.wait_for(
         &format!("{full_path}/exit"),
         8 * DAEMON_TICK_SECONDS,
         |_, exit| exit["release"]["released_at"].is_u64(),
@@ -3131,7 +3523,7 @@ fn run() -> Step<()> {
     .ok_or_else(|| {
         format!(
             "the daemon did not record the release; daemon log:\n{}",
-            daemon.log_tail()
+            daemon2.log_tail()
         )
     })?;
     check(
@@ -3176,6 +3568,7 @@ fn run() -> Step<()> {
         .map_err(fail("save record"))?;
         println!("        record saved to {target}");
     }
+    drop(daemon2);
     drop(daemon);
     let _ = std::fs::remove_file(&scratch_registry);
 
@@ -3188,8 +3581,11 @@ fn run() -> Step<()> {
     println!("  top-up transaction    {top_up_txid_shown}");
     println!("  top-up miner fee      {top_up_fee} sats, paid by the provider");
     println!("  renewal transaction   {renewal_txid_shown}");
+    println!("  frozen key            {}", hex(&sequencer_key));
+    println!("  new sequencer key     {}", hex(&new_sequencer_key));
     println!("  exit release          {release_txid_shown}");
     println!("  ledger database       {}", database.display());
     println!("  daemon log            {}", daemon_log.display());
+    println!("  new daemon log        {}", new_log.display());
     Ok(())
 }

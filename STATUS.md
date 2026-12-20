@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 304 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 308 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -21,8 +21,8 @@ Neither means safe for real money.
 |---|---|---|
 | Orders and the open ledger | A payer's signed order is queued, checked against the pool's collateral and accepted in a signed one-minute block. Every order is backed in full. | Signet |
 | Paid orders and appeals | The provider reports the fiat as paid, the payer has 30 minutes to appeal, and an appealed order stays reserved. A silent provider can be appealed too. | Signet |
-| Staged committees | Stage 1: four providers, three key holders, two sign, pool of exactly 1,000,000 sats. Stage 2: six providers, five key holders, four sign, pool of exactly 2,000,000 sats. Stage 3: ten providers, nine key holders, six sign. | Stages 1 and 2 on Signet; stage 3 in tests |
-| Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. A refund is always the full amount; there is no partial refund. | Signet |
+| Staged committees | Stage 1: four providers, three key holders, two sign, pool of exactly 1,000,000 sats. Stage 2: six providers, five key holders, four sign, pool of exactly 2,000,000 sats. Stage 3: ten providers, nine key holders, six sign. | Signet, stages 1, 2 and 3 (stage 3 on 20 December 2026) |
+| Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. Stage 3: five are drawn, and three decide. A refund is always the full amount; there is no partial refund. | Signet |
 | Public judge lists | Who can be drawn is fixed and published before the draw block exists, and anyone can repeat the draw. | Signet |
 | The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. The old exit states E and F, which had such a path, are removed from the code. | Signet, stage 1 (18 December 2026) |
 | Notes | A pool is held as twenty equal notes. Each order gets its own, with room for its refund's fee at 100 sat/vB; an order the free notes cannot cover waits. | Signet, stage 1 (18 December 2026); notes running out in tests |
@@ -46,6 +46,9 @@ Neither means safe for real money.
 | Renewal reminder | Pool status shows when the notes are due (about 4 months), when they stop backing orders (about 5) and when the provider's door opens (about 6). The daemon logs a daily reminder for each pool that is due, and `abslctl notes` exits 2 or 3 so a scheduled job can alert the provider. | Signet, stage 1 (20 December 2026) |
 | Provider commands | `abslctl pool-entry` builds a pool's entry file from the provider's keys and its funding transaction. `abslctl renew` and `sign-renewal` renew notes; `abslctl top-up`, `top-up-finish` and `sign-top-up` top a pool up. Each command rebuilds the pool's script from the entry file, checks the transaction and recomputes what it signs, so it never signs what the service merely hands over. | Signet, stage 1 (20 December 2026) |
 | Invoice lifetime | An invoice may stay payable for up to 10 minutes, as the provider sets it in the signed Terms. A payer may appeal a silent provider 55 minutes after the order was accepted. | Signet, stage 1 (20 December 2026) |
+| A sequencer caught cheating | Two heads one sequencer key signed that cannot both be true are a proof (`ABSL-FAULT/1`, `abslctl prove-fault --out`). Shown to the service (`abslctl report-fault`), it freezes that key: no new orders, no new pools. Refunds the provider signed in advance, judging, renewals and exits go on, it signs no more heads, and key holders countersign nothing more for it. | Signet, stages 1 and 3 (20 December 2026) |
+| A new sequencer key | Once a pool has nothing open, its key holders, as many as its collateral needs, each sign an approval of a new key (`ABSL-HANDOVER/1`, `abslctl sign-handover`). The frozen service then does nothing more for the pool (`abslctl hand-over`); a new service with the new key takes the pool on with the same approvals (`abslctl register-pool --handover-*`) after checking the collateral on both nodes. No coin moves: the sequencer key is not in the collateral's script. | Signet, stages 1 and 3 (20 December 2026) |
+| Watchdog | `abslctl watch` raises an alarm when the service does not answer, its one-minute block timer or its Bitcoin timer stops, or its key is frozen. It can run a command on an alarm, and `--once` exits 4 for a scheduled job. The service shows its timers at `GET /v1/sequencer`. | Signet, stages 1 and 3 (20 December 2026) |
 | Locked keys | Every key a program uses is kept in a file locked with a passphrase (`ABSL-KEY/1`, Argon2id and XChaCha20-Poly1305); a key in the clear is refused outside tests. `abslctl key new`, `lock`, `show`. | Signet, stage 1 (18 December 2026) |
 | Payer rules | Payer registration, a limit per business (all of a business's keys share one quarter of the pool), and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
@@ -64,9 +67,7 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **Stage three on Signet.** Nine key holders, six sign, five judges. It has tests but no live run.
-2. **What follows from a proven fault.** A sequencer that shows two records can now be proven wrong. No rule yet says what happens to it. This needs a decision before it can be built.
-3. **Several operators run the sequencer.** Today one program with one key orders the intents, admits payers and providers, draws the judges and signs the decisions. It cannot take collateral, but it can refuse orders or stall a case. Not designed yet.
+1. **Several operators run the sequencer.** Today one program with one key orders the intents, admits payers and providers, draws the judges and signs the decisions. It cannot take collateral, but it can refuse orders or stall a case. Not designed yet.
 
 ### Known gaps in what is built
 

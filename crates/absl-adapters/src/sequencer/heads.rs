@@ -41,7 +41,7 @@ impl SqliteSequencerStore {
     }
 
     /// Sign a new head for the pool if its record has moved since the last
-    /// one. `chain_height` is the Bitcoin height the service's nodes agree
+    /// one, unless this service's key is frozen. `chain_height` is the Bitcoin height the service's nodes agree
     /// on now. Returns the new head, or `None` when nothing changed.
     pub fn advance_ledger_head(
         &self,
@@ -55,6 +55,12 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A frozen key signs no more heads: its record ends where the proof
+        // was shown, so the key holders' handover can name its last head.
+        // Everything after is still in the public events.
+        if super::faults::frozen_key(&transaction, &self.sequencer_key)?.is_some() {
+            return Ok(None);
+        }
         let (registration, next_block, block_hash): (Vec<u8>, i64, Vec<u8>) = transaction
             .query_row(
                 "SELECT registration, next_block_sequence, head_hash FROM sequencer_pools WHERE pool_id=?1",

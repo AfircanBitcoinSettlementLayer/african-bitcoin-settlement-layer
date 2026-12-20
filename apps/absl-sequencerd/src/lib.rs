@@ -6,7 +6,10 @@ use std::{
     env,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,6 +43,7 @@ use absl_protocol::{
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
     provider_rails::SignedProviderRailsV1,
     relay_access::SignedRelayAccessV1,
+    sequencer_handover::{SequencerFaultV1, SignedSequencerHandoverV1},
     terms::TermsV2,
 };
 use axum::{
@@ -155,6 +159,41 @@ struct RegisterPoolBody {
     /// Left out, the limit is the most the rules allow: half the net base.
     #[serde(default)]
     aggregate_cap_sats: Option<u64>,
+    /// Set when the pool's key holders hand it over from a frozen key.
+    #[serde(default)]
+    handover: Option<HandoverBody>,
+}
+
+/// A proof against a frozen key and the key holders' approvals of a new one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoverBody {
+    fault_hex: String,
+    approvals_hex: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FaultBody {
+    fault_hex: String,
+}
+
+/// When the daemon's one-minute block timer and its Bitcoin timer last
+/// finished a run, in Unix seconds; zero before the first. The watchdog
+/// reads them.
+static LAST_BLOCK_RUN: AtomicU64 = AtomicU64::new(0);
+static LAST_MONITOR_RUN: AtomicU64 = AtomicU64::new(0);
+
+impl HandoverBody {
+    fn parse(&self) -> Option<(SequencerFaultV1, Vec<SignedSequencerHandoverV1>)> {
+        let fault = SequencerFaultV1::decode(&decode_hex(&self.fault_hex).ok()?).ok()?;
+        let approvals = self
+            .approvals_hex
+            .iter()
+            .map(|text| SignedSequencerHandoverV1::decode(&decode_hex(text).ok()?).ok())
+            .collect::<Option<Vec<_>>>()?;
+        (!approvals.is_empty()).then_some((fault, approvals))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1120,6 +1159,12 @@ async fn revalidation_worker(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        LAST_MONITOR_RUN.store(unix_time(), Ordering::Relaxed);
+        // A pool handed to another sequencer key is that sequencer's to
+        // watch now.
+        if let Ok(moved) = store.handed_over_pools() {
+            requests.retain(|request| !moved.contains(&request.pool_id));
+        }
         // Pools the operator registered since the last run are watched from
         // this run on.
         if let Ok(mut added) = newly_registered.lock() {
@@ -1320,7 +1365,20 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .route("/v1/pools", post(register_pool))
-        .route(OPERATOR_REGISTER_POOL_ROUTE, post(operator_register_pool))
+        .route("/v1/sequencer", get(sequencer_status))
+        .route("/v1/faults", post(report_fault))
+        .route(
+            "/v1/pools/{pool_id}/handover",
+            get(pool_handover)
+                .post(hand_over_pool)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        // A pool taken over from a frozen key brings its key holders'
+        // approvals and the proof; nine of each fit in 32 KiB.
+        .route(
+            OPERATOR_REGISTER_POOL_ROUTE,
+            post(operator_register_pool).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/v1/payers", post(register_payer))
         .route("/v1/providers", post(admit_provider))
         .route(
@@ -1507,6 +1565,10 @@ async fn operator_register_pool(
     let entry: CollateralPoolFile =
         serde_json::from_value(parsed.pool.clone()).map_err(|_| bad_request().into_response())?;
     let (request, seats) = parse_pool_entry(entry).map_err(|_| bad_request().into_response())?;
+    let handover = match &parsed.handover {
+        Some(body) => Some(body.parse().ok_or_else(|| bad_request().into_response())?),
+        None => None,
+    };
     let store = state.store.clone();
     let signing_key = state.signing_key.clone();
     let verifier = operator.verifier.clone();
@@ -1518,27 +1580,45 @@ async fn operator_register_pool(
             None => {
                 // Who holds the keys is settled before any Bitcoin lookup.
                 store.record_committee_seats(&task_request, &seats, unix_time())?;
-                let collateral = verifier
-                    .verify_pool_collateral(&task_request)
-                    .map_err(SequencerStoreError::BitcoinVerification)?
-                    .collateral_sats;
+                let collateral = if handover.is_some() {
+                    verifier.verify_successor_collateral(&task_request)
+                } else {
+                    verifier.verify_pool_collateral(&task_request)
+                }
+                .map_err(SequencerStoreError::BitcoinVerification)?
+                .collateral_sats;
                 collateral
                     .checked_sub(parsed.fee_reserve_sats)
                     .ok_or(SequencerStoreError::CollateralNotVerified)?
                     / 2
             }
         };
-        store.verify_and_register_pool(
-            &task_request,
-            parsed.fee_reserve_sats,
-            cap,
-            1,
-            [0; 32],
-            &seats,
-            unix_time(),
-            verifier.as_ref(),
-            &signing_key,
-        )
+        match &handover {
+            Some((fault, approvals)) => store
+                .take_over_pool(
+                    &task_request,
+                    parsed.fee_reserve_sats,
+                    cap,
+                    &seats,
+                    fault,
+                    approvals,
+                    unix_time(),
+                    verifier.as_ref(),
+                    &signing_key,
+                )
+                .map(|(registration, _)| registration),
+            None => store.verify_and_register_pool(
+                &task_request,
+                parsed.fee_reserve_sats,
+                cap,
+                1,
+                [0; 32],
+                &seats,
+                unix_time(),
+                verifier.as_ref(),
+                &signing_key,
+            ),
+        }
     })
     .await
     .map_err(|_| {
@@ -3466,6 +3546,7 @@ async fn batch_worker(store: Arc<SqliteSequencerStore>, key: Arc<SecretKey>) {
             }
             Err(error) => eprintln!("could not enumerate pools; no blocks committed: {error}"),
         }
+        LAST_BLOCK_RUN.store(unix_time(), Ordering::Relaxed);
     }
 }
 
@@ -3694,6 +3775,26 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
             code: StatusCode::UNPROCESSABLE_ENTITY,
             message: "the note is not signed by the order's side, or is not for the first round",
         },
+        SequencerStoreError::SequencerKeyFrozen => ApiError {
+            code: StatusCode::LOCKED,
+            message: "this sequencer key is frozen: a proof that it signed two records was shown; it takes no new orders or pools",
+        },
+        SequencerStoreError::SequencerNotFrozen => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "no proof against this sequencer key has been shown",
+        },
+        SequencerStoreError::InvalidHandover => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the handover is not approved by enough of the pool's key holders for one new key, or does not name the pool's latest head",
+        },
+        SequencerStoreError::HandoverBlockedByOpenItems => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "the pool still has something open; it is handed over once nothing is",
+        },
+        SequencerStoreError::PoolHandedOver => ApiError {
+            code: StatusCode::GONE,
+            message: "the pool moved to another sequencer key",
+        },
         SequencerStoreError::StatementAlreadyDelayed => ApiError {
             code: StatusCode::CONFLICT,
             message: "this side already filed a note that its statement was delayed",
@@ -3805,4 +3906,124 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, ()> {
 }
 fn encode_hex(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn frozen_json(frozen: &absl_adapters::sequencer::FrozenKey) -> serde_json::Value {
+    json!({
+        "sequencer_key": encode_hex(&frozen.sequencer_key),
+        "conflict": frozen.conflict,
+        "filed_at": frozen.filed_at,
+        "fault_hex": encode_hex(&frozen.fault),
+    })
+}
+
+fn handover_json(record: &absl_adapters::sequencer::HandoverRecord) -> serde_json::Value {
+    let approved = &record.approved;
+    json!({
+        "pool_id": encode_hex(&approved.pool_id),
+        "old_sequencer_key": encode_hex(&approved.old_sequencer_key),
+        "new_sequencer_key": encode_hex(&approved.new_sequencer_key),
+        "fault_hash": encode_hex(&approved.fault_hash),
+        "last_head_hash": encode_hex(&approved.last_head_hash),
+        "approved_by": approved.approved_by.iter().map(|key| encode_hex(key)).collect::<Vec<_>>(),
+        "approvals_hex": record
+            .approvals
+            .iter()
+            .filter_map(|approval| approval.encode().ok())
+            .map(|bytes| encode_hex(&bytes))
+            .collect::<Vec<_>>(),
+        "recorded_at": record.recorded_at,
+    })
+}
+
+/// Public: this service's key, whether it is frozen, and when its timers
+/// last ran. A watchdog reads this to raise an alarm when the service stops.
+async fn sequencer_status(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let key = state.store.sequencer_key();
+    let frozen = state.store.frozen_key(key).map_err(map_store_error)?;
+    let pools = state.store.pool_ids().map_err(map_store_error)?;
+    let moved = state.store.handed_over_pools().map_err(map_store_error)?;
+    let block_run = LAST_BLOCK_RUN.load(Ordering::Relaxed);
+    let monitor_run = LAST_MONITOR_RUN.load(Ordering::Relaxed);
+    Ok(Json(json!({
+        "sequencer_key": encode_hex(&key),
+        "frozen": frozen.as_ref().map(frozen_json),
+        "now": unix_time(),
+        "last_block_run_at": (block_run > 0).then_some(block_run),
+        "last_monitor_run_at": (monitor_run > 0).then_some(monitor_run),
+        "pools": pools.len(),
+        "pools_handed_over": moved.len(),
+    })))
+}
+
+/// Anyone shows two heads one sequencer key signed that cannot both be true.
+/// Against this service's own key, the key is frozen from now on: no new
+/// orders, no new pools. Refunds, judging, renewals and exits go on.
+async fn report_fault(
+    State(state): State<AppState>,
+    Json(body): Json<FaultBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let fault = SequencerFaultV1::decode(&decode_hex(&body.fault_hex).map_err(|_| bad_request())?)
+        .map_err(|_| ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the two heads are not a proof that one sequencer key signed two records",
+        })?;
+    let frozen = state
+        .store
+        .report_fault(&fault, unix_time())
+        .map_err(map_store_error)?;
+    let ours = frozen.sequencer_key == state.store.sequencer_key();
+    if ours {
+        eprintln!(
+            "SEQUENCER KEY FROZEN: a proof ({}) that this key signed two records was shown; no new orders or pools from now on",
+            frozen.conflict
+        );
+    }
+    let mut answer = frozen_json(&frozen);
+    answer["this_service"] = json!(ours);
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// Public: where a pool's move to another sequencer key stands.
+async fn pool_handover(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let record = state
+        .store
+        .handover(pool_id)
+        .map_err(map_store_error)?
+        .ok_or(ApiError {
+            code: StatusCode::NOT_FOUND,
+            message: "this pool has not moved between sequencer keys",
+        })?;
+    Ok(Json(handover_json(&record)))
+}
+
+/// The frozen service hands a pool to the key its key holders approved, once
+/// nothing is open in it. It then does nothing more for the pool.
+async fn hand_over_pool(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Json(body): Json<HandoverBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let (fault, approvals) = body.parse().ok_or_else(bad_request)?;
+    if approvals
+        .iter()
+        .any(|approval| approval.record.pool_id != pool_id)
+    {
+        return Err(bad_request());
+    }
+    let record = state
+        .store
+        .hand_over_pool(&fault, &approvals, unix_time())
+        .map_err(map_store_error)?;
+    eprintln!(
+        "pool {} handed over to sequencer key {}",
+        encode_hex(&pool_id),
+        encode_hex(&record.approved.new_sequencer_key)
+    );
+    Ok(Json(handover_json(&record)))
 }

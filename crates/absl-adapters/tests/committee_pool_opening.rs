@@ -4745,3 +4745,303 @@ fn an_order_on_a_bank_rail_gives_each_side_forty_eight_hours() {
         Err(SequencerStoreError::EvidenceWindowOpen)
     ));
 }
+
+/// Two heads the sequencer signed for one pool that cannot both be true.
+fn sequencer_fault(signer: u8) -> absl_protocol::sequencer_handover::SequencerFaultV1 {
+    use absl_protocol::ledger_head::{LedgerHeadV1, SignedLedgerHeadV1};
+    let head = |fork: u8| {
+        SignedLedgerHeadV1::sign(
+            LedgerHeadV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id: [0x44; 32],
+                sequencer_key: key(signer),
+                block_sequence: 3,
+                block_hash: [fork; 32],
+                event_count: 0,
+                event_hash: [0; 32],
+                judge_list_count: 0,
+                judge_lists_commitment: [5; 32],
+                chain_height: 1_000,
+                issued_at: 500,
+            },
+            &secret(signer),
+        )
+        .unwrap()
+    };
+    absl_protocol::sequencer_handover::SequencerFaultV1::new(head(1), head(2)).unwrap()
+}
+
+fn handover_approval(
+    pool_id: [u8; 32],
+    committee: u8,
+    new_sequencer: u8,
+    last_head_hash: [u8; 32],
+    fault: &absl_protocol::sequencer_handover::SequencerFaultV1,
+) -> absl_protocol::sequencer_handover::SignedSequencerHandoverV1 {
+    use absl_protocol::sequencer_handover::{SequencerHandoverV1, SignedSequencerHandoverV1};
+    SignedSequencerHandoverV1::sign(
+        SequencerHandoverV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id,
+            old_sequencer_key: key(SEQUENCER),
+            new_sequencer_key: key(new_sequencer),
+            fault_hash: fault.fault_hash().unwrap(),
+            last_head_hash,
+            committee_key: key(committee),
+            issued_at: 9_000,
+        },
+        &secret(committee),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_proven_fault_freezes_the_key_but_appeals_and_refunds_already_promised_go_on() {
+    use JudgeOutcome::Refund;
+    let (fixture, pool_id) = stage_one("fault-freeze");
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    // Heads signed by another key prove nothing against this one.
+    let other = fixture
+        .store
+        .report_fault(&sequencer_fault(23), 1_000)
+        .unwrap();
+    assert_eq!(other.sequencer_key, key(23));
+    assert_eq!(fixture.store.frozen_key(key(SEQUENCER)).unwrap(), None);
+    let frozen = fixture
+        .store
+        .report_fault(&sequencer_fault(SEQUENCER), 1_000)
+        .unwrap();
+    assert_eq!(frozen.conflict, "TwoBlocksAtOneSequence");
+    // Showing the proof again changes nothing.
+    assert_eq!(
+        fixture
+            .store
+            .report_fault(&sequencer_fault(SEQUENCER), 2_000)
+            .unwrap(),
+        frozen
+    );
+    // No new orders, no new blocks, no new pools, no new heads.
+    let at = appealed_at + 50;
+    assert_eq!(
+        fixture
+            .store
+            .advance_ledger_head(pool_id, 1_000, at, &secret(SEQUENCER))
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        fixture
+            .store
+            .submit_intent(&fixture.intent(pool_id, PAYER, 62, at), at + 10),
+        Err(SequencerStoreError::SequencerKeyFrozen)
+    ));
+    assert_eq!(
+        fixture
+            .store
+            .commit_next_block(pool_id, at + 20, at + 20, &secret(SEQUENCER))
+            .unwrap(),
+        None
+    );
+    fixture.admit_provider(12);
+    assert!(matches!(
+        fixture.open_pool_for(
+            12,
+            &[1, 2, 3],
+            43,
+            1_000_000,
+            &[
+                seat_for(12, 31, 1, SeatHolderClass::Provider),
+                seat_for(12, 32, 2, SeatHolderClass::Provider),
+                seat_for(12, 33, 3, SeatHolderClass::Provider),
+            ]
+        ),
+        Err(SequencerStoreError::SequencerKeyFrozen)
+    ));
+    // The order under appeal cannot be handed over yet.
+    let fault = sequencer_fault(SEQUENCER);
+    let approvals: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|committee| handover_approval(pool_id, committee, 23, [0; 32], &fault))
+        .collect();
+    assert!(matches!(
+        fixture.store.hand_over_pool(&fault, &approvals, at),
+        Err(SequencerStoreError::HandoverBlockedByOpenItems)
+    ));
+    // The appeal is judged and the refund the provider signed in advance
+    // goes out for the key holders to sign, as before.
+    let opened = at + 100;
+    fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    assert_eq!(
+        fixture.vote(pool_id, 61, 31, Refund, opened + 10).unwrap(),
+        None
+    );
+    assert!(
+        fixture
+            .vote(pool_id, 61, 32, Refund, opened + 20)
+            .unwrap()
+            .is_some()
+    );
+    fixture
+        .store
+        .record_refund_destination(
+            &fixture.intent(pool_id, PAYER, 61, 100),
+            REFUND_SALT,
+            &refund_script(),
+        )
+        .unwrap();
+    let signing = fixture
+        .store
+        .open_presigned_refund(pool_id, [61; 32], Some(1), opened + 30)
+        .unwrap();
+    assert!(signing.provider_signed);
+    let mut done = None;
+    for seed in [1, 2] {
+        done = Some(
+            fixture
+                .store
+                .submit_refund_signature(
+                    pool_id,
+                    [61; 32],
+                    key(seed),
+                    sign_refund(seed, signing.sighash),
+                )
+                .unwrap(),
+        );
+    }
+    assert!(done.unwrap().complete);
+    // Leaving still works too.
+    assert!(fixture.store.request_exit(pool_id, 60, opened + 40).is_ok());
+}
+
+#[test]
+fn key_holders_hand_a_pool_with_nothing_open_to_a_new_sequencer_key() {
+    const NEW_SEQUENCER: u8 = 23;
+    let (fixture, pool_id) = stage_one("fault-handover");
+    let fault = sequencer_fault(SEQUENCER);
+    let approve =
+        |committee: u8| handover_approval(pool_id, committee, NEW_SEQUENCER, [0; 32], &fault);
+    // One key holder of three is not enough, nor is a key without a seat.
+    assert!(matches!(
+        fixture.store.hand_over_pool(&fault, &[approve(1)], 1_000),
+        Err(SequencerStoreError::InvalidHandover)
+    ));
+    assert!(matches!(
+        fixture
+            .store
+            .hand_over_pool(&fault, &[approve(1), approve(9)], 1_000),
+        Err(SequencerStoreError::InvalidHandover)
+    ));
+    // The approvals must name the pool's latest head; it has none yet.
+    assert!(matches!(
+        fixture.store.hand_over_pool(
+            &fault,
+            &[
+                handover_approval(pool_id, 1, NEW_SEQUENCER, [8; 32], &fault),
+                handover_approval(pool_id, 2, NEW_SEQUENCER, [8; 32], &fault),
+            ],
+            1_000
+        ),
+        Err(SequencerStoreError::InvalidHandover)
+    ));
+    let approvals = vec![approve(1), approve(3)];
+    let moved = fixture
+        .store
+        .hand_over_pool(&fault, &approvals, 1_000)
+        .unwrap();
+    assert_eq!(moved.approved.new_sequencer_key, key(NEW_SEQUENCER));
+    let mut expected = vec![key(1), key(3)];
+    expected.sort_unstable();
+    assert_eq!(moved.approved.approved_by, expected);
+    assert_eq!(fixture.store.handed_over_pools().unwrap(), vec![pool_id]);
+    assert!(fixture.store.frozen_key(key(SEQUENCER)).unwrap().is_some());
+    // The old service does nothing more for the pool.
+    assert!(matches!(
+        fixture.store.request_exit(pool_id, 60, 1_100),
+        Err(SequencerStoreError::PoolHandedOver)
+    ));
+
+    // The new service takes the pool on with the same approvals. Its notes
+    // are as the old service left them: one is short after a fee.
+    let path = std::env::temp_dir().join(format!(
+        "absl-committee-fault-new-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let store = SqliteSequencerStore::open(&path, key(NEW_SEQUENCER)).unwrap();
+    for seed in [10, 31, 32, 33] {
+        store
+            .admit_provider(
+                &SignedProviderAdmissionV1::sign(
+                    ProviderAdmissionV1 {
+                        chain_genesis_hash: CHAIN,
+                        provider_key: key(seed),
+                        registrar_key: key(NEW_SEQUENCER),
+                        identity_commitment: [seed; 32],
+                        registered_at: 1,
+                        valid_until: 30 * 86_400 + 1,
+                    },
+                    &secret(seed),
+                    &secret(NEW_SEQUENCER),
+                )
+                .unwrap(),
+                100,
+            )
+            .unwrap();
+    }
+    let (request, script_pubkey) = request_for(10, &[1, 2, 3], 42);
+    let core = MockCore {
+        utxo: CoreUtxo {
+            value_sats: 50_000,
+            confirmations: 6,
+            script_pubkey,
+            coinbase: false,
+        },
+        values: vec![(request.outpoints[0], 42_926)],
+    };
+    let registry = Arc::new(SqliteOutpointRegistry::open(&path).unwrap());
+    let verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(core.clone()),
+        [1; 32],
+        Arc::new(core),
+        [2; 32],
+        registry,
+    )
+    .unwrap();
+    let take = |approvals: &[_]| {
+        store.take_over_pool(
+            &request,
+            0,
+            400_000,
+            &provider_seats(3),
+            &fault,
+            approvals,
+            1_200,
+            &verifier,
+            &secret(NEW_SEQUENCER),
+        )
+    };
+    // Approvals for another new key do not count here.
+    assert!(matches!(
+        take(&[
+            handover_approval(pool_id, 1, 24, [0; 32], &fault),
+            handover_approval(pool_id, 2, 24, [0; 32], &fault),
+        ]),
+        Err(SequencerStoreError::InvalidHandover)
+    ));
+    let (registration, record) = take(&approvals).unwrap();
+    assert_eq!(registration.record.sequencer_key, key(NEW_SEQUENCER));
+    assert_eq!(registration.record.collateral_sats, 19 * 50_000 + 42_926);
+    assert_eq!(record.approved.old_sequencer_key, key(SEQUENCER));
+    assert_eq!(store.handover(pool_id).unwrap().unwrap(), record);
+    // The new service knows the old key is not to be trusted, and is not
+    // frozen itself.
+    assert!(store.frozen_key(key(SEQUENCER)).unwrap().is_some());
+    assert!(store.frozen_key(key(NEW_SEQUENCER)).unwrap().is_none());
+    assert!(store.handed_over_pools().unwrap().is_empty());
+    // And it runs the pool: the provider can leave through it.
+    assert!(store.request_exit(pool_id, 60, 1_300).is_ok());
+    let _ = std::fs::remove_file(&path);
+}
