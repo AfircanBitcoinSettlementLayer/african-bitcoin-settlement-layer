@@ -4596,3 +4596,152 @@ fn a_decided_refund_drops_a_renewal_not_yet_with_the_nodes_and_an_exit_blocks_on
         Err(SequencerStoreError::RenewalBlocked)
     ));
 }
+
+fn statement_delay(
+    fixture: &Fixture,
+    pool_id: [u8; 32],
+    order: u8,
+    party: EvidenceParty,
+    requested_at: u64,
+    at: u64,
+) -> Result<absl_adapters::sequencer::EvidenceStatus, SequencerStoreError> {
+    use absl_protocol::statement_delay::{SignedStatementDelayV1, StatementDelayV1};
+    let seed = match party {
+        EvidenceParty::Provider => provider_seed(&fixture.store, pool_id),
+        EvidenceParty::Payer => PAYER,
+    };
+    let note = SignedStatementDelayV1::sign(
+        StatementDelayV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id,
+            order_id: [order; 32],
+            round: 1,
+            party,
+            party_key: key(seed),
+            requested_at,
+            issued_at: at,
+        },
+        &secret(seed),
+    )
+    .unwrap();
+    fixture.store.submit_statement_delay(&note, at)
+}
+
+#[test]
+fn a_side_whose_statement_was_asked_for_but_not_received_gets_twelve_hours_more_once() {
+    use EvidenceParty::{Payer, Provider};
+    use JudgeOutcome::{NoRefund, Refund};
+    use absl_adapters::sequencer::STATEMENT_DELAY_EXTENSION_SECONDS;
+    use absl_protocol::provider_rails::RailGroup;
+    let (fixture, pool_id, opened, judges) = evidence_case("evidence-delay");
+    // An order with no bank rail is mobile money: 12 hours.
+    let status = fixture
+        .store
+        .evidence_status(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.rail_group, RailGroup::MobileMoney);
+    assert_eq!(status.window_seconds, 12 * 60 * 60);
+    let deadline = fixture
+        .store
+        .judging(pool_id, [61; 32])
+        .unwrap()
+        .unwrap()
+        .deadline;
+    // The provider files. The payer asked its operator for the statement
+    // and has not got it: the window and the judges' deadline move 12 hours.
+    fixture
+        .file(pool_id, 61, Provider, &[], opened + 600)
+        .unwrap();
+    let status = statement_delay(&fixture, pool_id, 61, Payer, opened + 300, opened + 700).unwrap();
+    assert_eq!(STATEMENT_DELAY_EXTENSION_SECONDS, 12 * 60 * 60);
+    assert_eq!(status.window_seconds, 24 * 60 * 60);
+    assert_eq!(status.closes_at, opened + 24 * 60 * 60);
+    assert!(status.payer_delayed && !status.provider_delayed);
+    assert_eq!(
+        fixture
+            .store
+            .judging(pool_id, [61; 32])
+            .unwrap()
+            .unwrap()
+            .deadline,
+        deadline + 12 * 60 * 60
+    );
+    // The same note again changes nothing; a different one is refused.
+    assert_eq!(
+        statement_delay(&fixture, pool_id, 61, Payer, opened + 300, opened + 700).unwrap(),
+        status
+    );
+    assert!(matches!(
+        statement_delay(&fixture, pool_id, 61, Payer, opened + 301, opened + 800),
+        Err(SequencerStoreError::StatementAlreadyDelayed)
+    ));
+    // A side that has filed has nothing to wait for.
+    assert!(matches!(
+        statement_delay(&fixture, pool_id, 61, Provider, opened + 300, opened + 800),
+        Err(SequencerStoreError::EvidenceWindowClosed)
+    ));
+    // Thirteen hours in, votes still wait: the payer has its extra time.
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, opened + 13 * 60 * 60),
+        Err(SequencerStoreError::EvidenceWindowOpen)
+    ));
+    // The statement never comes: the payer files nothing and still loses.
+    let after = opened + 24 * 60 * 60 + 10;
+    assert!(matches!(
+        fixture.file(pool_id, 61, Payer, &[], after),
+        Err(SequencerStoreError::EvidenceWindowClosed)
+    ));
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, after),
+        Err(SequencerStoreError::VoteForSilentParty)
+    ));
+    assert_eq!(
+        fixture
+            .vote_only(pool_id, 61, judges[0], NoRefund, after)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_order_on_a_bank_rail_gives_each_side_forty_eight_hours() {
+    use JudgeOutcome::Refund;
+    use absl_protocol::provider_rails::RailGroup;
+    let (fixture, pool_id) = stage_two("evidence-bank");
+    for seed in 52..=58 {
+        fixture.register_payer(seed);
+    }
+    let appealed = fixture.appealed_order(pool_id, 61, 100);
+    // The order was accepted on a bank rail, whose proof is the bank's
+    // statement.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "INSERT INTO sequencer_order_rails(pool_id, order_id, rail_name, rail_id, proof, rails_sequence) VALUES(?1, ?2, 'crdb-tz', ?3, 2, 1)",
+            rusqlite::params![pool_id.as_slice(), [61_u8; 32].as_slice(), [7_u8; 32].as_slice()],
+        )
+        .unwrap();
+    let opened = appealed + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    let judges = seeds_of(&draw.judges);
+    let status = fixture
+        .store
+        .evidence_status(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.rail_group, RailGroup::Bank);
+    assert_eq!(status.window_seconds, 48 * 60 * 60);
+    assert_eq!(status.closes_at, opened + 48 * 60 * 60);
+    assert_eq!(
+        draw.deadline,
+        opened + 48 * 60 * 60 + JUDGE_ANSWER_WINDOW_SECONDS
+    );
+    assert!(matches!(
+        fixture.vote_only(pool_id, 61, judges[0], Refund, opened + 13 * 60 * 60),
+        Err(SequencerStoreError::EvidenceWindowOpen)
+    ));
+}

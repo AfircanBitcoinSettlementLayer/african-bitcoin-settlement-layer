@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 300 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 304 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -38,6 +38,7 @@ Neither means safe for real money.
 | Signed heads | The sequencer signs where each pool's record stands. The pool's key holders countersign and keep it, so a second record or hidden entries can be proven (`abslctl witness-head`, `abslctl prove-fault`). | Signet |
 | Proof of payment | The service reads the Lightning invoice itself and refuses one that does not match the signed Terms. A payer proves the sats were paid by showing the invoice's preimage; a wrong one is refused. | Signet, with the run playing the provider's Lightning node; the invoice reader is tested against invoices from the BOLT11 specification |
 | Payment rails | A provider signs and publishes the rails it pays out on, each with the proof it will show the judges. An order can only use a listed rail, and keeps the proof it was accepted under. | Signet, stage 1 (18 December 2026) |
+| Evidence windows by rail group | Rails fall into two groups by the proof they carry: mobile money (and billers) gives each side 12 hours to file its statement, a bank 48 hours. A side that asked its operator or bank for the statement and has not got it files a signed note (`ABSL-STMT-DELAY/1`) and gets 12 hours more, once, in the first round; if the statement never comes, it still loses. | Signet, stage 1 (20 December 2026) |
 | Evidence and the two clocks | Each side files its statement sealed to the drawn judges; only they can open it, and the public record keeps its hash. Votes wait until both sides have filed or 12 hours have passed. A side that files nothing while the other files cannot win. | Signet, stage 1 (18 December 2026) |
 | A provider leaving | The provider asks to leave; the pool takes no new orders; payers have 3 weeks to appeal; then, with nothing open, the provider and the key holders sign all its notes back to it in one transaction. | Signet, stage 1 (18 December 2026) |
 | The 6-month door | If the key holders refuse the release, the provider (or its backup key) can take each note alone about 6 months (26,280 blocks) after it was made. The key holders have no such path. | Tests |

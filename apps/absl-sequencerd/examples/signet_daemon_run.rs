@@ -1856,6 +1856,39 @@ fn run() -> Step<()> {
             && waiting["evidence"]["payer_filed"] == false,
         "the provider files its statement sealed to the drawn judges; votes still wait for the payer",
     )?;
+    // The order's rail is mobile money: 12 hours. The payer asked its
+    // operator for the receiver's statement and has not got it yet: a signed
+    // note gives the first round 12 hours more, once.
+    let (_, before) = api.get(&format!("{order_path}/evidence"))?;
+    let asked_at = unix_now();
+    let delay_note = absl_protocol::statement_delay::SignedStatementDelayV1::sign(
+        absl_protocol::statement_delay::StatementDelayV1 {
+            chain_genesis_hash: chain_id,
+            pool_id,
+            order_id,
+            round: 1,
+            party: EvidenceParty::Payer,
+            party_key: payer_key,
+            requested_at: asked_at - 60,
+            issued_at: asked_at,
+        },
+        &keys.secret("payer"),
+    )
+    .map_err(fail("statement delay note"))?;
+    let delayed = api.post(
+        &format!("{order_path}/evidence/delay"),
+        &json!({"record_hex": hex(&delay_note.encode().map_err(fail("encode note"))?)}),
+        202,
+    )?;
+    check(
+        before["window"]["rail_group"] == "mobile_money"
+            && before["window"]["window_seconds"] == 12 * 3_600
+            && delayed["window_seconds"] == 24 * 3_600
+            && delayed["payer_statement_delayed"] == true
+            && delayed["closes_at"].as_u64()
+                == before["window"]["closes_at"].as_u64().map(|at| at + 12 * 3_600),
+        "mobile money gives 12 hours; the payer's note that its statement has not come adds 12 more, once",
+    )?;
     file(EvidenceParty::Payer, "payer", payer_statement)?;
     let (_, evidence) = api.get(&format!("{order_path}/evidence"))?;
     let (_, ready) = api.get(&format!("{order_path}/judging"))?;

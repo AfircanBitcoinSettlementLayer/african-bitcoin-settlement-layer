@@ -59,3 +59,21 @@ Fixed length 218 bytes; 282 with the signature.
 ## What it does not do
 
 The service holds the sealed bytes but cannot open them. It does not check that a statement is genuine: a mobile-money operator signs nothing for ABSL. The judges compare the statements against the order's signed times and amounts.
+
+
+## Windows by rail group, and the delay note (20 December 2026)
+
+The evidence window depends on the order's rail, grouped by the proof the rail carries: `operator_statement` and `biller_receipt` rails are **mobile money**, 12 hours; `bank_statement` rails are **bank**, 48 hours. A new rail needs no rule change: its proof decides its group.
+
+`ABSL-STMT-DELAY/1` is a side's signed note that it asked its operator or bank for the statement at `requested_at` and has not received it. Fixed width, 162 bytes, then a 64-byte BIP340 signature by `party_key` over `SHA256("ABSL/STMT-DELAY/1/sign\0" || record)`:
+
+| Field | Bytes |
+|---|---|
+| tag `ABSL-STMT-DELAY1` | 16 |
+| chain_genesis_hash, pool_id, order_id | 32 each |
+| round (must be 1) | 1 |
+| party (1 provider, 2 payer) | 1 |
+| party_key | 32 |
+| requested_at, issued_at (big-endian seconds) | 8 each |
+
+It is accepted at `POST /v1/pools/{pool}/orders/{order}/evidence/delay` only in the first round, while the window is open, from a side that has not filed, once per side. The first note extends the window, and the judges' deadline, by 12 hours. It proves only what the party said, not that the request was made.

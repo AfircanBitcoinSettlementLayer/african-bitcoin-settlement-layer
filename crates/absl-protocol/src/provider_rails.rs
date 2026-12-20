@@ -64,6 +64,48 @@ impl RailProof {
             Self::BillerReceipt => "biller_receipt",
         }
     }
+
+    /// The group the rail belongs to, which sets how long a side has to
+    /// file its statement in a dispute.
+    pub const fn group(self) -> RailGroup {
+        match self {
+            Self::BankStatement => RailGroup::Bank,
+            // A biller's receipt is as quick to get as an operator's
+            // statement.
+            Self::OperatorStatement | Self::BillerReceipt => RailGroup::MobileMoney,
+        }
+    }
+}
+
+/// The two groups of rails. Rails are grouped, not named one by one, so a
+/// new rail never needs a rule change: a provider lists it with its proof,
+/// and the proof decides the group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RailGroup {
+    /// M-Pesa, Airtel Money, MTN MoMo, Tigo Pesa and the like, and billers:
+    /// a statement takes minutes to get.
+    MobileMoney,
+    /// Bank transfers: a statement can take a day or two, longer over a
+    /// weekend.
+    Bank,
+}
+
+impl RailGroup {
+    /// How long each side has to file its statement in the first judging
+    /// round: 12 hours for mobile money, 48 for banks.
+    pub const fn evidence_window_seconds(self) -> u64 {
+        match self {
+            Self::MobileMoney => 12 * 60 * 60,
+            Self::Bank => 48 * 60 * 60,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MobileMoney => "mobile_money",
+            Self::Bank => "bank",
+        }
+    }
 }
 
 /// One rail on the list.

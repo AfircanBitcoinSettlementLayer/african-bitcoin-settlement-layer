@@ -1383,6 +1383,10 @@ pub fn router(state: AppState) -> Router {
             get(order_evidence).post(submit_evidence),
         )
         .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/evidence/delay",
+            post(submit_statement_delay),
+        )
+        .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/candidates",
             get(order_judging_candidates),
         )
@@ -2596,6 +2600,10 @@ fn evidence_status_json(status: &EvidenceStatus) -> serde_json::Value {
         "payer_filed": status.payer_filed,
         "provider_filed_first_round": status.provider_filed_first_round,
         "payer_filed_first_round": status.payer_filed_first_round,
+        "rail_group": status.rail_group.name(),
+        "window_seconds": status.window_seconds,
+        "provider_statement_delayed": status.provider_delayed,
+        "payer_statement_delayed": status.payer_delayed,
     })
 }
 
@@ -2665,6 +2673,36 @@ async fn submit_evidence(
         StatusCode::OK
     };
     Ok((code, Json(evidence_filing_json(&filing)?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatementDelayBody {
+    /// The party's signed ABSL-STMT-DELAY/1 record.
+    record_hex: String,
+}
+
+/// A side says it asked its operator or bank for the statement and has not
+/// received it: the first round's window gets 12 hours more, once.
+async fn submit_statement_delay(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex)): Path<(String, String)>,
+    Json(body): Json<StatementDelayBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|()| bad_request())?;
+    let record = absl_protocol::statement_delay::SignedStatementDelayV1::decode(
+        &decode_hex(&body.record_hex).map_err(|_| bad_request())?,
+    )
+    .map_err(|_| bad_request())?;
+    if record.record.pool_id != pool_id || record.record.order_id != order_id {
+        return Err(bad_request());
+    }
+    let status = state
+        .store
+        .submit_statement_delay(&record, unix_time())
+        .map_err(map_store_error)?;
+    Ok((StatusCode::ACCEPTED, Json(evidence_status_json(&status))))
 }
 
 /// Who could be drawn as an outside judge, published as soon as the appeal
@@ -3651,6 +3689,14 @@ fn map_store_error(error: SequencerStoreError) -> ApiError {
         SequencerStoreError::RefundNotPresigned => ApiError {
             code: StatusCode::CONFLICT,
             message: "the provider has not signed this order's refund in advance",
+        },
+        SequencerStoreError::InvalidStatementDelay => ApiError {
+            code: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the note is not signed by the order's side, or is not for the first round",
+        },
+        SequencerStoreError::StatementAlreadyDelayed => ApiError {
+            code: StatusCode::CONFLICT,
+            message: "this side already filed a note that its statement was delayed",
         },
         SequencerStoreError::InvalidEvidence => ApiError {
             code: StatusCode::UNPROCESSABLE_ENTITY,

@@ -417,6 +417,14 @@ CREATE TABLE IF NOT EXISTS sequencer_order_rails (
     rails_sequence INTEGER NOT NULL CHECK(rails_sequence > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_statement_delays (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    party INTEGER NOT NULL CHECK(party IN (1, 2)),
+    record BLOB NOT NULL,
+    filed_at INTEGER NOT NULL CHECK(filed_at > 0),
+    PRIMARY KEY (pool_id, order_id, party)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_payment_proofs (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -556,6 +564,11 @@ pub enum SequencerStoreError {
     InvalidRenewal,
     /// The pool's notes are being renewed.
     RenewalOpen,
+    /// The note that a statement was asked for and has not come is not the
+    /// order's side's, or is not for the first round.
+    InvalidStatementDelay,
+    /// This side already filed a different such note.
+    StatementAlreadyDelayed,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -773,6 +786,12 @@ impl std::fmt::Display for SequencerStoreError {
                 "the renewal does not fit, or a signature is not the provider's or a key holder's over every input",
             ),
             Self::RenewalOpen => f.write_str("the pool's notes are being renewed"),
+            Self::InvalidStatementDelay => f.write_str(
+                "the note that a statement was asked for is not signed by the order's side, or is not for the first round",
+            ),
+            Self::StatementAlreadyDelayed => {
+                f.write_str("this side already filed a note that its statement was delayed")
+            }
             Self::CollateralNotInNotes => f.write_str(
                 "the pool must open as twenty equal notes, one twentieth of its collateral each",
             ),
@@ -6255,6 +6274,7 @@ pub use renewal::{
 mod evidence;
 pub use evidence::{
     EVIDENCE_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, MAX_SEALED_STATEMENT_BYTES,
+    STATEMENT_DELAY_EXTENSION_SECONDS,
 };
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};

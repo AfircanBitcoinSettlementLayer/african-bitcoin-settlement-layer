@@ -43,7 +43,7 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 
 **Still open:**
 - the exact proof each rail needs, rail by rail and country by country;
-- what a judge does when a statement cannot be obtained in 12 hours in some region.
+- ~~what a judge does when a statement cannot be obtained in 12 hours in some region.~~ Decided and built 2026-12-20: rails fall into two groups by their proof. Mobile money (and billers) gives each side 12 hours, a bank 48 hours. A side that asked for its statement and has not received it files a signed note (`ABSL-STMT-DELAY/1`, `POST .../evidence/delay`) and gets 12 hours more, once, in the first round. If the statement still does not come, it files nothing and loses as before. What protects against made-up statements is not a short window but the match: both sides' statements must agree with each other and with the time ABSL recorded the payment.
 
 ## 3. Protecting the provider's collateral
 
