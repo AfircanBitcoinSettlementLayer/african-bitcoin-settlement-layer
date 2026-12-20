@@ -63,6 +63,9 @@ pub struct TopUpSigning {
     pub signatures: Vec<([u8; 32], [u8; 64])>,
     /// Indexes of the provider's inputs whose witness is held.
     pub witnesses_held: Vec<u32>,
+    /// What every input spends, in input order, as (sats, script): what the
+    /// signature hash commits to, so a signer can recompute it.
+    pub prevouts: Vec<(u64, Vec<u8>)>,
     /// Once every signature is held: the transaction ready to broadcast.
     pub signed_transaction: Option<Vec<u8>>,
     pub broadcast_at: Option<u64>,
@@ -133,7 +136,7 @@ impl SqliteSequencerStore {
             .clone()
             .validate()
             .map_err(|_| SequencerStoreError::CollateralRequestMismatch)?;
-        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweaks)
+        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweak)
             .map_err(|_| SequencerStoreError::CollateralRequestMismatch)?;
         if request.state != CollateralState::C
             || request.outpoints.len() != 1
@@ -247,6 +250,7 @@ impl SqliteSequencerStore {
                 to_i64(deadline)?
             ],
         )?;
+        record_top_up_prevouts(&transaction, &unsigned, &prevouts)?;
         let opened =
             latest_top_up(&transaction, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)?;
         transaction.commit()?;
@@ -598,6 +602,7 @@ fn open_note_top_up(
         for table in [
             "sequencer_top_up_signatures",
             "sequencer_top_up_witnesses",
+            "sequencer_top_up_prevouts",
             "sequencer_top_ups",
         ] {
             transaction.execute(
@@ -627,6 +632,7 @@ fn open_note_top_up(
             to_i64(deadline)?
         ],
     )?;
+    record_top_up_prevouts(transaction, &unsigned, &prevouts)?;
     latest_top_up(transaction, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)
 }
 
@@ -732,7 +738,19 @@ fn latest_top_up(
         .into_iter()
         .map(|index| u32::try_from(index).map_err(|_| SequencerStoreError::IntegerRange))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut statement = connection.prepare(
+        "SELECT value_sats, script_pubkey FROM sequencer_top_up_prevouts WHERE txid=?1 ORDER BY input_index",
+    )?;
+    let prevouts = statement
+        .query_map(params![txid.as_slice()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(value, script)| Ok((positive(value)?, script)))
+        .collect::<Result<Vec<_>, SequencerStoreError>>()?;
     Ok(Some(TopUpSigning {
+        prevouts,
         pool_id,
         txid,
         raw_transaction,
@@ -817,4 +835,26 @@ fn finish_top_up_if_signed(
         params![open.txid.as_slice(), serialize(&signed).as_slice()],
     )?;
     open_top_up_row(connection, pool_id)?.ok_or(SequencerStoreError::TopUpNotOpen)
+}
+
+/// Keep what each input of a top-up spends, so signers can recompute its
+/// signature hash.
+fn record_top_up_prevouts(
+    connection: &Connection,
+    unsigned: &Transaction,
+    prevouts: &[TxOut],
+) -> Result<(), SequencerStoreError> {
+    let txid = unsigned.compute_txid().to_byte_array();
+    for (index, prevout) in prevouts.iter().enumerate() {
+        connection.execute(
+            "INSERT INTO sequencer_top_up_prevouts(txid, input_index, value_sats, script_pubkey) VALUES(?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![
+                txid.as_slice(),
+                index as i64,
+                to_i64(prevout.value.to_sat())?,
+                prevout.script_pubkey.as_bytes()
+            ],
+        )?;
+    }
+    Ok(())
 }

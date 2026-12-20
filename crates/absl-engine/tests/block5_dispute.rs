@@ -925,14 +925,14 @@ fn there_is_one_appeal_window_and_a_silent_provider_path() {
         Err(DisputeError::ClaimLate)
     );
 
-    // Provider silent: opens 60 s + 45 min after acceptance and stays open.
+    // Provider silent: opens 10 min + 45 min after acceptance and stays open.
     let silent = AppealClock::ProviderSilent {
         accepted_block_committed_at: 1_000,
     };
-    assert_eq!(silent.opens_at(), 3_760);
+    assert_eq!(silent.opens_at(), 4_300);
     assert_eq!(silent.closes_at().unwrap(), None);
-    assert_eq!(silent.check_appeal(3_759), Err(DisputeError::ClaimTooEarly));
-    silent.check_appeal(3_760).unwrap();
+    assert_eq!(silent.check_appeal(4_299), Err(DisputeError::ClaimTooEarly));
+    silent.check_appeal(4_300).unwrap();
     silent.check_appeal(u64::MAX).unwrap();
 
     assert_eq!(

@@ -21,7 +21,7 @@ Eight fixes were agreed. Their status:
 | 1 | Make the rulebook match the sequencer design | Open (rule-writing) |
 | 2 | Define the payer role | Record, sequencer enforcement and schema implemented 2026-12-14; per-payer limit and provider block list implemented the same day (`spec/schemas/payer-block-v1.md`); admission criteria and registrar governance open. No payer bond: see the 2026-12-14 decisions below |
 | 3 | Sign the fiat promise | Record, wallet check, provider gate and schema implemented 2026-12-14. Same day: private HTTP relay in the sequencer (`ABSL-RELAY/1`), payer acceptance recorded, and `FIAT_PAID` refused by the sequencer without it; legacy `/v1/orders` off by default. Rail registry, window-start rule, BOLT11 decoding at the relay, and the provider service driving the relay itself are open |
-| 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 46 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
+| 4 | Fix the appeal rule (one window; silent provider) | Implemented 2026-12-14: one 30-minute window after `FIAT_PAID` (was 15); a silent-provider appeal path that opens 55 minutes after the accepting block; the 72-hour / 5-day filing clock removed from the dispute engine. Still open: the same change in the rulebook text, and payment evidence at case intake so an unpaid order cannot be appealed for free |
 | 5 | Connect a decision to a payout | Open |
 | 6 | Set the missing numbers (minimum order, `F_res`, deposit, combined refunds) | Deposit decided: none. `F_res` gauge implemented 2026-12-14 (`spec/schemas/fee-gauge-v1.md`) with the agreed 100 sat/vB ceiling, refunds combined per 144-block round (up to 500), and a two-transaction floor. Minimum order and combined refunds open |
 | 7 | Solve the start-up problem (genesis committee, committee pay) | Pay decided: none, seats are a duty. Start-up decided 2026-12-15: three committee stages from four providers (`spec/schemas/committee-stages-v1.md`). Selection of members open |
@@ -114,10 +114,10 @@ The short, current list of what is done and what is left is [`STATUS.md`](../STA
 3. Only after reservation acceptance does the provider create a fresh Lightning invoice.
 4. Provider sends invoice plus signed offer/terms to ABSL through authenticated private transport.
 5. ABSL independently parses BOLT11 and checks amount, payee/provider, expiry and linkage to the accepted order; it stores and delivers the private package to the wallet.
-6. Wallet verifies the signed package and pays before the 60-second invoice deadline. Payment status is checked separately; unknown or conflicting status keeps capacity encumbered.
+6. Wallet verifies the signed package and pays before the invoice expires (at most 10 minutes, set in the Terms). Payment status is checked separately; unknown or conflicting status keeps capacity encumbered.
 7. Provider reports fiat delivery. The 30-minute Block 4 appeal timer starts only when the sequencer appends the signed status event.
 
-**Required failure handling:** Invoice creation, validation or delivery failure must produce a linked, public terminal release event under a defined deadline. A 60-second timeout alone cannot free capacity if payment may have occurred. Unpaid-invoice expiry and the previously agreed 14-day correction / 24-hour top-up-or-suspend remedy need explicit implementation and tests. Keep invoice, payment hash, refund script/salt, identity and fiat evidence private; publish only necessary commitments and state changes.
+**Required failure handling:** Invoice creation, validation or delivery failure must produce a linked, public terminal release event under a defined deadline. An invoice timeout alone cannot free capacity if payment may have occurred. Unpaid-invoice expiry and the previously agreed 14-day correction / 24-hour top-up-or-suspend remedy need explicit implementation and tests. Keep invoice, payment hash, refund script/salt, identity and fiat evidence private; publish only necessary commitments and state changes.
 
 **Gate:** Wallet and provider can complete or safely abort the full flow through the real API, with replay-safe records and no silent capacity release.
 
@@ -133,7 +133,7 @@ The short, current list of what is done and what is left is [`STATUS.md`](../STA
 
 ### Block 4 — Paid-order lifecycle and capacity release
 
-**Silent provider:** if no `FIAT_PAID` is recorded, the payer may appeal once 46 minutes have passed since the accepting pool block (60-second invoice lifetime plus the longest 45-minute delivery class). The sequencer applies one public bound because it cannot see the private offer. After such an appeal the provider can no longer report `FIAT_PAID` for that order.
+**Silent provider:** if no `FIAT_PAID` is recorded, the payer may appeal once 55 minutes have passed since the accepting pool block (longest 10-minute invoice lifetime plus the longest 45-minute delivery class). The sequencer applies one public bound because it cannot see the private offer. After such an appeal the provider can no longer report `FIAT_PAID` for that order.
 
 **Rule:** A provider-signed `FIAT_PAID` event begins the 30-minute window at sequencer append time, not at a provider-selected timestamp. If the payer appeal is appended on time, the order remains disputed and fully encumbered. Without an appeal, the sequencer must append the terminal release after the window. No database edit or elapsed local timer alone releases capacity.
 

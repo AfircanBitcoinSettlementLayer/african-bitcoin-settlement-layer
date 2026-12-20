@@ -1,7 +1,10 @@
 //! Draft Bitcoin Script construction for the Block 7 collateral policy.
 //!
-//! This module builds draft Taproot leaves for the Block 7 policy. It is not a
-//! complete C/E/F output descriptor and does not construct or sign a spend.
+//! This module builds draft Taproot leaves for the Block 7 policy. A pool has
+//! one state, the open pool C; its leaves are the provider (or backup key)
+//! with the key holders' threshold, and the provider alone after about six
+//! months. No leaf lets the key holders spend alone. It does not construct or
+//! sign a spend.
 
 use std::str::FromStr;
 
@@ -21,16 +24,11 @@ pub fn committee_threshold(key_holders: usize) -> Option<usize> {
     absl_engine::committee::CommitteeStage::for_key_holders(key_holders)
         .map(|stage| stage.rules().threshold)
 }
-pub const F1_CSV_DELAY_BLOCKS: u16 = 288;
 /// The open pool's door for the provider alone: about six months (182.5
 /// days of 144 blocks) after a note was made. If the key holders refuse to
 /// release a provider's notes, he waits this out. A working pool's notes are
 /// renewed well before it opens.
 pub const C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS: u16 = 26_280;
-pub const E3_PROVIDER_CSV_DELAY_BLOCKS: u16 = 5_184;
-pub const E4_BACKUP_CSV_DELAY_BLOCKS: u16 = 5_040;
-pub const F4_PROVIDER_CSV_DELAY_BLOCKS: u16 = 26_064;
-pub const F5_BACKUP_CSV_DELAY_BLOCKS: u16 = 25_920;
 pub const BLOCK7_POLICY_VERSION_V1: u16 = 1;
 
 /// Block 7 profile v1 is deliberately restricted to signet until the Script
@@ -120,15 +118,7 @@ pub fn validate_fixed_template_sighash(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum F1ScriptError {
-    WrongCommitteeSize,
-    InvalidXOnlyKey,
-    DuplicateCommitteeKey,
-    InvalidMiniscript,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CToEScriptError {
+pub enum ProviderCommitteeScriptError {
     WrongCommitteeSize,
     InvalidProviderKey,
     InvalidXOnlyKey,
@@ -192,41 +182,8 @@ fn encode_keys(keys: &[XOnlyPublicKey]) -> String {
         .join(",")
 }
 
-fn committee_csv_leaf(
-    committee_key_bytes: &[[u8; 32]],
-    delay_blocks: u16,
-) -> Result<ScriptBuf, F1ScriptError> {
-    let keys = canonical_committee_keys(committee_key_bytes).map_err(|error| match error {
-        CommitteeKeyError::WrongSize => F1ScriptError::WrongCommitteeSize,
-        CommitteeKeyError::InvalidKey => F1ScriptError::InvalidXOnlyKey,
-        CommitteeKeyError::DuplicateKey => F1ScriptError::DuplicateCommitteeKey,
-    })?;
-    let policy = format!(
-        "and_v(v:older({delay_blocks}),multi_a({},{}))",
-        staged_threshold(&keys),
-        encode_keys(&keys),
-    );
-    compile_tapscript_policy(&policy).map_err(|_| F1ScriptError::InvalidMiniscript)
-}
-
-/// Build the F1 Taproot script leaf: wait 288 blocks from F confirmation,
-/// then require six signatures from the fixed nine-key committee.
-///
-/// Key bytes are x-only secp256k1 public keys. The builder sorts the keys by
-/// their serialized 32-byte value before compiling so all implementations
-/// produce the same leaf for the same committee set.
-///
-/// This leaf enforces only the delay and signature threshold. It does not
-/// establish that a Block 6 decision is valid, that SAR checks passed, or that
-/// a payout has the correct amount. Those checks must guard the signer.
-pub fn build_f1_csv_6_of_9_leaf(
-    committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, F1ScriptError> {
-    committee_csv_leaf(committee_key_bytes, F1_CSV_DELAY_BLOCKS)
-}
-
-/// Build a provider-only relative-timelock leaf used for the named E/F
-/// recovery branches. The caller must select only a Rulebook-approved delay.
+/// Build a provider-only relative-timelock leaf. The only delay used is the
+/// open pool's six-month door.
 fn build_provider_csv_leaf(
     provider_key_bytes: [u8; 32],
     delay_blocks: u16,
@@ -240,52 +197,11 @@ fn build_provider_csv_leaf(
     compile_tapscript_policy(&policy).map_err(|_| ProviderCsvScriptError::InvalidMiniscript)
 }
 
-pub fn build_e3_provider_exit_leaf(
-    provider_key_bytes: [u8; 32],
-) -> Result<ScriptBuf, ProviderCsvScriptError> {
-    build_provider_csv_leaf(provider_key_bytes, E3_PROVIDER_CSV_DELAY_BLOCKS)
-}
-
-pub fn build_e4_backup_exit_leaf(
-    backup_key_bytes: [u8; 32],
-) -> Result<ScriptBuf, ProviderCsvScriptError> {
-    build_provider_csv_leaf(backup_key_bytes, E4_BACKUP_CSV_DELAY_BLOCKS)
-}
-
-pub fn build_f4_provider_recovery_leaf(
-    provider_key_bytes: [u8; 32],
-) -> Result<ScriptBuf, ProviderCsvScriptError> {
-    build_provider_csv_leaf(provider_key_bytes, F4_PROVIDER_CSV_DELAY_BLOCKS)
-}
-
-pub fn build_f5_backup_recovery_leaf(
-    backup_key_bytes: [u8; 32],
-) -> Result<ScriptBuf, ProviderCsvScriptError> {
-    build_provider_csv_leaf(backup_key_bytes, F5_BACKUP_CSV_DELAY_BLOCKS)
-}
-
 /// The open pool's six-month door for the provider alone.
 pub fn build_c_provider_recovery_leaf(
     provider_key_bytes: [u8; 32],
 ) -> Result<ScriptBuf, ProviderCsvScriptError> {
     build_provider_csv_leaf(provider_key_bytes, C_PROVIDER_RECOVERY_CSV_DELAY_BLOCKS)
-}
-
-/// Build a 6-of-9 committee authorization leaf without a timelock.
-pub fn build_committee_6_of_9_leaf(
-    committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, F1ScriptError> {
-    let keys = canonical_committee_keys(committee_key_bytes).map_err(|error| match error {
-        CommitteeKeyError::WrongSize => F1ScriptError::WrongCommitteeSize,
-        CommitteeKeyError::InvalidKey => F1ScriptError::InvalidXOnlyKey,
-        CommitteeKeyError::DuplicateKey => F1ScriptError::DuplicateCommitteeKey,
-    })?;
-    let policy = format!(
-        "multi_a({},{})",
-        staged_threshold(&keys),
-        encode_keys(&keys)
-    );
-    compile_tapscript_policy(&policy).map_err(|_| F1ScriptError::InvalidMiniscript)
 }
 
 /// Build a provider plus 6-of-9 committee authorization leaf for cooperative
@@ -294,34 +210,24 @@ pub fn build_committee_6_of_9_leaf(
 pub fn build_provider_committee_6_of_9_leaf(
     provider_key_bytes: [u8; 32],
     committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, CToEScriptError> {
-    build_provider_committee_leaf(provider_key_bytes, committee_key_bytes)
-}
-
-/// Build one Z_E authorization leaf using the selected provider key (P or Pb)
-/// plus the 6-of-9 committee threshold. This encodes signatures only; the
-/// fixed E-to-F transaction and trigger checks are outside Script.
-pub fn build_e_to_f_authorization_leaf(
-    provider_key_bytes: [u8; 32],
-    committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, CToEScriptError> {
+) -> Result<ScriptBuf, ProviderCommitteeScriptError> {
     build_provider_committee_leaf(provider_key_bytes, committee_key_bytes)
 }
 
 fn build_provider_committee_leaf(
     provider_key_bytes: [u8; 32],
     committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, CToEScriptError> {
+) -> Result<ScriptBuf, ProviderCommitteeScriptError> {
     let provider_key = XOnlyPublicKey::from_slice(&provider_key_bytes)
-        .map_err(|_| CToEScriptError::InvalidProviderKey)?;
+        .map_err(|_| ProviderCommitteeScriptError::InvalidProviderKey)?;
     let committee_keys =
         canonical_committee_keys(committee_key_bytes).map_err(|error| match error {
-            CommitteeKeyError::WrongSize => CToEScriptError::WrongCommitteeSize,
-            CommitteeKeyError::InvalidKey => CToEScriptError::InvalidXOnlyKey,
-            CommitteeKeyError::DuplicateKey => CToEScriptError::DuplicateCommitteeKey,
+            CommitteeKeyError::WrongSize => ProviderCommitteeScriptError::WrongCommitteeSize,
+            CommitteeKeyError::InvalidKey => ProviderCommitteeScriptError::InvalidXOnlyKey,
+            CommitteeKeyError::DuplicateKey => ProviderCommitteeScriptError::DuplicateCommitteeKey,
         })?;
     if committee_keys.contains(&provider_key) {
-        return Err(CToEScriptError::ProviderIsCommitteeMember);
+        return Err(ProviderCommitteeScriptError::ProviderIsCommitteeMember);
     }
 
     let policy = format!(
@@ -330,20 +236,5 @@ fn build_provider_committee_leaf(
         staged_threshold(&committee_keys),
         encode_keys(&committee_keys),
     );
-    compile_tapscript_policy(&policy).map_err(|_| CToEScriptError::InvalidMiniscript)
-}
-
-/// Build one authorization leaf for a C-to-E exit: the supplied provider key
-/// (P or Pb) and six of the nine committee keys must sign. Compile separate
-/// leaves for P and Pb when both exit keys are supported by the descriptor.
-///
-/// Critical boundary: this leaf only checks signatures. Tapscript does not
-/// constrain the transaction's outputs, so committee signers must independently
-/// verify that the exact transaction creates the approved E output before they
-/// sign. This leaf alone cannot force C to become E.
-pub fn build_c_to_e_authorization_leaf(
-    provider_key_bytes: [u8; 32],
-    committee_key_bytes: &[[u8; 32]],
-) -> Result<ScriptBuf, CToEScriptError> {
-    build_provider_committee_leaf(provider_key_bytes, committee_key_bytes)
+    compile_tapscript_policy(&policy).map_err(|_| ProviderCommitteeScriptError::InvalidMiniscript)
 }

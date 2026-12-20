@@ -9,8 +9,6 @@ use miniscript::bitcoin::{
     transaction::Version,
 };
 
-use crate::bitcoin_script::F1_CSV_DELAY_BLOCKS;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaimantPayoutV1 {
     /// Stable order identifier used for deterministic output ordering.
@@ -43,19 +41,6 @@ pub enum FixedPayoutError {
     InsufficientSuccessorValue,
     ZeroFee,
     InvalidRequest,
-}
-
-/// Build an F1 fixed-shape payout transaction. It has one F input, uses the
-/// 288-block block-based CSV sequence, pays every listed principal exactly,
-/// and places the successor collateral output last. The supplied fee is
-/// subtracted only from that successor output.
-pub fn build_f1_payout_transaction_v1(
-    request: &FixedPayoutRequestV1,
-) -> Result<Transaction, FixedPayoutError> {
-    build_fixed_payout(
-        request,
-        Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
-    )
 }
 
 /// Build a P1 refund transaction: the committee-only spend of active
@@ -144,29 +129,6 @@ fn build_fixed_payout(
         }],
         output: outputs,
     })
-}
-
-/// Recheck a fixed payout's accounting without relying on builder output.
-/// Returns the actual fee (input value minus all outputs) on success.
-pub fn check_f1_payout_transaction_v1(
-    transaction: &Transaction,
-    source_outpoint: OutPoint,
-    source_value_sats: u64,
-    expected_claims: &[ClaimantPayoutV1],
-    expected_successor_script_pubkey: &ScriptBuf,
-    expected_fee_sats: u64,
-    minimum_output_sats: u64,
-) -> Result<u64, FixedPayoutError> {
-    check_fixed_payout(
-        transaction,
-        source_outpoint,
-        source_value_sats,
-        expected_claims,
-        expected_successor_script_pubkey,
-        expected_fee_sats,
-        minimum_output_sats,
-        Sequence::from_consensus(u32::from(F1_CSV_DELAY_BLOCKS)),
-    )
 }
 
 /// Recheck a P1 refund transaction without trusting its builder: one C input,

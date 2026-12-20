@@ -35,7 +35,9 @@ pub struct PayerRegistrationV1 {
     /// x-only key of the authority that admits payers. In the prototype this
     /// is the shared sequencer key; the governing rule is still open.
     pub registrar_key: [u8; 32],
-    /// Salted commitment to the payer's private identity dossier.
+    /// Salted commitment to the payer's private identity dossier. The
+    /// registrar gives every key of one business the same commitment: the
+    /// per-payer limit is counted per commitment, not per key.
     pub identity_commitment: [u8; 32],
     /// Provider identity this payer belongs to, or all zero for none. A
     /// provider that buys from another provider registers a payer key and

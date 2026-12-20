@@ -115,7 +115,12 @@ struct CollateralPoolFile {
     pool_id: String,
     provider_key: String,
     collateral_policy_hash: String,
-    nums_tweaks: [String; 3],
+    /// The pool's public NUMS tweak. Older files list three (for the removed
+    /// exit states); then the first is the pool's.
+    #[serde(default)]
+    nums_tweak: Option<String>,
+    #[serde(default)]
+    nums_tweaks: Option<Vec<String>>,
     state: String,
     minimum_confirmations: u32,
     key_profile: KeyProfileFile,
@@ -434,8 +439,8 @@ fn append_pool_to_file(path: &std::path::Path, entry: &serde_json::Value) -> Res
 fn parse_pool_request(
     file: CollateralPoolFile,
 ) -> Result<PoolCollateralRequest, Box<dyn std::error::Error>> {
-    if file.state != "C" && file.state != "E" && file.state != "F" {
-        return Err("collateral pool state must be C, E, or F".into());
+    if file.state != "C" {
+        return Err("collateral pool state must be C".into());
     }
     let provider_key = decode_config_fixed::<32>(&file.provider_key)?;
     let profile = Block7KeyProfileV1 {
@@ -466,18 +471,18 @@ fn parse_pool_request(
         provider_key,
         collateral_policy_hash: decode_config_fixed::<32>(&file.collateral_policy_hash)?,
         key_profile: profile,
-        nums_tweaks: file
-            .nums_tweaks
-            .iter()
-            .map(|value| decode_config_fixed::<32>(value))
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .map_err(|_| "expected three NUMS tweaks")?,
-        state: match file.state.as_str() {
-            "C" => CollateralState::C,
-            "E" => CollateralState::E,
-            _ => CollateralState::F,
-        },
+        nums_tweak: decode_config_fixed::<32>(
+            file.nums_tweak
+                .as_deref()
+                .or_else(|| {
+                    file.nums_tweaks
+                        .as_ref()
+                        .and_then(|list| list.first())
+                        .map(String::as_str)
+                })
+                .ok_or("the pool entry has no nums_tweak")?,
+        )?,
+        state: CollateralState::C,
         outpoints,
         minimum_confirmations: file.minimum_confirmations,
     };
@@ -1110,6 +1115,7 @@ async fn revalidation_worker(
     signing_key: Arc<SecretKey>,
 ) {
     let mut requests = with_recorded_successors(&store, requests);
+    let mut reminded: std::collections::HashMap<[u8; 32], u64> = std::collections::HashMap::new();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1251,6 +1257,7 @@ async fn revalidation_worker(
                 eprintln!("top-up tick task failed");
             }
         }
+        remind_renewals(&store, &requests, &mut reminded, unix_time());
         if let Ok(mut known) = watched.lock() {
             known.clone_from(&requests);
         }
@@ -1763,6 +1770,11 @@ fn top_up_json(top_up: &absl_adapters::sequencer::TopUpSigning) -> serde_json::V
             })
             .collect::<Vec<_>>(),
         "provider_witnesses_held": top_up.witnesses_held,
+        "prevouts": top_up
+            .prevouts
+            .iter()
+            .map(|(value, script)| json!({"value_sats": value, "script_pubkey_hex": encode_hex(script)}))
+            .collect::<Vec<_>>(),
         "opened_at": top_up.opened_at,
         "sign_by": top_up.deadline,
         "signed_transaction_hex": top_up.signed_transaction.as_deref().map(encode_hex),
@@ -1873,6 +1885,73 @@ fn renewal_json(ages: Option<&NoteAges>, renewal: Option<&NoteRenewal>) -> serde
             "broadcast_at": renewal.broadcast_at,
         })),
     })
+}
+
+/// The renewal reminder for a pool held as notes: whether its notes are due,
+/// past the point where they back new orders, and when the provider's door
+/// would open. Null for a pool not held as notes.
+fn notes_reminder_json(store: &SqliteSequencerStore, pool_id: [u8; 32]) -> serde_json::Value {
+    let Ok(Some(ages)) = store.note_ages(pool_id) else {
+        return serde_json::Value::Null;
+    };
+    let past = |height: Option<u32>| matches!((ages.tip_height, height), (Some(tip), Some(at)) if tip >= at);
+    json!({
+        "tip_height": ages.tip_height,
+        "renewal_due": ages.due(),
+        "renew_from_height": ages.renew_from_height(),
+        "stop_backing_orders": past(ages.no_orders_from_height()),
+        "no_orders_from_height": ages.no_orders_from_height(),
+        "door_opens_height": ages.door_opens_height(),
+        "renewal_open": store.note_renewal(pool_id).ok().flatten().is_some(),
+    })
+}
+
+/// The daemon's renewal reminder: once a day per pool whose notes are due,
+/// a line in its log saying what to do and by when.
+fn remind_renewals(
+    store: &SqliteSequencerStore,
+    requests: &[PoolCollateralRequest],
+    reminded: &mut std::collections::HashMap<[u8; 32], u64>,
+    now: u64,
+) {
+    for request in requests {
+        let Ok(head) = store.collateral_pool(request.pool_id) else {
+            continue;
+        };
+        if head != request.pool_id {
+            continue;
+        }
+        let Ok(Some(ages)) = store.note_ages(head) else {
+            continue;
+        };
+        if !ages.due() || store.note_renewal(head).ok().flatten().is_some() {
+            continue;
+        }
+        if reminded
+            .get(&head)
+            .is_some_and(|last| now < last + 24 * 60 * 60)
+        {
+            continue;
+        }
+        reminded.insert(head, now);
+        let stops = ages
+            .no_orders_from_height()
+            .map_or_else(String::new, |height| height.to_string());
+        let past = matches!(
+            (ages.tip_height, ages.no_orders_from_height()),
+            (Some(tip), Some(at)) if tip >= at
+        );
+        eprintln!(
+            "RENEWAL DUE pool {}: its oldest notes are about four months old. {} Renew with `abslctl renew` or POST /v1/pools/{}/renewal.",
+            encode_hex(&head),
+            if past {
+                "They are past five months and no longer back new orders.".to_owned()
+            } else {
+                format!("Renew before block {stops}, or those notes stop backing new orders.")
+            },
+            encode_hex(&head)
+        );
+    }
 }
 
 /// Public: how old the pool's notes are, when they are due for renewal,
@@ -2167,7 +2246,7 @@ async fn request_top_up(
             .validate()
             .ok()
             .and_then(|profile| {
-                build_block7_state_descriptors_v1(&profile, request.nums_tweaks).ok()
+                build_block7_state_descriptors_v1(&profile, request.nums_tweak).ok()
             })
             .and_then(|descriptors| {
                 top_up_vbytes(
@@ -3232,6 +3311,7 @@ async fn pool_status(
         "below_stage_size": status.below_stage_size,
         "below_floor": status.below_floor,
         "successor_pool_id": status.successor_pool_id.as_ref().map(|id| encode_hex(id)),
+        "notes": notes_reminder_json(&state.store, pool),
         "committee": status.committee_stage.map(|stage| {
             let rules = stage.rules();
             json!({

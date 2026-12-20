@@ -409,7 +409,8 @@ fn admit_payer(
             chain_genesis_hash,
             payer_key: key(payer_secret),
             registrar_key: key(sequencer_secret),
-            identity_commitment: [0x1d; 32],
+            // One business per key in these tests.
+            identity_commitment: key(payer_secret),
             affiliated_provider_key: [0; 32],
             registered_at: 1,
             valid_until: 86_401,
@@ -533,12 +534,23 @@ fn payer_registration(
     registered_at: u64,
     valid_until: u64,
 ) -> SignedPayerRegistrationV1 {
+    payer_registration_for(payer, registrar, registered_at, valid_until, None)
+}
+
+/// A payer registration under the business `identity` (its own key if none).
+fn payer_registration_for(
+    payer: u8,
+    registrar: u8,
+    registered_at: u64,
+    valid_until: u64,
+    identity: Option<[u8; 32]>,
+) -> SignedPayerRegistrationV1 {
     SignedPayerRegistrationV1::sign(
         PayerRegistrationV1 {
             chain_genesis_hash: [1; 32],
             payer_key: xonly(&secret(payer)),
             registrar_key: xonly(&secret(registrar)),
-            identity_commitment: [0x1d; 32],
+            identity_commitment: identity.unwrap_or_else(|| xonly(&secret(payer))),
             affiliated_provider_key: [0; 32],
             registered_at,
             valid_until,
@@ -688,7 +700,7 @@ fn a_payer_registered_for_another_chain_is_not_admitted_here() {
             chain_genesis_hash: [7; 32],
             payer_key: xonly(&secret(30)),
             registrar_key: xonly(&secret(21)),
-            identity_commitment: [0x1d; 32],
+            identity_commitment: xonly(&secret(30)),
             affiliated_provider_key: [0; 32],
             registered_at: 1,
             valid_until: 86_401,
@@ -766,7 +778,7 @@ fn payer_can_appeal_when_the_provider_never_reports_fiat_paid() {
     let appeal = action(PoolOrderActionKind::Appeal, 22);
 
     // The block committed at 120. The path opens 60 s + 45 min later.
-    let opens_at = 120 + 60 + 45 * 60;
+    let opens_at = 120 + 600 + 45 * 60;
     assert!(matches!(
         store.append_order_action(&appeal, opens_at - 1, &secret(21)),
         Err(SequencerStoreError::InvalidLifecycleAction)
@@ -875,7 +887,7 @@ fn a_fiat_paid_report_closes_the_silent_provider_path() {
     assert!(matches!(
         store.append_order_action(
             &action(PoolOrderActionKind::Appeal, 22),
-            120 + 60 + 45 * 60,
+            120 + 600 + 45 * 60,
             &secret(21)
         ),
         Err(SequencerStoreError::InvalidLifecycleAction)
@@ -1358,6 +1370,44 @@ fn payer_block(
 }
 
 #[test]
+fn one_business_with_several_keys_has_one_limit() {
+    // Net base 10,000 sats: a business may have 2,500 queued and open, however
+    // many keys it uses. The registrar gives all its keys one identity.
+    let (store, pool_id) = setup();
+    for payer in [40, 41] {
+        store
+            .register_payer(
+                &payer_registration_for(payer, 21, 1, 86_401, Some([0x42; 32])),
+                105,
+            )
+            .unwrap();
+    }
+    store
+        .submit_intent(&intent_at(pool_id, 40, 161, 2_000, 100), 110)
+        .unwrap();
+    // The second key of the same business gets only what is left.
+    assert!(matches!(
+        store.submit_intent(&intent_at(pool_id, 41, 162, 501, 100), 110),
+        Err(SequencerStoreError::PayerExposureLimit)
+    ));
+    store
+        .submit_intent(&intent_at(pool_id, 41, 163, 500, 100), 110)
+        .unwrap();
+    // Another business still has its own limit.
+    store
+        .submit_intent(&intent_at(pool_id, 22, 164, 2_500, 100), 110)
+        .unwrap();
+    // A key cannot be moved to another business by renewing it.
+    assert!(matches!(
+        store.register_payer(
+            &payer_registration_for(41, 21, 2, 86_402, Some([0x43; 32])),
+            106,
+        ),
+        Err(SequencerStoreError::InvalidPayerRegistration)
+    ));
+}
+
+#[test]
 fn one_payer_cannot_hold_more_than_a_quarter_of_the_net_base() {
     // Net base 10,000 sats, so each payer may have 2,500 queued and open.
     let (store, pool_id) = setup();
@@ -1373,7 +1423,7 @@ fn one_payer_cannot_hold_more_than_a_quarter_of_the_net_base() {
     ));
     // An exact retry of an order already queued is not a new order.
     assert_eq!(store.submit_intent(&first, 111).unwrap(), receipt);
-    // The limit is per payer: another payer still has its own 2,500.
+    // The limit is per business: another payer still has its own 2,500.
     store
         .submit_intent(&intent_at(pool_id, 23, 154, 2_500, 100), 110)
         .unwrap();

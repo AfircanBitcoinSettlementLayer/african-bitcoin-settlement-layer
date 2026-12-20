@@ -52,7 +52,7 @@ impl fmt::Display for ProtocolError {
             Self::ZeroAmount => "sats_amount must be greater than zero",
             Self::ZeroIdentifier => "a required identifier or commitment is all zero",
             Self::InvalidInvoiceWindow => {
-                "invoice expiry must be after creation and within 60 seconds"
+                "invoice expiry must be after creation and within 10 minutes"
             }
             Self::InvalidProviderKeyEpoch => "provider_key_epoch must be greater than zero",
             Self::InvalidXOnlyPublicKey => "log_key_ref is not a valid x-only secp256k1 public key",

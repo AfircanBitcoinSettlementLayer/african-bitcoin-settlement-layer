@@ -8,10 +8,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::bitcoin_script::Block7KeyProfileV1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The state of a pool's collateral. There is one: the open pool C. The old
+/// exit states E and F were removed on 20 December 2026.
 pub enum CollateralState {
     C,
-    E,
-    F,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,10 +20,10 @@ pub struct PoolCollateralRequest {
     pub pool_id: [u8; 32],
     pub provider_key: [u8; 32],
     pub collateral_policy_hash: [u8; 32],
-    /// Key profile and public NUMS tweaks used to reconstruct the approved
-    /// Signet C/E/F descriptors rather than trusting a caller-supplied script.
+    /// Key profile and public NUMS tweak used to rebuild the pool's Signet
+    /// descriptor rather than trusting a caller-supplied script.
     pub key_profile: Block7KeyProfileV1,
-    pub nums_tweaks: [[u8; 32]; 3],
+    pub nums_tweak: [u8; 32],
     pub state: CollateralState,
     pub outpoints: Vec<PoolOutPointV1>,
     pub minimum_confirmations: u32,

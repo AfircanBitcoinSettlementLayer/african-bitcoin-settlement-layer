@@ -11,7 +11,7 @@ Block 2 describes how a payer goes from asking for a trade to paying the provide
 1. A registered payer chooses a provider and pool, then sends ABSL a signed intent for an exact number of sats. An intent from a key with no current payer registration is refused. It includes a short validity window and a commitment to an on-chain refund destination.
 2. The request waits in the ledger queue. At this point it is pending and not insured.
 3. Block 3 checks the request against the pool’s verified collateral and already-committed orders. The ledger accepts the whole request or rejects it; it must not partially reserve an order.
-4. Only after acceptance does the provider create a fresh Lightning invoice, intended to remain payable for 60 seconds.
+4. Only after acceptance does the provider create a fresh Lightning invoice, payable for at most 10 minutes, as set in the signed Terms.
 5. The provider sends the invoice and private terms to ABSL through a protected service channel. ABSL should independently decode the BOLT11 invoice and compare its amount, payee, payment hash, expiry and order linkage with the accepted intent and terms.
 6. ABSL privately delivers the validated package to the payer. The payer verifies the signatures and bindings.
 7. The provider signs a fiat offer for this exact order: local amount, currency, rail, delivery window and a hidden commitment to the recipient. The payer checks it against what it asked for and countersigns. A payer that wants ABSL protection does not pay an invoice that has no accepted offer.
@@ -28,7 +28,7 @@ The wallet’s refund destination is for an on-chain refund. It is supplied befo
 
 ## Example
 
-The wallet requests a 20,000-sat trade. The ledger accepts and records that exact amount first. The provider then creates a 20,000-sat invoice valid for 60 seconds and sends it to ABSL. ABSL checks that the invoice is for the same provider and accepted order before delivering it privately. If the invoice is invalid, expired, or cannot be safely delivered, the flow must stop and record a linked terminal outcome. A timeout alone must not release capacity if payment could already have happened.
+The wallet requests a 20,000-sat trade. The ledger accepts and records that exact amount first. The provider then creates a 20,000-sat invoice valid for up to 10 minutes and sends it to ABSL. ABSL checks that the invoice is for the same provider and accepted order before delivering it privately. If the invoice is invalid, expired, or cannot be safely delivered, the flow must stop and record a linked terminal outcome. A timeout alone must not release capacity if payment could already have happened.
 
 ## What exists today
 
@@ -40,7 +40,7 @@ The older provider-local `/v1/orders` route, which created an invoice before any
 
 ## What remains open
 
-The registry that names each payment rail is not published, and the rule for when the delivery window starts is not adopted. The relay has no transport security or rate limits, and the provider service does not drive it by itself yet. Independent BOLT11 decoding, a real Lightning backend, 60-second deadline handling, and safe cancellation/expiry need end-to-end implementation. Unpaid quotes must not reserve capacity forever, but a timeout must not free capacity if a payment may have succeeded. The working correction rule gives a payer with valid preimage evidence 14 days to challenge a mistaken expiry; if that restores an exposure beyond the pool’s capacity, the provider has 24 hours to top up or be suspended. The current code and public/private delivery flow do not yet implement this remedy. Wallet and provider applications must be connected to the shared ledger flow.
+The registry that names each payment rail is not published, and the rule for when the delivery window starts is not adopted. The relay has no transport security or rate limits, and the provider service does not drive it by itself yet. Independent BOLT11 decoding, a real Lightning backend, invoice deadline handling, and safe cancellation/expiry need end-to-end implementation. Unpaid quotes must not reserve capacity forever, but a timeout must not free capacity if a payment may have succeeded. The working correction rule gives a payer with valid preimage evidence 14 days to challenge a mistaken expiry; if that restores an exposure beyond the pool’s capacity, the provider has 24 hours to top up or be suspended. The current code and public/private delivery flow do not yet implement this remedy. Wallet and provider applications must be connected to the shared ledger flow.
 
 ## Boundary
 

@@ -181,6 +181,18 @@ complete it; the provider's does. Both nodes accept it, and after six
 confirmations the daemon records that the provider has left. The run has
 twenty-one steps.
 
+## Provider commands in the run (20 December 2026)
+
+The run builds the pool's entry file with `abslctl pool-entry` from the
+provider's keys and the funding transaction, and checks it is the same entry
+the run builds by hand. The top-up uses `abslctl top-up` (the provider opens
+it and signs for the pool's note), `abslctl sign-top-up` for each key holder
+and `abslctl top-up-finish` for the wallet's signature. Before the renewal,
+`abslctl notes` shows that nothing is due yet. The renewal uses `abslctl
+renew` and `abslctl sign-renewal`. Each signing command rebuilds the pool's
+script from the entry file and recomputes what it signs. Invoices in the run
+last 10 minutes.
+
 ## The same run at stage two
 
 ```

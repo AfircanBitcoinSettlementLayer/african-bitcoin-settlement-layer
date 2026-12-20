@@ -1,6 +1,6 @@
 # ABSL status: what is done and what is left
 
-**Last updated:** 18 December 2026.
+**Last updated:** 20 December 2026.
 
 This page is the short answer. It is updated whenever a piece is finished. Where an older page in this repository says something different, this page is the newer one.
 
@@ -24,7 +24,7 @@ Neither means safe for real money.
 | Staged committees | Stage 1: four providers, three key holders, two sign, pool of exactly 1,000,000 sats. Stage 2: six providers, five key holders, four sign, pool of exactly 2,000,000 sats. Stage 3: ten providers, nine key holders, six sign. | Stages 1 and 2 on Signet; stage 3 in tests |
 | Judging | Stage 1: the key holders judge. Stage 2: three registered payers are drawn by lot from a block mined after the appeal, and two decide. A refund is always the full amount; there is no partial refund. | Signet |
 | Public judge lists | Who can be drawn is fixed and published before the draw block exists, and anyone can repeat the draw. | Signet |
-| The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. | Signet, stage 1 (18 December 2026) |
+| The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. The old exit states E and F, which had such a path, are removed from the code. | Signet, stage 1 (18 December 2026) |
 | Notes | A pool is held as twenty equal notes. Each order gets its own, with room for its refund's fee at 100 sat/vB; an order the free notes cannot cover waits. | Signet, stage 1 (18 December 2026); notes running out in tests |
 | Refunds signed in advance | Before the payer is shown an invoice, the provider signs the order's refund at 2, 15 and 100 sat/vB, to the address the payer committed to. The key holders can only complete one of those: the exact amount, to that payer, from that order's notes. | Signet, stage 1 (18 December 2026) |
 | Refunds | A decided refund waits a 144-block round, then the cheapest refund signed in advance that covers the fee rate goes out; the key holders complete it, the daemon broadcasts it and closes the order after six confirmations. Refunds of one pool are paid one after another. | Signet, stage 1 (18 December 2026); several refunds in a row in tests |
@@ -42,8 +42,11 @@ Neither means safe for real money.
 | A provider leaving | The provider asks to leave; the pool takes no new orders; payers have 3 weeks to appeal; then, with nothing open, the provider and the key holders sign all its notes back to it in one transaction. | Signet, stage 1 (18 December 2026) |
 | The 6-month door | If the key holders refuse the release, the provider (or its backup key) can take each note alone about 6 months (26,280 blocks) after it was made. The key holders have no such path. | Tests |
 | Renewing notes | The provider and the key holders sign one transaction that makes every free note again at the pool's script, so its six months start over; the fee comes from one note. Notes held by an open order wait for the next renewal. Notes are due about every 4 months, and a note about 5 months old is not given to new orders. | Signet, stage 1 (18 December 2026) |
+| Renewal reminder | Pool status shows when the notes are due (about 4 months), when they stop backing orders (about 5) and when the provider's door opens (about 6). The daemon logs a daily reminder for each pool that is due, and `abslctl notes` exits 2 or 3 so a scheduled job can alert the provider. | Signet, stage 1 (20 December 2026) |
+| Provider commands | `abslctl pool-entry` builds a pool's entry file from the provider's keys and its funding transaction. `abslctl renew` and `sign-renewal` renew notes; `abslctl top-up`, `top-up-finish` and `sign-top-up` top a pool up. Each command rebuilds the pool's script from the entry file, checks the transaction and recomputes what it signs, so it never signs what the service merely hands over. | Signet, stage 1 (20 December 2026) |
+| Invoice lifetime | An invoice may stay payable for up to 10 minutes, as the provider sets it in the signed Terms. A payer may appeal a silent provider 55 minutes after the order was accepted. | Signet, stage 1 (20 December 2026) |
 | Locked keys | Every key a program uses is kept in a file locked with a passphrase (`ABSL-KEY/1`, Argon2id and XChaCha20-Poly1305); a key in the clear is refused outside tests. `abslctl key new`, `lock`, `show`. | Signet, stage 1 (18 December 2026) |
-| Payer rules | Payer registration, a limit per payer, and a provider's own block list. | Tests |
+| Payer rules | Payer registration, a limit per business (all of a business's keys share one quarter of the pool), and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
 
 How to repeat the Signet runs: [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md).
@@ -56,7 +59,6 @@ In the order they are planned.
 
 Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_2026-12-16.md):
 
-- **Removing the old exit states E and F** from the code. Pools no longer move into them; leaving is the release above.
 - **Splitting keys** into shares held by different people: an option for later, not required.
 
 ### Next
@@ -73,7 +75,6 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 - **Fees:** a refund or top-up that is stuck with too low a fee cannot be bumped yet.
 - **Chain reorganisations** are handled only by pausing or halting a pool.
 - **Moving a pool to a bigger stage,** and a provider changing its key holders, are not built as full flows.
-- **Commands:** there is no `abslctl` command yet for a top-up or for building a pool's entry file.
 
 ### Not started
 

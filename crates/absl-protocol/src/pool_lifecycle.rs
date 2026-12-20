@@ -17,11 +17,12 @@ pub const PAID_APPEAL_WINDOW_SECONDS: u64 = 30 * 60;
 /// How long after the accepting pool block a payer must wait before it may
 /// appeal an order on which the provider has reported nothing. The sequencer
 /// cannot see the private fiat offer, so it uses one public upper bound for
-/// every order: the 60-second invoice lifetime plus the longest delivery
-/// class (45 minutes). A fast-class order therefore waits longer than its own
+/// every order: the longest invoice lifetime (10 minutes) plus the longest
+/// delivery class (45 minutes). A fast-class order therefore waits longer than its own
 /// deadline before this path opens; that is the price of keeping the offer
 /// private.
-pub const SILENT_PROVIDER_APPEAL_DELAY_SECONDS: u64 = 60 + 45 * 60;
+pub const SILENT_PROVIDER_APPEAL_DELAY_SECONDS: u64 =
+    crate::terms::MAX_INVOICE_LIFETIME_SECONDS + 45 * 60;
 
 /// Earliest sequencer time at which a payer may appeal an order whose
 /// provider never reported `FIAT_PAID`.

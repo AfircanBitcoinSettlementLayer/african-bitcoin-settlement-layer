@@ -109,7 +109,7 @@ A group could still bring a friendly payer, open a real order, pay it, and rule 
 
 - **Leaving (decided 18 December 2026).** A provider who wants to leave asks the service. From that moment the pool takes no new orders. Payers then have **3 weeks** to appeal anything not yet settled, including an order whose payment has not yet been written into the record. After the 3 weeks, and once nothing is open (no paid or appealed order, no delivered order still unsettled, no unpaid refund, no top-up waiting), the provider and the key holders sign all his notes back to him in one transaction.
 - **The 6-month door (decided).** If the key holders refuse to sign the release, the provider (or his backup key) can take each note alone about 6 months after it was made (26,280 blocks, a relative timelock). The key holders have no such door. Notes of a pool that is still running are to be renewed about every 4 months, so the door never opens on a live pool.
-- **The exit states E and F are retired.** Pools no longer move into the E and F states, which still carry a path the key holders sign alone. Leaving is the release above, straight from the notes. The E and F descriptors remain in the code only until they are removed.
+- **The exit states E and F are retired.** Pools no longer move into the E and F states, which still carry a path the key holders sign alone. Leaving is the release above, straight from the notes. The E and F descriptors were removed from the code on 20 December 2026: the pool has one state, C.
 - **Locked keys (decided).** Every key a program uses (the sequencer's, each key holder's) is kept in a file locked with a passphrase, never in the clear: Argon2id then XChaCha20-Poly1305 (`ABSL-KEY/1`). The program is given the file and the passphrase; a key in the clear is refused outside tests. Everyone keeps an offline copy of the file and the passphrase. Splitting a key into shares held by different people is an option for later, not required, because pieces can be lost.
 - **Built 2026-12-18.** The pool's script has a fourth path for the 6-month door. The service has the exit: `POST /v1/pools/{id}/exit` (no new orders, the 3-week window starts), `.../exit/release` and `.../exit/signatures`; the daemon broadcasts the signed release. Keys are loaded from locked files, and `abslctl key new | lock | show` makes and checks them.
 
@@ -118,5 +118,4 @@ A group could still bring a friendly payer, open a real order, pay it, and rule 
 ### Still open
 
 - **Reminding the provider** when notes are due: today he reads it from `GET /v1/pools/{id}/renewal`.
-- **Removing the E and F descriptors** from the code.
 - **A provider that refuses to complete a refund** it signed cannot block it; a provider whose software stops signing new refunds simply takes no new orders. Both should be checked when it is built.

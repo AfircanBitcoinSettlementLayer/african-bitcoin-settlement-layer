@@ -11,8 +11,11 @@ use crate::errors::ProtocolError;
 
 /// Fixed ASCII tag. Its bytes are included in the canonical record.
 pub const TERMS_V2_TAG: &[u8; 12] = b"ABSL-TERMS/2";
-/// The invoice may not remain payable for more than this period after creation.
-pub const MAX_INVOICE_LIFETIME_SECONDS: u64 = 60;
+/// The invoice may not remain payable for more than this period after
+/// creation: ten minutes, so a payer on a slow or congested network can
+/// still pay. The provider sets the exact lifetime in the signed Terms, and
+/// both sides agree to it before payment.
+pub const MAX_INVOICE_LIFETIME_SECONDS: u64 = 600;
 /// Exact fixed-width canonical record size.
 pub const TERMS_V2_LEN: usize = 337;
 const DIGEST_DOMAIN: &[u8] = b"ABSL/TERMS/2/digest\0";

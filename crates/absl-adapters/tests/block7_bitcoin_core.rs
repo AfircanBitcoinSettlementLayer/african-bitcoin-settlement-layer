@@ -73,11 +73,9 @@ fn profile() -> Block7KeyProfileV1 {
     }
 }
 
-fn tweaks() -> [[u8; 32]; 3] {
-    let mut result = [[0; 32]; 3];
-    result[0][31] = 1;
-    result[1][31] = 2;
-    result[2][31] = 3;
+fn tweak() -> [u8; 32] {
+    let mut result = [0; 32];
+    result[31] = 1;
     result
 }
 
@@ -91,14 +89,14 @@ fn test_outpoint() -> PoolOutPointV1 {
 fn request() -> PoolCollateralRequest {
     let profile = profile();
     let validated = profile.clone().validate().unwrap();
-    let descriptors = build_block7_state_descriptors_v1(&validated, tweaks()).unwrap();
+    let descriptors = build_block7_state_descriptors_v1(&validated, tweak()).unwrap();
     PoolCollateralRequest {
         chain_genesis_hash: [7; 32],
         pool_id: [8; 32],
         provider_key: profile.provider_key,
         collateral_policy_hash: descriptors.c.descriptor_hash,
         key_profile: profile,
-        nums_tweaks: tweaks(),
+        nums_tweak: tweak(),
         state: CollateralState::C,
         outpoints: vec![test_outpoint()],
         minimum_confirmations: 6,
@@ -107,11 +105,9 @@ fn request() -> PoolCollateralRequest {
 
 fn mock_core(request: &PoolCollateralRequest) -> MockCore {
     let validated = request.key_profile.clone().validate().unwrap();
-    let descriptors = build_block7_state_descriptors_v1(&validated, request.nums_tweaks).unwrap();
+    let descriptors = build_block7_state_descriptors_v1(&validated, request.nums_tweak).unwrap();
     let script_pubkey = match request.state {
         CollateralState::C => decode_hex(&descriptors.c.script_pubkey_hex),
-        CollateralState::E => decode_hex(&descriptors.e.script_pubkey_hex),
-        CollateralState::F => decode_hex(&descriptors.f.script_pubkey_hex),
     };
     MockCore {
         genesis_hash: request.chain_genesis_hash,
@@ -230,11 +226,11 @@ impl BitcoinCoreRpc for SpendingCore {
 }
 
 #[test]
-fn confirmed_spend_is_reported_with_matching_cef_successor_candidate() {
+fn confirmed_spend_is_reported_with_its_successor_at_the_pool_script() {
     let request = request();
     let descriptors = build_block7_state_descriptors_v1(
         &request.key_profile.clone().validate().unwrap(),
-        request.nums_tweaks,
+        request.nums_tweak,
     )
     .unwrap();
     let transaction = Transaction {
@@ -251,7 +247,7 @@ fn confirmed_spend_is_reported_with_matching_cef_successor_candidate() {
         }],
         output: vec![TxOut {
             value: Amount::from_sat(1_999_000),
-            script_pubkey: ScriptBuf::from_bytes(decode_hex(&descriptors.e.script_pubkey_hex)),
+            script_pubkey: ScriptBuf::from_bytes(decode_hex(&descriptors.c.script_pubkey_hex)),
         }],
     };
     let raw_transaction = consensus::serialize(&transaction);
@@ -286,7 +282,7 @@ fn confirmed_spend_is_reported_with_matching_cef_successor_candidate() {
     assert_eq!(observations[0].successor_candidates.len(), 1);
     assert_eq!(
         observations[0].successor_candidates[0].state,
-        CollateralState::E
+        CollateralState::C
     );
     assert_eq!(
         observations[0].successor_candidates[0].value_sats,
@@ -344,15 +340,11 @@ fn both_signet_nodes_must_agree_before_collateral_is_reserved() {
 }
 
 #[test]
-fn verifier_rebuilds_each_state_descriptor_before_accepting_its_utxos() {
+fn verifier_rebuilds_the_pool_descriptor_before_accepting_its_utxos() {
     let mut request = request();
     let validated = request.key_profile.clone().validate().unwrap();
-    let descriptors = build_block7_state_descriptors_v1(&validated, request.nums_tweaks).unwrap();
-    for (state, descriptor_hash) in [
-        (CollateralState::C, descriptors.c.descriptor_hash),
-        (CollateralState::E, descriptors.e.descriptor_hash),
-        (CollateralState::F, descriptors.f.descriptor_hash),
-    ] {
+    let descriptors = build_block7_state_descriptors_v1(&validated, request.nums_tweak).unwrap();
+    for (state, descriptor_hash) in [(CollateralState::C, descriptors.c.descriptor_hash)] {
         request.state = state;
         request.collateral_policy_hash = descriptor_hash;
         let core = mock_core(&request);
@@ -945,12 +937,10 @@ fn staged(
         ..profile()
     };
     let validated = profile.clone().validate().unwrap();
-    let descriptors = build_block7_state_descriptors_v1(&validated, tweaks()).unwrap();
+    let descriptors = build_block7_state_descriptors_v1(&validated, tweak()).unwrap();
     let request = PoolCollateralRequest {
         collateral_policy_hash: match state {
             CollateralState::C => descriptors.c.descriptor_hash,
-            CollateralState::E => descriptors.e.descriptor_hash,
-            CollateralState::F => descriptors.f.descriptor_hash,
         },
         key_profile: profile,
         state,
@@ -1000,9 +990,6 @@ fn an_active_pool_must_hold_what_its_committee_stage_allows() {
         verify_staged(9, CollateralState::C, 500_000_000),
         Ok(500_000_000)
     );
-    // A pool that is exiting or frozen is winding down and is not held to it.
-    assert_eq!(verify_staged(3, CollateralState::E, 400_000), Ok(400_000));
-    assert_eq!(verify_staged(9, CollateralState::F, 400_000), Ok(400_000));
 }
 
 #[test]

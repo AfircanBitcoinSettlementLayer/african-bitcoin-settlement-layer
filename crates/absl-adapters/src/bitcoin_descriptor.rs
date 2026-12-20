@@ -16,11 +16,9 @@ use miniscript::{Miniscript, Tap};
 use sha2::{Digest, Sha256};
 
 use crate::bitcoin_script::{
-    BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1, Block7ProfileError, CToEScriptError,
-    F1ScriptError, ProviderCsvScriptError, ValidatedBlock7KeyProfileV1,
-    build_c_provider_recovery_leaf, build_committee_6_of_9_leaf, build_e3_provider_exit_leaf,
-    build_e4_backup_exit_leaf, build_f1_csv_6_of_9_leaf, build_f4_provider_recovery_leaf,
-    build_f5_backup_recovery_leaf, build_provider_committee_6_of_9_leaf,
+    BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1, Block7ProfileError, ProviderCommitteeScriptError,
+    ProviderCsvScriptError, ValidatedBlock7KeyProfileV1, build_c_provider_recovery_leaf,
+    build_provider_committee_6_of_9_leaf,
 };
 
 const BIP341_NUMS_X: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
@@ -66,11 +64,13 @@ pub enum DescriptorBuildError {
     MissingMerkleRoot,
 }
 
+/// The pool's descriptor. A pool has one state, the open pool C: the old
+/// exit states E and F, which had a path for the key holders alone, were
+/// removed on 20 December 2026. A provider leaves by having its notes
+/// released, or after six months through its own door.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block7StateDescriptorsV1 {
     pub c: CompiledTaprootDescriptor,
-    pub e: CompiledTaprootDescriptor,
-    pub f: CompiledTaprootDescriptor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,17 +78,10 @@ pub enum Block7StateDescriptorError {
     InvalidProfile(Block7ProfileError),
     InvalidScriptLeaf,
     InvalidDescriptor(DescriptorBuildError),
-    ReusedNumsTweak,
 }
 
-impl From<F1ScriptError> for Block7StateDescriptorError {
-    fn from(_: F1ScriptError) -> Self {
-        Self::InvalidScriptLeaf
-    }
-}
-
-impl From<CToEScriptError> for Block7StateDescriptorError {
-    fn from(_: CToEScriptError) -> Self {
+impl From<ProviderCommitteeScriptError> for Block7StateDescriptorError {
+    fn from(_: ProviderCommitteeScriptError) -> Self {
         Self::InvalidScriptLeaf
     }
 }
@@ -227,7 +220,7 @@ pub fn build_signet_taproot_descriptor_v1(
 /// SAR, not by claiming that Script enforces different outputs.
 pub fn build_block7_state_descriptors_v1(
     profile: &ValidatedBlock7KeyProfileV1,
-    nums_tweaks: [[u8; 32]; 3],
+    nums_tweak: [u8; 32],
 ) -> Result<Block7StateDescriptorsV1, Block7StateDescriptorError> {
     let validated = Block7KeyProfileV1 {
         policy_version: profile.policy_version,
@@ -242,16 +235,10 @@ pub fn build_block7_state_descriptors_v1(
     }
     .validate()
     .map_err(Block7StateDescriptorError::InvalidProfile)?;
-    if nums_tweaks.iter().any(|tweak| *tweak == [0; 32]) {
+    if nums_tweak == [0; 32] {
         return Err(Block7StateDescriptorError::InvalidDescriptor(
             DescriptorBuildError::ZeroNumsTweak,
         ));
-    }
-    if nums_tweaks[0] == nums_tweaks[1]
-        || nums_tweaks[0] == nums_tweaks[2]
-        || nums_tweaks[1] == nums_tweaks[2]
-    {
-        return Err(Block7StateDescriptorError::ReusedNumsTweak);
     }
 
     // No path of the open pool can be spent by the key holders alone: every
@@ -275,40 +262,6 @@ pub fn build_block7_state_descriptors_v1(
             validated.backup_key.serialize(),
         )?)?,
     ];
-    let e_policies = vec![
-        leaf_policy(&build_committee_6_of_9_leaf(&raw_committee(&validated))?)?,
-        leaf_policy(&build_provider_committee_6_of_9_leaf(
-            validated.provider_key.serialize(),
-            &raw_committee(&validated),
-        )?)?,
-        leaf_policy(&build_provider_committee_6_of_9_leaf(
-            validated.backup_key.serialize(),
-            &raw_committee(&validated),
-        )?)?,
-        leaf_policy(&build_e3_provider_exit_leaf(
-            validated.provider_key.serialize(),
-        )?)?,
-        leaf_policy(&build_e4_backup_exit_leaf(
-            validated.backup_key.serialize(),
-        )?)?,
-    ];
-    let f_policies = vec![
-        leaf_policy(&build_f1_csv_6_of_9_leaf(&raw_committee(&validated))?)?,
-        leaf_policy(&build_provider_committee_6_of_9_leaf(
-            validated.provider_key.serialize(),
-            &raw_committee(&validated),
-        )?)?,
-        leaf_policy(&build_provider_committee_6_of_9_leaf(
-            validated.backup_key.serialize(),
-            &raw_committee(&validated),
-        )?)?,
-        leaf_policy(&build_f4_provider_recovery_leaf(
-            validated.provider_key.serialize(),
-        )?)?,
-        leaf_policy(&build_f5_backup_recovery_leaf(
-            validated.backup_key.serialize(),
-        )?)?,
-    ];
 
     let compile = |tweak, policies: &[String]| {
         let refs = policies.iter().map(String::as_str).collect::<Vec<_>>();
@@ -316,9 +269,7 @@ pub fn build_block7_state_descriptors_v1(
             .map_err(Block7StateDescriptorError::InvalidDescriptor)
     };
     Ok(Block7StateDescriptorsV1 {
-        c: compile(nums_tweaks[0], &c_policies)?,
-        e: compile(nums_tweaks[1], &e_policies)?,
-        f: compile(nums_tweaks[2], &f_policies)?,
+        c: compile(nums_tweak, &c_policies)?,
     })
 }
 

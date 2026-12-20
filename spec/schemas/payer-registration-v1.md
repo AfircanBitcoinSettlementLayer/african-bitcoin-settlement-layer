@@ -6,6 +6,8 @@
 
 **One role, one path.** The record has no "kind" field. A provider that buys from another provider registers a payer key like any company and uses the same order path. No service may branch on what sort of business a payer is.
 
+**One business, one identity (2026-12-20).** The registrar checks the business behind each key and gives every key of one business the same `identity_commitment`. The per-payer limit (a quarter of a pool's net base) is counted across all keys with that commitment, so a business cannot get more by using more keys. A renewal must keep the key's commitment: a key cannot be moved to another business.
+
 **Privacy class.** The record itself is D0-safe: it carries only keys, times, and a salted commitment. The identity dossier behind `identity_commitment` is D2.
 
 ## Canonical bytes
@@ -18,7 +20,7 @@ The record is 192 bytes. Integers are unsigned big-endian.
 | 2 | chain_genesis_hash | 32 | |
 | 3 | payer_key | 32 | x-only; signs this payer's order intents and appeals |
 | 4 | registrar_key | 32 | x-only; the authority that admits payers |
-| 5 | identity_commitment | 32 | salted commitment to the private identity dossier |
+| 5 | identity_commitment | 32 | salted commitment to the private identity dossier; one per business |
 | 6 | affiliated_provider_key | 32 | provider identity this payer belongs to, or all zero |
 | 7 | registered_at | 8 | Unix seconds |
 | 8 | valid_until | 8 | at most 90 days after `registered_at` |

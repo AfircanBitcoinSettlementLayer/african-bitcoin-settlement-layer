@@ -102,7 +102,10 @@ fn validator_rejects_zero_principal_long_invoice_and_invalid_keys() {
     );
 
     let (mut terms, _) = vector_terms();
-    terms.invoice_expiry = terms.invoice_created_at + 61;
+    // Ten minutes is allowed; a second more is not.
+    terms.invoice_expiry = terms.invoice_created_at + 600;
+    assert!(terms.validate().is_ok());
+    terms.invoice_expiry = terms.invoice_created_at + 601;
     assert_eq!(terms.validate(), Err(ProtocolError::InvalidInvoiceWindow));
 
     let (mut terms, _) = vector_terms();

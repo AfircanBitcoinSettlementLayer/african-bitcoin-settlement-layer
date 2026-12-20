@@ -130,12 +130,10 @@ fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralReque
         backup_key: key(provider + 150),
         committee_keys: committee.iter().copied().map(key).collect(),
     };
-    let mut tweaks = [[0; 32]; 3];
-    tweaks[0][31] = 1;
-    tweaks[1][31] = 2;
-    tweaks[2][31] = 3;
+    let mut tweak = [0; 32];
+    tweak[31] = 1;
     let descriptors =
-        build_block7_state_descriptors_v1(&profile.clone().validate().unwrap(), tweaks).unwrap();
+        build_block7_state_descriptors_v1(&profile.clone().validate().unwrap(), tweak).unwrap();
     let outpoints: Vec<PoolOutPointV1> = (0..20)
         .map(|vout| PoolOutPointV1 {
             txid: [txid; 32],
@@ -153,7 +151,7 @@ fn request_for(provider: u8, committee: &[u8], txid: u8) -> (PoolCollateralReque
         provider_key: profile.provider_key,
         collateral_policy_hash: descriptors.c.descriptor_hash,
         key_profile: profile,
-        nums_tweaks: tweaks,
+        nums_tweak: tweak,
         state: CollateralState::C,
         outpoints,
         minimum_confirmations: 6,
@@ -423,7 +421,7 @@ impl Fixture {
     /// appeal was recorded.
     fn appealed_order(&self, pool_id: [u8; 32], order: u8, at: u64) -> u64 {
         let opened = self.open_order(pool_id, order, at);
-        let appealed_at = at + 20 + 60 + 45 * 60 + 10;
+        let appealed_at = at + 20 + 600 + 45 * 60 + 10;
         self.appeal(pool_id, order, at, opened, appealed_at);
         appealed_at
     }
@@ -3642,17 +3640,17 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
     // ceiling it took more notes than 200,000 / 50,000.
     fixture.order_sats.set(200_000);
     fixture.appealed_order(first_pool, 61, 100);
-    let (second, notes_used) = refund(first_pool, 61, 200_000, &collateral, 3_000);
+    let (second, notes_used) = refund(first_pool, 61, 200_000, &collateral, 4_000);
     assert!(notes_used > 4);
-    let short = status(second.pool_id, 3_100);
+    let short = status(second.pool_id, 4_100);
     assert!(short.below_stage_size && !short.below_floor);
 
     // The short pool keeps taking orders, with a smaller limit. Refund two:
     // 150,000 sats.
     fixture.order_sats.set(150_000);
-    fixture.appealed_order(second.pool_id, 62, 4_000);
-    let (third, _) = refund(second.pool_id, 62, 150_000, &second, 7_000);
-    let shorter = status(third.pool_id, 7_100);
+    fixture.appealed_order(second.pool_id, 62, 5_000);
+    let (third, _) = refund(second.pool_id, 62, 150_000, &second, 9_000);
+    let shorter = status(third.pool_id, 9_100);
     assert!(shorter.below_stage_size && !shorter.below_floor);
     assert!(shorter.aggregate_cap_sats < short.aggregate_cap_sats);
     assert!(short.aggregate_cap_sats < status(first_pool, 50).aggregate_cap_sats);
@@ -3660,39 +3658,39 @@ fn refunds_can_take_a_pool_below_its_floor_and_it_still_pays_what_it_owes() {
     // A small order is opened and stays open, then a third order of 160,000.
     // Both are appealed.
     fixture.order_sats.set(1_000);
-    let small = fixture.open_order(third.pool_id, 70, 8_000);
+    let small = fixture.open_order(third.pool_id, 70, 10_000);
     fixture.order_sats.set(160_000);
-    let large = fixture.open_order(third.pool_id, 63, 9_000);
+    let large = fixture.open_order(third.pool_id, 63, 11_000);
     fixture.order_sats.set(1_000);
-    fixture.appeal(third.pool_id, 70, 8_000, small, 8_000 + 2_790);
+    fixture.appeal(third.pool_id, 70, 10_000, small, 10_000 + 3_330);
     fixture.order_sats.set(160_000);
-    fixture.appeal(third.pool_id, 63, 9_000, large, 9_000 + 2_790);
+    fixture.appeal(third.pool_id, 63, 11_000, large, 11_000 + 3_330);
 
     // Refund three takes the pool below half of 1,000,000.
-    let (fourth, _) = refund(third.pool_id, 63, 160_000, &third, 12_000);
-    let below = status(fourth.pool_id, 12_100);
+    let (fourth, _) = refund(third.pool_id, 63, 160_000, &third, 15_000);
+    let below = status(fourth.pool_id, 15_100);
     assert!(below.below_floor && below.below_stage_size);
     // It is still verified collateral and nothing is halted or paused.
     assert!(below.collateral_verified && !below.halted && !below.paused);
     // It takes no new order, however small.
     fixture.order_sats.set(1_000);
     assert!(matches!(
-        store.submit_intent(&fixture.intent(fourth.pool_id, PAYER, 71, 12_100), 12_105),
+        store.submit_intent(&fixture.intent(fourth.pool_id, PAYER, 71, 15_100), 15_105),
         Err(SequencerStoreError::PoolBelowFloor)
     ));
 
     // The order that was already open is still protected: it is judged and
     // refunded in full, from its own note, in the pool below its floor.
-    let (fifth, _) = refund(third.pool_id, 70, 1_000, &fourth, 13_000);
-    assert!(status(fifth.pool_id, 13_100).below_floor);
-    let old = status(third.pool_id, 13_100);
+    let (fifth, _) = refund(third.pool_id, 70, 1_000, &fourth, 16_000);
+    assert!(status(fifth.pool_id, 16_100).below_floor);
+    let old = status(third.pool_id, 16_100);
     assert_eq!((old.orders_refunded, old.open_exposure_sats), (2, 0));
 
     // Only the provider's top-ups reopen it: one short note at a time back
     // to a full 50,000, the first also replacing the notes the refunds
     // spent, until the pool holds twenty full notes, 1,000,000, again.
     let mut head = fifth;
-    let mut at = 14_000;
+    let mut at = 17_000;
     loop {
         let notes = store.pool_notes(head.pool_id).unwrap().unwrap();
         if notes.notes.iter().all(|note| note.value_sats == 50_000) {

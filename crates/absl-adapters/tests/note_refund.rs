@@ -53,12 +53,10 @@ fn stage_one() -> (
         backup_key: key(11),
         committee_keys: (1..=3).map(key).collect(),
     };
-    let mut tweaks = [[0; 32]; 3];
-    tweaks[0][31] = 1;
-    tweaks[1][31] = 2;
-    tweaks[2][31] = 3;
+    let mut tweak = [0; 32];
+    tweak[31] = 1;
     let descriptors =
-        build_block7_state_descriptors_v1(&profile.validate().unwrap(), tweaks).unwrap();
+        build_block7_state_descriptors_v1(&profile.validate().unwrap(), tweak).unwrap();
     let script = (0..descriptors.c.script_pubkey_hex.len() / 2)
         .map(|index| {
             u8::from_str_radix(

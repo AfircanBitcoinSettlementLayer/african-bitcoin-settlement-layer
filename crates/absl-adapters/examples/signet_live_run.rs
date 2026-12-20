@@ -379,14 +379,10 @@ fn run() -> Step<()> {
         backup_key: keys.public("provider-backup"),
         committee_keys: committee.iter().map(|label| keys.public(label)).collect(),
     };
-    let tweaks = [
-        keys.bytes("nums-c"),
-        keys.bytes("nums-e"),
-        keys.bytes("nums-f"),
-    ];
+    let tweak = keys.bytes("nums-c");
     let descriptors = build_block7_state_descriptors_v1(
         &profile.clone().validate().map_err(fail("key profile"))?,
-        tweaks,
+        tweak,
     )
     .map_err(fail("collateral descriptors"))?;
     let collateral_script = ScriptBuf::from_bytes(decode_hex(&descriptors.c.script_pubkey_hex)?);
@@ -509,7 +505,7 @@ fn run() -> Step<()> {
         provider_key: profile.provider_key,
         collateral_policy_hash: descriptors.c.descriptor_hash,
         key_profile: profile.clone(),
-        nums_tweaks: tweaks,
+        nums_tweak: tweak,
         state: CollateralState::C,
         outpoints,
         minimum_confirmations: REFUND_CONFIRMATIONS,
@@ -608,9 +604,9 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         6,
-        "The provider stays silent; 46 minutes later the payer appeals",
+        "The provider stays silent; 55 minutes later the payer appeals",
     );
-    let appealed_at = opened_at + 20 + 60 + 45 * 60 + 10;
+    let appealed_at = opened_at + 20 + 600 + 45 * 60 + 10;
     store
         .append_order_action(
             &PoolOrderActionV1::sign(

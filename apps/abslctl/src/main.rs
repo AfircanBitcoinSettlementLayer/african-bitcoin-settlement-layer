@@ -33,6 +33,8 @@ use absl_protocol::{
     operator_request::{OPERATOR_SIGNATURE_HEADER, OPERATOR_TIME_HEADER, sign_operator_request},
 };
 use abslctl::check::{Source, check_pool_against};
+
+mod provider;
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
 
@@ -95,6 +97,45 @@ abslctl: operator commands for a running absl-sequencerd
 
     Checks whether two signed heads, each in a file as hex or as a --state
     file, prove that the sequencer showed two records. Needs no service.
+
+For a pool's provider and its key holders:
+
+  abslctl pool-entry --provider-key <key> --backup-key <key>
+                     --committee-keys <key,key,...> [--nums-tweak <hex>]
+  abslctl pool-entry ... --nums-tweak <hex> --chain-genesis <hash>
+                     --funding-tx <hex or file> [--seats <file>] [--out <file>]
+
+    First run: prints the pool's address and a new NUMS tweak. Fund the
+    address with twenty equal outputs, then run it again with the same keys
+    and tweak and the funding transaction: it writes the pool's entry file,
+    ready for `register-pool`. --seats is a file of the key holders' hex
+    seat records, one per line.
+
+  abslctl notes --pool <pool id> [--daemon <host:port>]
+
+    The renewal reminder. Shows when the pool's notes are due for renewal
+    (about four months), when they stop backing new orders (about five) and
+    when the provider's own door opens (about six). Exits 2 when renewal is
+    due and 3 when notes no longer back new orders, so a scheduled job can
+    alert the provider.
+
+  abslctl renew --pool <pool id> --pool-file <entry.json> [--feerate <sat/vB>]
+  abslctl sign-renewal --pool <pool id> --pool-file <entry.json>
+
+    The provider asks to renew every free note and signs; each key holder
+    then signs. Both check the transaction against the pool's script from
+    the entry file and recompute what they sign. Keys come from
+    ABSL_PROVIDER_KEY_FILE and ABSL_COMMITTEE_KEY_FILE.
+
+  abslctl top-up --pool <pool id> --pool-file <entry.json>
+                 --coin <txid>:<vout> [--coin ...] --change-script <hex>
+  abslctl top-up-finish --pool <pool id> --signed-tx <hex or file>
+  abslctl sign-top-up --pool <pool id> --pool-file <entry.json>
+
+    The provider tops a short pool back up with its own coins: `top-up`
+    opens it and signs for the pool's note, the provider's wallet signs its
+    coins, `top-up-finish` sends those signatures, and each key holder runs
+    `sign-top-up`.
 ";
 
 fn main() -> ExitCode {
@@ -105,6 +146,13 @@ fn main() -> ExitCode {
         Some("witness-head") => witness_head_command(&arguments[1..]),
         Some("prove-fault") => prove_fault_command(&arguments[1..]),
         Some("key") => key_command(&arguments[1..]),
+        Some("pool-entry") => provider::pool_entry_command(&arguments[1..]),
+        Some("notes") => provider::notes_command(&arguments[1..]),
+        Some("renew") => provider::renew_command(&arguments[1..]),
+        Some("sign-renewal") => provider::sign_renewal_command(&arguments[1..]),
+        Some("top-up") => provider::top_up_command(&arguments[1..]),
+        Some("top-up-finish") => provider::top_up_finish_command(&arguments[1..]),
+        Some("sign-top-up") => provider::sign_top_up_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;

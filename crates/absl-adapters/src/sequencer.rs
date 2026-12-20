@@ -281,6 +281,13 @@ CREATE TABLE IF NOT EXISTS sequencer_top_ups (
     closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS sequencer_top_ups_by_pool ON sequencer_top_ups(pool_id, opened_at);
+CREATE TABLE IF NOT EXISTS sequencer_top_up_prevouts (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    input_index INTEGER NOT NULL CHECK(input_index >= 0),
+    value_sats INTEGER NOT NULL CHECK(value_sats > 0),
+    script_pubkey BLOB NOT NULL,
+    PRIMARY KEY (txid, input_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_top_up_signatures (
     txid BLOB NOT NULL CHECK(length(txid) = 32),
     committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
@@ -1215,7 +1222,7 @@ impl SqliteSequencerStore {
                 .map_err(|_| SequencerStoreError::CollateralNotVerified)?;
             let descriptors = crate::bitcoin_descriptor::build_block7_state_descriptors_v1(
                 &profile,
-                request.nums_tweaks,
+                request.nums_tweak,
             )
             .map_err(|_| SequencerStoreError::CollateralNotVerified)?;
             let (key_holders, threshold) =
@@ -2167,7 +2174,7 @@ impl SqliteSequencerStore {
             .clone()
             .validate()
             .map_err(|_| SequencerStoreError::CollateralRequestMismatch)?;
-        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweaks)
+        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweak)
             .map_err(|_| SequencerStoreError::CollateralRequestMismatch)?;
         if request.state != CollateralState::C
             || request.outpoints.len() != 1
@@ -3005,7 +3012,7 @@ impl SqliteSequencerStore {
                 .and_then(|profile| {
                     crate::bitcoin_descriptor::build_block7_state_descriptors_v1(
                         &profile,
-                        request.nums_tweaks,
+                        request.nums_tweak,
                     )
                     .ok()
                 })
@@ -3420,9 +3427,14 @@ impl SqliteSequencerStore {
                 )?;
             }
             Some((stored, _, _)) if stored.as_slice() == encoded => {}
-            Some((_, chain, valid_until)) => {
+            Some((stored, chain, valid_until)) => {
+                // A renewal keeps the key with the same business: the
+                // per-business limit could be escaped by moving a key to
+                // another identity.
+                let stored = SignedPayerRegistrationV1::decode(&stored)?;
                 if chain.as_slice() != record.chain_genesis_hash
                     || record.valid_until <= positive(valid_until)?
+                    || stored.record.identity_commitment != record.identity_commitment
                 {
                     return Err(SequencerStoreError::InvalidPayerRegistration);
                 }
@@ -3651,9 +3663,12 @@ impl SqliteSequencerStore {
         .into_iter()
         .filter(|order| order.phase.holds_exposure())
         .collect();
+        // The limit is per business, not per key: every key the registrar
+        // admitted under the same identity counts against one cap.
+        let business = same_business_keys(&transaction, &signed_intent.wallet_key)?;
         let payer_exposure = live_orders
             .iter()
-            .filter(|order| order.payer_key == signed_intent.wallet_key)
+            .filter(|order| business.contains(&order.payer_key))
             .try_fold(0_u64, |total, order| total.checked_add(order.sats))
             .ok_or(SequencerStoreError::IntegerRange)?;
         if payer_exposure
@@ -5222,6 +5237,35 @@ fn pool_below_stage_size(
 ) -> Result<bool, SequencerStoreError> {
     Ok(pool_stage(connection, record)?
         .is_some_and(|stage| record.collateral_sats < stage.rules().min_collateral_sats))
+}
+
+/// Every payer key admitted under the same identity commitment as
+/// `payer_key`, `payer_key` included. The registrar gives one business one
+/// identity commitment, whatever number of keys it uses.
+fn same_business_keys(
+    connection: &Connection,
+    payer_key: &[u8; 32],
+) -> Result<Vec<[u8; 32]>, SequencerStoreError> {
+    let mut statement = connection.prepare("SELECT registration FROM sequencer_payers")?;
+    let registrations = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let records = registrations
+        .iter()
+        .map(|bytes| SignedPayerRegistrationV1::decode(bytes).map(|signed| signed.record))
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(identity) = records
+        .iter()
+        .find(|record| record.payer_key == *payer_key)
+        .map(|record| record.identity_commitment)
+    else {
+        return Ok(vec![*payer_key]);
+    };
+    Ok(records
+        .iter()
+        .filter(|record| record.identity_commitment == identity)
+        .map(|record| record.payer_key)
+        .collect())
 }
 
 /// True when an active pool holds less than half its stage's size. It takes

@@ -155,10 +155,10 @@ fn silent_provider_appeal_opens_only_after_the_public_delay_and_disputes_the_ord
     use absl_engine::lifecycle::{
         SILENT_PROVIDER_APPEAL_DELAY_SECONDS, silent_provider_appeal_opens_at,
     };
-    assert_eq!(SILENT_PROVIDER_APPEAL_DELAY_SECONDS, 60 + 45 * 60);
+    assert_eq!(SILENT_PROVIDER_APPEAL_DELAY_SECONDS, 10 * 60 + 45 * 60);
     let accepted_at = 1_000;
     let opens_at = silent_provider_appeal_opens_at(accepted_at);
-    assert_eq!(opens_at, 1_000 + 2_760);
+    assert_eq!(opens_at, 1_000 + 3_300);
 
     let mut order = fiat_pending();
     assert_eq!(

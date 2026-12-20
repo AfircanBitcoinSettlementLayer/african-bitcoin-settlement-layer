@@ -3,11 +3,8 @@ use absl_adapters::bitcoin_descriptor::{
     build_signet_taproot_descriptor_v1,
 };
 use absl_adapters::bitcoin_script::{
-    BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1, Block7ProfileError, CToEScriptError,
-    F1ScriptError, FixedTemplateSighashError, ProviderCsvScriptError,
-    build_c_to_e_authorization_leaf, build_committee_6_of_9_leaf, build_e_to_f_authorization_leaf,
-    build_e3_provider_exit_leaf, build_e4_backup_exit_leaf, build_f1_csv_6_of_9_leaf,
-    build_f4_provider_recovery_leaf, build_f5_backup_recovery_leaf,
+    BLOCK7_POLICY_VERSION_V1, Block7KeyProfileV1, Block7ProfileError, FixedTemplateSighashError,
+    ProviderCommitteeScriptError, ProviderCsvScriptError, build_c_provider_recovery_leaf,
     build_provider_committee_6_of_9_leaf, validate_fixed_template_sighash,
 };
 use miniscript::bitcoin::{
@@ -50,87 +47,46 @@ fn script_leaves_are_deterministic_under_committee_input_order() {
     let keys = committee();
     let mut reversed = keys.clone();
     reversed.reverse();
-
     assert_eq!(
-        build_f1_csv_6_of_9_leaf(&keys).unwrap(),
-        build_f1_csv_6_of_9_leaf(&reversed).unwrap()
-    );
-    assert_eq!(
-        build_committee_6_of_9_leaf(&keys).unwrap(),
-        build_committee_6_of_9_leaf(&reversed).unwrap()
+        build_provider_committee_6_of_9_leaf(xonly_key(10), &keys).unwrap(),
+        build_provider_committee_6_of_9_leaf(xonly_key(10), &reversed).unwrap()
     );
 }
 
 #[test]
-fn c_to_e_and_cooperative_leaf_use_provider_plus_six_of_nine() {
-    let keys = committee();
-    let provider = xonly_key(10);
-    let exit = build_c_to_e_authorization_leaf(provider, &keys).unwrap();
-    let cooperative = build_provider_committee_6_of_9_leaf(provider, &keys).unwrap();
-    let freeze = build_e_to_f_authorization_leaf(provider, &keys).unwrap();
-
-    assert_eq!(exit, cooperative);
-    assert_eq!(cooperative, freeze);
-    assert!(!exit.is_empty());
+fn the_cooperative_leaf_needs_the_provider_and_six_of_nine() {
+    let leaf = build_provider_committee_6_of_9_leaf(xonly_key(10), &committee()).unwrap();
+    let policy = policy_text(&leaf);
+    assert!(policy.starts_with("and_v(v:pk("));
+    assert!(policy.contains("multi_a(6,"));
 }
 
 #[test]
-fn c_to_e_rejects_wrong_committee_size_duplicates_and_role_overlap() {
+fn the_cooperative_leaf_rejects_wrong_committee_size_duplicates_and_role_overlap() {
     let keys = committee();
     assert_eq!(
-        build_c_to_e_authorization_leaf(xonly_key(10), &keys[..8]),
-        Err(CToEScriptError::WrongCommitteeSize)
+        build_provider_committee_6_of_9_leaf(xonly_key(10), &keys[..8]),
+        Err(ProviderCommitteeScriptError::WrongCommitteeSize)
     );
-
     let mut duplicated = keys.clone();
     duplicated[8] = duplicated[0];
     assert_eq!(
-        build_c_to_e_authorization_leaf(xonly_key(10), &duplicated),
-        Err(CToEScriptError::DuplicateCommitteeKey)
+        build_provider_committee_6_of_9_leaf(xonly_key(10), &duplicated),
+        Err(ProviderCommitteeScriptError::DuplicateCommitteeKey)
     );
     assert_eq!(
-        build_c_to_e_authorization_leaf(keys[0], &keys),
-        Err(CToEScriptError::ProviderIsCommitteeMember)
+        build_provider_committee_6_of_9_leaf(keys[0], &keys),
+        Err(ProviderCommitteeScriptError::ProviderIsCommitteeMember)
     );
 }
 
 #[test]
-fn known_csv_branches_compile_and_use_distinct_delays() {
-    let provider = xonly_key(10);
-    let backup = xonly_key(11);
-    let e3 = build_e3_provider_exit_leaf(provider).unwrap();
-    let e4 = build_e4_backup_exit_leaf(backup).unwrap();
-    let f4 = build_f4_provider_recovery_leaf(provider).unwrap();
-    let f5 = build_f5_backup_recovery_leaf(backup).unwrap();
-    let f1 = build_f1_csv_6_of_9_leaf(&committee()).unwrap();
-
-    for leaf in [&e3, &e4, &f4, &f5, &f1] {
-        assert!(!leaf.is_empty());
-    }
-    assert!(policy_text(&e3).contains("older(5184)"));
-    assert!(policy_text(&e4).contains("older(5040)"));
-    assert!(policy_text(&f4).contains("older(26064)"));
-    assert!(policy_text(&f5).contains("older(25920)"));
-    assert!(policy_text(&f1).contains("older(288)"));
-    assert_ne!(e3, e4);
-    assert_ne!(f4, f5);
-    assert_ne!(e3, f4);
-}
-
-#[test]
-fn committee_leaf_rejects_invalid_committee_inputs() {
+fn the_six_month_door_is_the_only_timelocked_leaf() {
+    let door = build_c_provider_recovery_leaf(xonly_key(10)).unwrap();
+    assert!(policy_text(&door).contains("older(26280)"));
+    assert_ne!(door, build_c_provider_recovery_leaf(xonly_key(11)).unwrap());
     assert_eq!(
-        build_committee_6_of_9_leaf(&committee()[..8]),
-        Err(F1ScriptError::WrongCommitteeSize)
-    );
-    let mut duplicated = committee();
-    duplicated[8] = duplicated[0];
-    assert_eq!(
-        build_committee_6_of_9_leaf(&duplicated),
-        Err(F1ScriptError::DuplicateCommitteeKey)
-    );
-    assert_eq!(
-        build_e3_provider_exit_leaf([0; 32]),
+        build_c_provider_recovery_leaf([0; 32]),
         Err(ProviderCsvScriptError::InvalidProviderKey)
     );
 }
@@ -330,62 +286,36 @@ fn signet_descriptor_rejects_invalid_scope_tree_and_tweak() {
 }
 
 #[test]
-fn full_c_e_f_descriptors_include_the_versioned_rulebook_leaf_sets() {
+fn the_pool_descriptor_has_four_leaves_and_none_for_the_key_holders_alone() {
     let profile = signet_profile().validate().unwrap();
-    let mut tweaks = [[0; 32]; 3];
-    tweaks[0][31] = 1;
-    tweaks[1][31] = 2;
-    tweaks[2][31] = 3;
-
-    let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+    let mut tweak = [0; 32];
+    tweak[31] = 1;
+    let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
     assert_eq!(descriptors.c.leaves.len(), 4);
-    assert_eq!(descriptors.e.leaves.len(), 5);
-    assert_eq!(descriptors.f.leaves.len(), 5);
     assert!(descriptors.c.descriptor.contains('#'));
-    assert!(descriptors.e.descriptor.contains('#'));
-    assert!(descriptors.f.descriptor.contains('#'));
-    assert!(
-        descriptors
-            .e
-            .ordered_leaf_policies
-            .iter()
-            .any(|policy| policy.contains("older(5184)"))
-    );
-    assert!(
-        descriptors
-            .e
-            .ordered_leaf_policies
-            .iter()
-            .any(|policy| policy.contains("older(5040)"))
-    );
-    assert!(
-        descriptors
-            .f
-            .ordered_leaf_policies
-            .iter()
-            .any(|policy| policy.contains("older(288)"))
-    );
-    assert!(
-        descriptors
-            .f
-            .ordered_leaf_policies
-            .iter()
-            .any(|policy| policy.contains("older(26064)"))
-    );
-    assert!(
-        descriptors
-            .f
-            .ordered_leaf_policies
-            .iter()
-            .any(|policy| policy.contains("older(25920)"))
-    );
-    assert_ne!(descriptors.c.descriptor_hash, descriptors.e.descriptor_hash);
-    assert_ne!(descriptors.e.descriptor_hash, descriptors.f.descriptor_hash);
-
-    let reused = [tweaks[0], tweaks[0], tweaks[2]];
+    // Two leaves need the provider (or backup) key and six of nine; two are
+    // the provider's (or backup's) six-month door. None is key holders only.
+    let policies = &descriptors.c.ordered_leaf_policies;
     assert_eq!(
-        build_block7_state_descriptors_v1(&profile, reused),
-        Err(Block7StateDescriptorError::ReusedNumsTweak)
+        policies
+            .iter()
+            .filter(|policy| policy.starts_with("and_v(v:pk(") && policy.contains("multi_a(6,"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        policies
+            .iter()
+            .filter(|policy| policy.contains("older(26280)"))
+            .count(),
+        2
+    );
+    assert!(!policies.iter().any(|policy| policy.starts_with("multi_a(")));
+    assert_eq!(
+        build_block7_state_descriptors_v1(&profile, [0; 32]),
+        Err(Block7StateDescriptorError::InvalidDescriptor(
+            DescriptorBuildError::ZeroNumsTweak
+        ))
     );
 }
 
@@ -399,22 +329,14 @@ fn measured_committee_payout_sizes_fit_the_fee_gauge_model() {
     use absl_engine::capacity::PAYOUT_SIZE_MODEL_V1;
 
     let profile = signet_profile().validate().unwrap();
-    let mut tweaks = [[0; 32]; 3];
-    tweaks[0][31] = 1;
-    tweaks[1][31] = 2;
-    tweaks[2][31] = 3;
-    let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+    let mut tweak = [0; 32];
+    tweak[31] = 1;
+    let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
 
-    // Every compiled leaf of every collateral state, spent with a six-of-nine
-    // committee witness and no refunds, must fit the model's fixed part.
+    // Every compiled leaf of the pool, spent with a six-of-nine committee
+    // witness and no refunds, must fit the model's fixed part.
     let mut largest = 0;
-    for leaf in descriptors
-        .c
-        .leaves
-        .iter()
-        .chain(&descriptors.e.leaves)
-        .chain(&descriptors.f.leaves)
-    {
+    for leaf in &descriptors.c.leaves {
         let fixed = committee_payout_vbytes(leaf, &[]).unwrap();
         largest = largest.max(fixed);
         // Each refund adds exactly its output: 43 vbytes for a 34-byte
@@ -442,17 +364,6 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
     for (size, threshold) in [(3_u8, 2_usize), (5, 4), (9, 6)] {
         let keys: Vec<[u8; 32]> = (1..=size).map(xonly_key).collect();
         assert_eq!(committee_threshold(keys.len()), Some(threshold));
-        let plain = policy_text(&build_committee_6_of_9_leaf(&keys).unwrap());
-        assert!(
-            plain.starts_with(&format!("multi_a({threshold},")),
-            "{plain}"
-        );
-        let delayed = policy_text(&build_f1_csv_6_of_9_leaf(&keys).unwrap());
-        assert!(
-            delayed.contains(&format!("multi_a({threshold},")),
-            "{delayed}"
-        );
-        assert!(delayed.contains("older(288)"));
         let cooperative =
             policy_text(&build_provider_committee_6_of_9_leaf(provider, &keys).unwrap());
         assert!(
@@ -460,21 +371,17 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
             "{cooperative}"
         );
 
-        // The whole C, E and F descriptor set builds for each staged size.
+        // The pool descriptor builds for each staged size.
         let profile = Block7KeyProfileV1 {
             committee_keys: keys,
             ..signet_profile()
         }
         .validate()
         .unwrap();
-        let mut tweaks = [[0; 32]; 3];
-        tweaks[0][31] = 1;
-        tweaks[1][31] = 2;
-        tweaks[2][31] = 3;
-        let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+        let mut tweak = [0; 32];
+        tweak[31] = 1;
+        let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
         assert_eq!(descriptors.c.leaves.len(), 4);
-        assert_eq!(descriptors.e.leaves.len(), 5);
-        assert_eq!(descriptors.f.leaves.len(), 5);
     }
 
     // Any other committee size has no stage and is refused.
@@ -482,8 +389,8 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
         let keys: Vec<[u8; 32]> = (1..=size).map(xonly_key).collect();
         assert_eq!(committee_threshold(keys.len()), None);
         assert_eq!(
-            build_committee_6_of_9_leaf(&keys),
-            Err(F1ScriptError::WrongCommitteeSize)
+            build_provider_committee_6_of_9_leaf(provider, &keys),
+            Err(ProviderCommitteeScriptError::WrongCommitteeSize)
         );
     }
 
@@ -495,11 +402,9 @@ fn staged_committees_compile_to_two_of_three_four_of_five_and_six_of_nine() {
         }
         .validate()
         .unwrap();
-        let mut tweaks = [[0; 32]; 3];
-        tweaks[0][31] = 1;
-        tweaks[1][31] = 2;
-        tweaks[2][31] = 3;
-        build_block7_state_descriptors_v1(&profile, tweaks)
+        let mut tweak = [0; 32];
+        tweak[31] = 1;
+        build_block7_state_descriptors_v1(&profile, tweak)
             .unwrap()
             .c
             .address
@@ -582,11 +487,9 @@ mod p1_refund {
         }
         .validate()
         .unwrap();
-        let mut tweaks = [[0; 32]; 3];
-        tweaks[0][31] = 1;
-        tweaks[1][31] = 2;
-        tweaks[2][31] = 3;
-        let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+        let mut tweak = [0; 32];
+        tweak[31] = 1;
+        let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
         let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
         let prevout = TxOut {
             value: Amount::from_sat(50_000),
@@ -655,11 +558,9 @@ mod p1_refund {
             }
             .validate()
             .unwrap();
-            let mut tweaks = [[0; 32]; 3];
-            tweaks[0][31] = 1;
-            tweaks[1][31] = 2;
-            tweaks[2][31] = 3;
-            let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+            let mut tweak = [0; 32];
+            tweak[31] = 1;
+            let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
             let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
             // The open pool has no path for the key holders alone. Leaf 0
             // needs the provider and the threshold; leaf 1 the backup key
@@ -791,11 +692,9 @@ mod p1_refund {
             }
             .validate()
             .unwrap();
-            let mut tweaks = [[0; 32]; 3];
-            tweaks[0][31] = 1;
-            tweaks[1][31] = 2;
-            tweaks[2][31] = 3;
-            let descriptors = build_block7_state_descriptors_v1(&profile, tweaks).unwrap();
+            let mut tweak = [0; 32];
+            tweak[31] = 1;
+            let descriptors = build_block7_state_descriptors_v1(&profile, tweak).unwrap();
             let collateral_script = ScriptBuf::from_bytes(hex(&descriptors.c.script_pubkey_hex));
             let leaf = &descriptors.c.leaves[0];
             let full = if key_holders == 3 {

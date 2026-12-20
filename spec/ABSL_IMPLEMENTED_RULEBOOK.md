@@ -21,7 +21,7 @@
 
 The record includes order ID, payment hash, exact sats amount, invoice creation/expiry, and an on-chain refund commitment, along with chain, collateral-policy, provider-log-key epoch, and parameter-set identifiers. Its domain-separated SHA-256 digest is what the reservation record commits to.
 
-The code checks a nonzero amount and identifiers, valid secp256k1 key encodings, a positive order window, and an invoice lifetime no longer than 60 seconds. It does not independently decode a BOLT11 invoice or prove the invoice is payable; that is the responsibility of a real Lightning adapter, which is not yet connected.
+The code checks a nonzero amount and identifiers, valid secp256k1 key encodings, a positive order window, and an invoice lifetime no longer than 10 minutes. It does not independently decode a BOLT11 invoice or prove the invoice is payable; that is the responsibility of a real Lightning adapter, which is not yet connected.
 
 ### A3. Provider reservation receipt must be signed and linked
 
@@ -125,7 +125,7 @@ The proposed pool ID commits to chain, provider key, collateral policy, and a ca
 
 ### C1. Reservation before invoice delivery
 
-**Target rule:** the wallet submits an invoice-independent intent to ABSL. The shared ledger commits a full-sats reservation in the pool block; only then may the provider create an invoice and send it to ABSL. ABSL independently decodes and checks the invoice, stores the private package, and delivers it to the wallet. The 60-second payment timer starts when the wallet receives that package.
+**Target rule:** the wallet submits an invoice-independent intent to ABSL. The shared ledger commits a full-sats reservation in the pool block; only then may the provider create an invoice and send it to ABSL. ABSL independently decodes and checks the invoice, stores the private package, and delivers it to the wallet. The payment timer (up to 10 minutes, set in the Terms) starts when the wallet receives that package.
 
 **Current code:** `/v1/orders` still creates an invoice before attempting the provider-local reservation. It returns the invoice only after the local reservation commits and attempts best-effort cancellation on failure. Thus the existing route follows reserve-before-disclosure, but it does not implement the target reserve-before-invoice or invoice-through-ABSL flow. Since 2026-12-14 this route is refused unless the operator enables it, and the sequencer's relay routes carry the target order: the invoice is created and delivered only after a signed block accepted the intent.
 

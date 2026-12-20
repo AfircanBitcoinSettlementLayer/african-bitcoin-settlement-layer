@@ -678,14 +678,10 @@ fn run() -> Step<()> {
         backup_key: keys.public("provider-backup"),
         committee_keys: committee.iter().map(|label| keys.public(label)).collect(),
     };
-    let tweaks = [
-        keys.bytes("nums-c"),
-        keys.bytes("nums-e"),
-        keys.bytes("nums-f"),
-    ];
+    let tweak = keys.bytes("nums-c");
     let descriptors = build_block7_state_descriptors_v1(
         &profile.clone().validate().map_err(fail("key profile"))?,
-        tweaks,
+        tweak,
     )
     .map_err(fail("collateral descriptors"))?;
     let policy_hash = descriptors.c.descriptor_hash;
@@ -756,7 +752,7 @@ fn run() -> Step<()> {
         provider_key,
         collateral_policy_hash: policy_hash,
         key_profile: profile.clone(),
-        nums_tweaks: tweaks,
+        nums_tweak: tweak,
         state: CollateralState::C,
         outpoints: outpoints.clone(),
         minimum_confirmations: REFUND_CONFIRMATIONS,
@@ -779,6 +775,9 @@ fn run() -> Step<()> {
         .map_err(fail("passphrase file"))?;
     let lock_key = |name: &str, secret: &SecretKey| -> Step<PathBuf> {
         let path = work_dir.join(format!("absl-daemon-run-{started}-{name}.key"));
+        if path.exists() {
+            return Ok(path);
+        }
         let locked = Command::new(&abslctl_binary)
             .args(["key", "lock", "--out"])
             .arg(&path)
@@ -793,6 +792,19 @@ fn run() -> Step<()> {
             ));
         }
         Ok(path)
+    };
+    // Run abslctl with the passphrase file and the given locked keys.
+    let abslctl = |args: &[String], keys: &[(&str, &Path)]| -> Step<std::process::Output> {
+        let mut command = Command::new(&abslctl_binary);
+        command
+            .args(args)
+            .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file);
+        for (name, path) in keys {
+            command.env(name, path);
+        }
+        command
+            .output()
+            .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
     let sequencer_key_file = lock_key("sequencer", &sequencer)?;
     let sequencer_file_text =
@@ -993,7 +1005,7 @@ fn run() -> Step<()> {
         "pool_id": pool_hex,
         "provider_key": hex(&provider_key),
         "collateral_policy_hash": hex(&policy_hash),
-        "nums_tweaks": [hex(&tweaks[0]), hex(&tweaks[1]), hex(&tweaks[2])],
+        "nums_tweak": hex(&tweak),
         "state": "C",
         "minimum_confirmations": REFUND_CONFIRMATIONS,
         "key_profile": {
@@ -1007,8 +1019,46 @@ fn run() -> Step<()> {
             .collect::<Vec<_>>(),
         "committee_seats": seat_hex,
     });
+    // The provider builds the entry file with abslctl from its keys, its
+    // NUMS tweak and the funding transaction; it must match the one this run
+    // built by hand.
     let entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool.json"));
-    std::fs::write(&entry_file, pool_entry.to_string()).map_err(fail("pool entry file"))?;
+    let seats_file = work_dir.join(format!("absl-daemon-run-{started}-seats.txt"));
+    std::fs::write(&seats_file, seat_hex.join("\n")).map_err(fail("seats file"))?;
+    let built = abslctl(
+        &[
+            "pool-entry".to_owned(),
+            "--provider-key".to_owned(),
+            hex(&provider_key),
+            "--backup-key".to_owned(),
+            hex(&profile.backup_key),
+            "--committee-keys".to_owned(),
+            profile
+                .committee_keys
+                .iter()
+                .map(|key| hex(key))
+                .collect::<Vec<_>>()
+                .join(","),
+            "--nums-tweak".to_owned(),
+            hex(&tweak),
+            "--chain-genesis".to_owned(),
+            hex(&chain_id),
+            "--funding-tx".to_owned(),
+            hex(&chain.wallet.raw_transaction(&funding_txid)?),
+            "--seats".to_owned(),
+            seats_file.display().to_string(),
+            "--out".to_owned(),
+            entry_file.display().to_string(),
+        ],
+        &[],
+    )?;
+    let built_entry: Value =
+        serde_json::from_str(&std::fs::read_to_string(&entry_file).unwrap_or_default())
+            .unwrap_or(Value::Null);
+    check(
+        built.status.success() && built_entry == pool_entry,
+        "abslctl pool-entry builds the pool's entry file from the provider's keys and its funding transaction",
+    )?;
     // Without the sequencer key's signature the daemon signs nothing.
     let (unsigned, _) = api.request(
         "POST",
@@ -1253,7 +1303,7 @@ fn run() -> Step<()> {
             InvoiceNetwork::Signet,
             amount_sats,
             created,
-            60,
+            600,
             payment_hash,
             keys.bytes("payment-secret"),
             "ABSL daemon run",
@@ -1268,7 +1318,7 @@ fn run() -> Step<()> {
         invoice_payment_hash: payment_hash,
         sats_amount: order_sats,
         invoice_created_at: created,
-        invoice_expiry: created + 60,
+        invoice_expiry: created + 600,
         window_seconds: 900,
         refund_onchain_commit: relayed_intent.intent.refund_commitment,
         collateral_set_hash: pool_id,
@@ -1958,11 +2008,12 @@ fn run() -> Step<()> {
     )?;
     println!("        mining {REFUND_ROUND_BLOCKS} blocks, a few minutes...");
     chain.mine(REFUND_ROUND_BLOCKS)?;
-    // The daemon may have seen the refund ready a few blocks into the
+    // The daemon may have seen the refund ready some blocks into the
     // mining: checking twenty notes on both nodes takes a moment while
-    // blocks arrive. A block at a time until its round is over.
+    // blocks arrive fast, so its round can start late. A block at a time
+    // until the round is over.
     let mut signing = None;
-    for _ in 0..16 {
+    for _ in 0..48 {
         signing = api.wait_for(
             &format!("{order_path}/refund"),
             3 * DAEMON_TICK_SECONDS,
@@ -2306,22 +2357,50 @@ fn run() -> Step<()> {
         unsigned == 401 && by_stranger == 401,
         "only the pool's provider can ask for a top-up",
     )?;
-    // The monitor must have taken the short pool on before it can be topped up.
-    let mut asked = (0, Value::Null);
+    // The provider asks with `abslctl top-up`, which checks the transaction
+    // against the pool's script from its entry file and signs for the
+    // pool's note. The monitor must have taken the short pool on first.
+    let provider_key_file = lock_key("provider", &keys.secret("provider"))?;
+    let short_hex = short_path.trim_start_matches("/v1/pools/").to_owned();
+    let top_up_args = vec![
+        "top-up".to_owned(),
+        "--pool".to_owned(),
+        short_hex.clone(),
+        "--pool-file".to_owned(),
+        entry_file.display().to_string(),
+        "--coin".to_owned(),
+        format!("{provider_funding_txid}:{provider_vout}"),
+        "--change-script".to_owned(),
+        hex(change_script.as_bytes()),
+        "--daemon".to_owned(),
+        bind.clone(),
+    ];
+    let mut opened = None;
     for _ in 0..6 {
-        asked = api.post_signed(&top_up_route, &top_up_request, &keys.secret("provider"))?;
-        if asked.0 != 409 {
+        let output = abslctl(
+            &top_up_args,
+            &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+        )?;
+        if output.status.success() {
+            opened = Some(output);
             break;
         }
         std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS));
-    }
-    let (asked_status, top_up) = asked;
-    if asked_status != 201 {
+        opened = None;
+        if String::from_utf8_lossy(&output.stderr).contains("409") {
+            continue;
+        }
         return Err(format!(
-            "the top-up request answered {asked_status} {top_up}; daemon log:\n{}",
+            "abslctl top-up failed: {}\ndaemon log:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
             daemon.log_tail()
         ));
     }
+    let opened = opened.ok_or("the daemon never let the top-up open")?;
+    for line in String::from_utf8_lossy(&opened.stdout).lines() {
+        println!("        | {line}");
+    }
+    let (_, top_up) = api.get(&top_up_route)?;
     let top_up_fee = top_up["miner_fee_sats"].as_u64().ok_or("no top-up fee")?;
     println!(
         "        top-up: {} -> {} sats, miner fee {top_up_fee} sats, {} signatures needed",
@@ -2334,49 +2413,37 @@ fn run() -> Step<()> {
             && top_up["provider_inputs"] == 1,
         &format!("the daemon built a top-up back to exactly {pool_text} sats"),
     )?;
-    let top_up_sighash: [u8; 32] = decode_hex(field(&top_up, "sighash")?)?
-        .try_into()
-        .map_err(|_| "the top-up sighash is not 32 bytes".to_owned())?;
-    let mut held = Value::Null;
+    // Each key holder signs with `abslctl sign-top-up`, which checks the
+    // transaction and recomputes what it signs.
     for label in &committee[..threshold] {
-        let signature = secp
-            .sign_schnorr_no_aux_rand(
-                &secp256k1::Message::from_digest(top_up_sighash),
-                &Keypair::from_secret_key(&secp, &keys.secret(label)),
-            )
-            .serialize();
-        held = api.post(
-            &format!("{top_up_route}/signatures"),
-            &json!({
-                "committee_key_hex": hex(&keys.public(label)),
-                "signature_hex": hex(&signature),
-            }),
-            202,
+        let committee_key_file = lock_key(label, &keys.secret(label))?;
+        let output = abslctl(
+            &[
+                "sign-top-up".to_owned(),
+                "--pool".to_owned(),
+                short_hex.clone(),
+                "--pool-file".to_owned(),
+                entry_file.display().to_string(),
+                "--daemon".to_owned(),
+                bind.clone(),
+            ],
+            &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
         )?;
+        if !output.status.success() {
+            return Err(format!(
+                "abslctl sign-top-up failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
     }
+    let (_, held) = api.get(&top_up_route)?;
     check(
-        held["signatures"].as_array().map(Vec::len) == Some(threshold)
+        held["signatures"].as_array().map(Vec::len) == Some(threshold + 1)
             && held["signed_transaction_hex"].is_null(),
         &format!(
-            "{} key holders have signed; the transaction still waits for the provider's own signature",
+            "the provider (abslctl top-up) and {} key holders (abslctl sign-top-up) have signed; the transaction still waits for the provider's wallet",
             count(threshold)
         ),
-    )?;
-    // The provider signs the collateral input as well: nothing moves the pool
-    // without it.
-    let provider_signature = secp
-        .sign_schnorr_no_aux_rand(
-            &secp256k1::Message::from_digest(top_up_sighash),
-            &Keypair::from_secret_key(&secp, &keys.secret("provider")),
-        )
-        .serialize();
-    api.post(
-        &format!("{top_up_route}/signatures"),
-        &json!({
-            "committee_key_hex": hex(&keys.public("provider")),
-            "signature_hex": hex(&provider_signature),
-        }),
-        202,
     )?;
     // And its own input with its wallet.
     let psbt = chain.wallet.call(
@@ -2408,14 +2475,33 @@ fn run() -> Step<()> {
             })
             .ok_or_else(|| format!("the wallet did not sign its input: {signed_input}"))?,
     };
-    let (witness_status, with_witness) = api.post_signed(
-        &format!("{top_up_route}/witnesses"),
-        &json!({"inputs": [{"index": 1, "witness": provider_witness}]}),
-        &keys.secret("provider"),
+    // The wallet's signature goes in with `abslctl top-up-finish`, given
+    // the transaction with the wallet's witness on the provider's input.
+    let mut wallet_signed: Transaction =
+        deserialize(&decode_hex(field(&top_up, "raw_transaction_hex")?)?)
+            .map_err(fail("top-up transaction"))?;
+    wallet_signed.input[1].witness = miniscript::bitcoin::Witness::from_slice(
+        &provider_witness
+            .iter()
+            .map(|item| decode_hex(item))
+            .collect::<Step<Vec<_>>>()?,
+    );
+    let finished = abslctl(
+        &[
+            "top-up-finish".to_owned(),
+            "--pool".to_owned(),
+            short_hex.clone(),
+            "--signed-tx".to_owned(),
+            hex(&miniscript::bitcoin::consensus::serialize(&wallet_signed)),
+            "--daemon".to_owned(),
+            bind.clone(),
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
     )?;
+    let (_, with_witness) = api.get(&top_up_route)?;
     check(
-        witness_status == 202 && with_witness["signed_transaction_hex"].is_string(),
-        "with the provider's signature the transaction is complete",
+        finished.status.success() && with_witness["signed_transaction_hex"].is_string(),
+        "abslctl top-up-finish sends the wallet's signature: the transaction is complete",
     )?;
     let top_up_txid_shown = field(&with_witness, "txid")?.to_owned();
     println!("        top-up transaction: {top_up_txid_shown}");
@@ -2683,14 +2769,54 @@ fn run() -> Step<()> {
             .filter(|note| note["held_by_an_order"] == true)
             .count()
     });
-    let (renew_code, asked_renewal) =
-        api.post_signed(&renewal_route, &json!({}), &keys.secret("provider"))?;
-    if renew_code != 201 {
+    // The reminder: `abslctl notes` exits 0 while nothing is due (2 when
+    // renewal is due, 3 once notes stop backing orders).
+    let reminder = abslctl(
+        &[
+            "notes".to_owned(),
+            "--pool".to_owned(),
+            full_hex.clone(),
+            "--daemon".to_owned(),
+            bind.clone(),
+        ],
+        &[],
+    )?;
+    let (_, status_now) = api.get(&format!("/v1/pools/{full_hex}/status"))?;
+    check(
+        reminder.status.code() == Some(0)
+            && String::from_utf8_lossy(&reminder.stdout).contains("Nothing to do")
+            && status_now["notes"]["renewal_due"] == false
+            && status_now["notes"]["renew_from_height"].as_u64() == Some(oldest + 17_520),
+        "abslctl notes, the renewal reminder: the notes are new, nothing is due yet",
+    )?;
+    // The provider renews with `abslctl renew`, which checks the
+    // transaction against the pool's script and signs what it computed.
+    let renew_args = |command: &str| -> Vec<String> {
+        vec![
+            command.to_owned(),
+            "--pool".to_owned(),
+            full_hex.clone(),
+            "--pool-file".to_owned(),
+            entry_file.display().to_string(),
+            "--daemon".to_owned(),
+            bind.clone(),
+        ]
+    };
+    let renewed = abslctl(
+        &renew_args("renew"),
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?;
+    for line in String::from_utf8_lossy(&renewed.stdout).lines() {
+        println!("        | {line}");
+    }
+    if !renewed.status.success() {
         return Err(format!(
-            "the renewal was not opened: {renew_code} {asked_renewal}\ndaemon log:\n{}",
+            "abslctl renew failed: {}\ndaemon log:\n{}",
+            String::from_utf8_lossy(&renewed.stderr).trim(),
             daemon.log_tail()
         ));
     }
+    let (_, asked_renewal) = api.get(&renewal_route)?;
     let renewal = &asked_renewal["renewal"];
     let renewed_notes = renewal["renewed_notes"]
         .as_u64()
@@ -2703,51 +2829,39 @@ fn run() -> Step<()> {
             notes_text(held_by_orders)
         ),
     )?;
-    let renewal_sighashes: Vec<[u8; 32]> = renewal["sighashes"]
-        .as_array()
-        .ok_or("no renewal sighashes")?
-        .iter()
-        .map(|sighash| {
-            decode_hex(sighash.as_str().unwrap_or_default())
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or("a renewal sighash is not 32 bytes".to_owned())
-        })
-        .collect::<Step<_>>()?;
+    // Each key holder signs with `abslctl sign-renewal`.
     let sign_renewal = |label: &str| -> Step<Value> {
-        let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
-        let signatures: Vec<String> = renewal_sighashes
-            .iter()
-            .map(|sighash| {
-                hex(&secp
-                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(*sighash), &keypair)
-                    .serialize())
-            })
-            .collect();
-        api.post(
-            &format!("{renewal_route}/signatures"),
-            &json!({
-                "committee_key_hex": hex(&keys.public(label)),
-                "signatures_hex": signatures,
-            }),
-            202,
-        )
+        let committee_key_file = lock_key(label, &keys.secret(label))?;
+        let output = abslctl(
+            &renew_args("sign-renewal"),
+            &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "abslctl sign-renewal failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        api.get(&renewal_route).map(|(_, answer)| answer)
     };
     let mut renewal_state = Value::Null;
-    for label in &committee[..threshold] {
+    for label in &committee[..threshold - 1] {
         renewal_state = sign_renewal(label)?;
     }
     check(
         renewal_state["renewal"]["complete"] == false,
         &format!(
-            "{} key holders alone cannot renew the notes: the provider must sign too",
-            count(threshold)
+            "the provider and {} key holder(s) are not enough to renew the notes",
+            threshold - 1
         ),
     )?;
-    let renewal_state = sign_renewal("provider")?;
+    let renewal_state = sign_renewal(&committee[threshold - 1])?;
     check(
         renewal_state["renewal"]["complete"] == true,
-        "with the provider's signature the renewal is complete",
+        &format!(
+            "with {} key holders' signatures (abslctl sign-renewal) the renewal is complete",
+            count(threshold)
+        ),
     )?;
     let renewal_txid_shown = renewal_state["renewal"]["txid"]
         .as_str()

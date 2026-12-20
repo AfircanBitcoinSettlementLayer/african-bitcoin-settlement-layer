@@ -727,7 +727,7 @@ impl BitcoinCoreQuorumVerifier {
         }
     }
 
-    /// Observe tracked C/E/F spends on both configured nodes. The method only
+    /// Observe spends of tracked pool notes on both configured nodes. The method only
     /// reports Bitcoin facts; it deliberately does not change the signed pool
     /// registration or admit a successor output. A confirmed spend must be
     /// followed by the explicit successor-registration flow.
@@ -751,22 +751,12 @@ impl BitcoinCoreQuorumVerifier {
             .clone()
             .validate()
             .map_err(|_| BitcoinVerificationError::InvalidPolicyDescriptor)?;
-        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweaks)
+        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweak)
             .map_err(|_| BitcoinVerificationError::InvalidPolicyDescriptor)?;
-        let allowed_scripts = [
-            (
-                CollateralState::C,
-                decode_hex(&descriptors.c.script_pubkey_hex)?,
-            ),
-            (
-                CollateralState::E,
-                decode_hex(&descriptors.e.script_pubkey_hex)?,
-            ),
-            (
-                CollateralState::F,
-                decode_hex(&descriptors.f.script_pubkey_hex)?,
-            ),
-        ];
+        let allowed_scripts = [(
+            CollateralState::C,
+            decode_hex(&descriptors.c.script_pubkey_hex)?,
+        )];
         let mut observations = Vec::new();
         for outpoint in &request.outpoints {
             let first = self.primary.get_spending_transaction(*outpoint)?;
@@ -814,9 +804,7 @@ impl BitcoinCoreQuorumVerifier {
                             value_sats: output.value.to_sat(),
                             state_transition_rule_candidate: matches!(
                                 (request.state, *state),
-                                (CollateralState::C, CollateralState::C | CollateralState::E)
-                                    | (CollateralState::E, CollateralState::E | CollateralState::F)
-                                    | (CollateralState::F, CollateralState::F)
+                                (CollateralState::C, CollateralState::C)
                             ),
                         })
                 })
@@ -925,12 +913,10 @@ impl BitcoinCoreQuorumVerifier {
         if profile.provider_key.serialize() != request.provider_key {
             return Err(BitcoinVerificationError::InvalidPolicyDescriptor);
         }
-        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweaks)
+        let descriptors = build_block7_state_descriptors_v1(&profile, request.nums_tweak)
             .map_err(|_| BitcoinVerificationError::InvalidPolicyDescriptor)?;
         let descriptor = match request.state {
             CollateralState::C => descriptors.c,
-            CollateralState::E => descriptors.e,
-            CollateralState::F => descriptors.f,
         };
         if descriptor.descriptor_hash != request.collateral_policy_hash {
             return Err(BitcoinVerificationError::InvalidPolicyDescriptor);
