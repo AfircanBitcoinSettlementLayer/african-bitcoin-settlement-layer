@@ -45,6 +45,12 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 - the exact proof each rail needs, rail by rail and country by country;
 - ~~what a judge does when a statement cannot be obtained in 12 hours in some region.~~ Decided and built 2026-12-20: rails fall into two groups by their proof. Mobile money (and billers) gives each side 12 hours, a bank 48 hours. A side that asked for its statement and has not received it files a signed note (`ABSL-STMT-DELAY/1`, `POST .../evidence/delay`) and gets 12 hours more, once, in the first round. If the statement still does not come, it files nothing and loses as before. What protects against made-up statements is not a short window but the match: both sides' statements must agree with each other and with the time ABSL recorded the payment.
 
+## 2a. Standby sequencers
+
+**Decided and built 2026-12-23.** One active sequencer per pool and standbys named in the pool's entry. A standby copies the active service's public record. When the active service has been silent for ten minutes, the standby asks the pool's key holders; each key holder's own watchdog checks the active service itself and confirms only if it also saw ten minutes of silence, from the same last head. The key holders decide, not the standby: a standby whose own connection failed cannot take a pool from a running service, and a key holder confirms one standby per pool, so two cannot both take it. With as many confirmations as the collateral needs, the standby carries the pool on. No coin moves.
+
+Not solved: orders open at the moment the active service went silent stay with it; their notes stay out of the standby's pool. A network split in which the key holders also cannot reach a running service can still leave it taking orders until it learns of the takeover.
+
 ## 2b. A sequencer caught cheating
 
 **Decided and built 2026-12-20.**

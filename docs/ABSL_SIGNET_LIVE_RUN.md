@@ -179,7 +179,7 @@ real). After the window, with nothing open, one transaction returns all
 twenty notes to the provider. The key holders' signatures alone do not
 complete it; the provider's does. Both nodes accept it, and after six
 confirmations the daemon records that the provider has left. The run has
-twenty-two steps.
+twenty-three steps.
 
 ## Provider commands in the run (20 December 2026)
 
@@ -235,3 +235,7 @@ hand it over. The new service takes the pool on with `abslctl register-pool
 they are after the renewal, and the frozen service is told with `abslctl
 hand-over` and does nothing more for the pool (HTTP 410). In step 22 the
 provider leaves through the new service.
+
+## A silent sequencer and its standby (23 December 2026)
+
+Step 22. The new service named a third service as the pool's standby. The standby starts with its own key and database and copies the pool. Each key holder's `abslctl keyholder-watch` sees the new service running. The run stops the new service; the watchdog raises the alarm. Too soon, a key holder confirms nothing. After a minute of silence (ten minutes for real) the standby asks; one key holder short of the threshold is not enough, and with the last one the standby checks the notes on both nodes and carries the pool on. The stopped service starts again, learns of the takeover from its standby and does nothing more for the pool. In step 23 the provider leaves through the standby.

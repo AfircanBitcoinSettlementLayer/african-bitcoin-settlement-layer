@@ -425,6 +425,28 @@ CREATE TABLE IF NOT EXISTS sequencer_statement_delays (
     filed_at INTEGER NOT NULL CHECK(filed_at > 0),
     PRIMARY KEY (pool_id, order_id, party)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_standbys (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    position INTEGER NOT NULL CHECK(position >= 0),
+    sequencer_key BLOB NOT NULL CHECK(length(sequencer_key) = 32),
+    service TEXT NOT NULL,
+    PRIMARY KEY(pool_id, position)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_takeover_approvals (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
+    record BLOB NOT NULL,
+    PRIMARY KEY(pool_id, committee_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_takeovers (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    new_pool_id BLOB CHECK(new_pool_id IS NULL OR length(new_pool_id) = 32),
+    old_sequencer_key BLOB NOT NULL CHECK(length(old_sequencer_key) = 32),
+    new_sequencer_key BLOB NOT NULL CHECK(length(new_sequencer_key) = 32),
+    last_head_hash BLOB NOT NULL CHECK(length(last_head_hash) = 32),
+    approvals BLOB NOT NULL,
+    recorded_at INTEGER NOT NULL CHECK(recorded_at > 0)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_faults (
     sequencer_key BLOB PRIMARY KEY CHECK(length(sequencer_key) = 32),
     conflict TEXT NOT NULL,
@@ -594,6 +616,9 @@ pub enum SequencerStoreError {
     HandoverBlockedByOpenItems,
     /// The pool moved to another sequencer key.
     PoolHandedOver,
+    /// The takeover is not confirmed by enough of the pool's key holders
+    /// for one of its standbys.
+    InvalidTakeover,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -826,6 +851,9 @@ impl std::fmt::Display for SequencerStoreError {
             Self::HandoverBlockedByOpenItems => {
                 f.write_str("the pool still has something open; it is handed over once nothing is")
             }
+            Self::InvalidTakeover => f.write_str(
+                "the takeover is not confirmed by enough of the pool's key holders for one of its standbys",
+            ),
             Self::PoolHandedOver => f.write_str("the pool moved to another sequencer key"),
             Self::StatementAlreadyDelayed => {
                 f.write_str("this side already filed a note that its statement was delayed")
@@ -6404,6 +6432,8 @@ pub use evidence::{
 };
 mod faults;
 pub use faults::{FrozenKey, HandoverRecord};
+mod takeover;
+pub use takeover::TakeoverRecord;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};
 

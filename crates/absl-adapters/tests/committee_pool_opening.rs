@@ -5045,3 +5045,164 @@ fn key_holders_hand_a_pool_with_nothing_open_to_a_new_sequencer_key() {
     assert!(store.request_exit(pool_id, 60, 1_300).is_ok());
     let _ = std::fs::remove_file(&path);
 }
+
+fn takeover_confirmation(
+    pool_id: [u8; 32],
+    committee: u8,
+    new_sequencer: u8,
+    silence: u64,
+) -> absl_protocol::sequencer_takeover::SignedSequencerTakeoverV1 {
+    use absl_protocol::sequencer_takeover::{SequencerTakeoverV1, SignedSequencerTakeoverV1};
+    SignedSequencerTakeoverV1::sign(
+        SequencerTakeoverV1 {
+            chain_genesis_hash: CHAIN,
+            pool_id,
+            old_sequencer_key: key(SEQUENCER),
+            new_sequencer_key: key(new_sequencer),
+            last_head_hash: [0; 32],
+            committee_key: key(committee),
+            last_seen_alive_at: 1_000,
+            silence_seconds: silence,
+            issued_at: 1_000 + silence + u64::from(committee),
+        },
+        &secret(committee),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_standby_carries_a_silent_pool_on_once_enough_key_holders_confirm() {
+    const STANDBY: u8 = 23;
+    let (fixture, pool_id) = stage_one("takeover-old");
+    fixture
+        .store
+        .record_standbys(pool_id, &[(key(STANDBY), "127.0.0.1:18091".to_owned())])
+        .unwrap();
+    // The pool's own key is no standby of it.
+    assert!(
+        fixture
+            .store
+            .record_standbys(pool_id, &[(key(SEQUENCER), "x:1".to_owned())])
+            .is_err()
+    );
+    assert_eq!(
+        fixture.store.standbys(pool_id).unwrap(),
+        vec![(key(STANDBY), "127.0.0.1:18091".to_owned())]
+    );
+    let confirm = |committee| takeover_confirmation(pool_id, committee, STANDBY, 600);
+
+    // The standby keeps one confirmation per key holder.
+    let path = std::env::temp_dir().join(format!(
+        "absl-committee-takeover-new-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let store = SqliteSequencerStore::open(&path, key(STANDBY)).unwrap();
+    assert_eq!(
+        store.add_takeover_confirmation(&confirm(1)).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.add_takeover_confirmation(&confirm(1)).unwrap().len(),
+        1
+    );
+    // A confirmation for another standby is not kept here.
+    assert!(
+        store
+            .add_takeover_confirmation(&takeover_confirmation(pool_id, 2, 24, 600))
+            .is_err()
+    );
+    let both = store.add_takeover_confirmation(&confirm(3)).unwrap();
+    assert_eq!(both.len(), 2);
+
+    for seed in [10, 31, 32, 33] {
+        store
+            .admit_provider(
+                &SignedProviderAdmissionV1::sign(
+                    ProviderAdmissionV1 {
+                        chain_genesis_hash: CHAIN,
+                        provider_key: key(seed),
+                        registrar_key: key(STANDBY),
+                        identity_commitment: [seed; 32],
+                        registered_at: 1,
+                        valid_until: 30 * 86_400 + 1,
+                    },
+                    &secret(seed),
+                    &secret(STANDBY),
+                )
+                .unwrap(),
+                100,
+            )
+            .unwrap();
+    }
+    // The free notes, at the same script, as the standby copied them.
+    let (request, script_pubkey) = request_for(10, &[1, 2, 3], 44);
+    let core = MockCore {
+        utxo: CoreUtxo {
+            value_sats: 50_000,
+            confirmations: 6,
+            script_pubkey,
+            coinbase: false,
+        },
+        values: Vec::new(),
+    };
+    let registry = Arc::new(SqliteOutpointRegistry::open(&path).unwrap());
+    let verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(core.clone()),
+        [1; 32],
+        Arc::new(core),
+        [2; 32],
+        registry,
+    )
+    .unwrap();
+    let take = |confirmations: &[_], silence| {
+        store.take_over_silent_pool(
+            pool_id,
+            &request,
+            0,
+            400_000,
+            &provider_seats(3),
+            &[key(STANDBY)],
+            silence,
+            confirmations,
+            1_700,
+            &verifier,
+            &secret(STANDBY),
+        )
+    };
+    // One key holder of three is not enough; a pool that wants a longer
+    // silence than the key holders waited is not taken.
+    assert!(matches!(
+        take(&both[..1], 600),
+        Err(SequencerStoreError::InvalidTakeover)
+    ));
+    assert!(matches!(
+        take(&both, 900),
+        Err(SequencerStoreError::InvalidTakeover)
+    ));
+    let (registration, record) = take(&both, 600).unwrap();
+    assert_eq!(registration.record.sequencer_key, key(STANDBY));
+    assert_eq!(record.approved.old_sequencer_key, key(SEQUENCER));
+    assert_eq!(record.new_pool_id, Some(request.pool_id));
+    assert_eq!(store.takeover(request.pool_id).unwrap().unwrap(), record);
+    // The silent service asks by the old pool's id.
+    assert_eq!(store.takeover(pool_id).unwrap().unwrap(), record);
+    assert!(store.request_exit(request.pool_id, 60, 1_800).is_ok());
+
+    // The silent service, answering again, learns of it and stops.
+    assert!(matches!(
+        fixture.store.record_takeover_out(&both[..1], 600, 2_000),
+        Err(SequencerStoreError::InvalidTakeover)
+    ));
+    let out = fixture
+        .store
+        .record_takeover_out(&both, 600, 2_000)
+        .unwrap();
+    assert_eq!(out.approved.new_sequencer_key, key(STANDBY));
+    assert_eq!(fixture.store.handed_over_pools().unwrap(), vec![pool_id]);
+    assert!(matches!(
+        fixture.store.request_exit(pool_id, 60, 2_100),
+        Err(SequencerStoreError::PoolHandedOver)
+    ));
+    let _ = std::fs::remove_file(&path);
+}

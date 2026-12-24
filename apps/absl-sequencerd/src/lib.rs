@@ -65,6 +65,8 @@ pub const RELAY_ACCESS_HEADER: &str = "x-absl-relay-access";
 /// Route of the operator command that verifies and registers a pool.
 pub const OPERATOR_REGISTER_POOL_ROUTE: &str = "/v1/operator/pools";
 
+mod standby;
+
 /// What the operator routes need beyond the ledger: the two-node verifier,
 /// the list of pools the collateral monitor picks up on its next run, and
 /// the pools file a new pool is saved to so it is still watched after a
@@ -132,6 +134,10 @@ struct CollateralPoolFile {
     /// Hex `SignedCommitteeSeatV1` records, one per committee key.
     #[serde(default)]
     committee_seats: Vec<String>,
+    /// The standby sequencers that may carry the pool on if this service
+    /// goes silent, in order.
+    #[serde(default)]
+    standbys: Vec<standby::StandbyFile>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +189,9 @@ struct FaultBody {
 /// reads them.
 static LAST_BLOCK_RUN: AtomicU64 = AtomicU64::new(0);
 static LAST_MONITOR_RUN: AtomicU64 = AtomicU64::new(0);
+/// When this service started; a timer that has not run yet is counted from
+/// here.
+static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
 impl HandoverBody {
     fn parse(&self) -> Option<(SequencerFaultV1, Vec<SignedSequencerHandoverV1>)> {
@@ -229,6 +238,7 @@ impl IntoResponse for ApiError {
 /// Returns an error when configuration is missing or invalid, the database
 /// cannot be opened, or the listener cannot bind.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    STARTED_AT.store(unix_time(), Ordering::Relaxed);
     let database = PathBuf::from(required_env("ABSL_SEQUENCER_DB")?);
     // The sequencer key comes from a key file locked with a passphrase
     // (ABSL_SEQUENCER_KEY_FILE). A key in the clear is refused unless
@@ -310,6 +320,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let worker_key = state.signing_key.clone();
     let monitor_key = state.signing_key.clone();
+    // A standby copies an active service and carries its pools on if it
+    // goes silent and the pools' key holders confirm.
+    if let Some(config) = standby::StandbyConfig::from_env()? {
+        eprintln!(
+            "standby for {} pool(s) of the service at {}; a takeover needs {} seconds of silence and the key holders' confirmation",
+            config.entries.len(),
+            config.active,
+            config.silence_seconds
+        );
+        let standby_store = store.clone();
+        let operator = state
+            .operator
+            .clone()
+            .ok_or("a standby needs Bitcoin nodes")?;
+        let standby_key = state.signing_key.clone();
+        tokio::spawn(async move {
+            standby::standby_worker(standby_store, operator, standby_key, config).await;
+        });
+    }
 
     let bind: SocketAddr = env::var("ABSL_SEQUENCER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8090".into())
@@ -1160,6 +1189,14 @@ async fn revalidation_worker(
     loop {
         ticker.tick().await;
         LAST_MONITOR_RUN.store(unix_time(), Ordering::Relaxed);
+        // A standby may have taken a pool over while this service was
+        // silent; its key holders' confirmations say so.
+        {
+            let store = store.clone();
+            let pools: Vec<[u8; 32]> = requests.iter().map(|request| request.pool_id).collect();
+            let _ =
+                tokio::task::spawn_blocking(move || standby::learn_takeovers(&store, &pools)).await;
+        }
         // A pool handed to another sequencer key is that sequencer's to
         // watch now.
         if let Ok(moved) = store.handed_over_pools() {
@@ -1366,6 +1403,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/pools", post(register_pool))
         .route("/v1/sequencer", get(sequencer_status))
+        .route("/v1/pools/{pool_id}/standbys", get(standby::pool_standbys))
+        .route("/v1/pools/{pool_id}/takeover", get(standby::pool_takeover))
+        .route("/v1/takeovers", get(standby::open_takeovers))
+        .route(
+            "/v1/takeovers/{pool_id}/confirmations",
+            post(standby::confirm_takeover),
+        )
         .route("/v1/faults", post(report_fault))
         .route(
             "/v1/pools/{pool_id}/handover",
@@ -1564,6 +1608,8 @@ async fn operator_register_pool(
     let parsed: RegisterPoolBody = serde_json::from_slice(&body).map_err(malformed)?;
     let entry: CollateralPoolFile =
         serde_json::from_value(parsed.pool.clone()).map_err(|_| bad_request().into_response())?;
+    let standbys =
+        standby::parse_standbys(&entry.standbys).map_err(|_| bad_request().into_response())?;
     let (request, seats) = parse_pool_entry(entry).map_err(|_| bad_request().into_response())?;
     let handover = match &parsed.handover {
         Some(body) => Some(body.parse().ok_or_else(|| bad_request().into_response())?),
@@ -1638,6 +1684,14 @@ async fn operator_register_pool(
         };
         (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response()
     })?;
+    if !standbys.is_empty() {
+        if let Err(error) = state.store.record_standbys(request.pool_id, &standbys) {
+            eprintln!(
+                "pool {} is registered, but its standbys were refused: {error}",
+                encode_hex(&request.pool_id)
+            );
+        }
+    }
     if let Ok(mut added) = operator.newly_registered.lock() {
         added.push(request.clone());
     }
@@ -3949,6 +4003,7 @@ async fn sequencer_status(State(state): State<AppState>) -> Result<impl IntoResp
         "sequencer_key": encode_hex(&key),
         "frozen": frozen.as_ref().map(frozen_json),
         "now": unix_time(),
+        "started_at": STARTED_AT.load(Ordering::Relaxed),
         "last_block_run_at": (block_run > 0).then_some(block_run),
         "last_monitor_run_at": (monitor_run > 0).then_some(monitor_run),
         "pools": pools.len(),

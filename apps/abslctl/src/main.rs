@@ -35,6 +35,7 @@ use absl_protocol::{
 use abslctl::check::{Source, check_pool_against};
 
 mod fault;
+mod keyholder;
 mod provider;
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
@@ -122,6 +123,18 @@ abslctl: operator commands for a running absl-sequencerd
     for the pool. The new service takes the pool on with
     `register-pool --handover-fault <file> --handover-approvals <f1,f2,...>`.
 
+  abslctl keyholder-watch --pool-file <entry> [--daemon <host:port>]
+                          [--state <file>] [--silence <s>] [--every <s>]
+                          [--once]
+
+    A key holder's own watchdog for a pool with standby sequencers (the
+    entry's standbys). While the active service runs it notes the pool's
+    latest pool and head. When the service has been silent for --silence
+    seconds (600) by this watch, and a standby asks to take over from that
+    same head, it signs an ABSL-TAKEOVER/1 confirmation and sends it. It
+    confirms one standby per pool. The committee key is read from
+    ABSL_COMMITTEE_KEY_FILE once, at the start.
+
   abslctl watch [--daemon <host:port>] [--every <s>] [--stale-after <s>]
                 [--monitor-stale-after <s>] [--once] [--on-alarm <command>]
 
@@ -182,6 +195,7 @@ fn main() -> ExitCode {
         Some("sign-handover") => fault::sign_handover_command(&arguments[1..]),
         Some("hand-over") => fault::hand_over_command(&arguments[1..]),
         Some("watch") => fault::watch_command(&arguments[1..]),
+        Some("keyholder-watch") => keyholder::keyholder_watch_command(&arguments[1..]),
         Some("key") => key_command(&arguments[1..]),
         Some("pool-entry") => provider::pool_entry_command(&arguments[1..]),
         Some("notes") => provider::notes_command(&arguments[1..]),

@@ -28,6 +28,7 @@ pub mod refund;
 pub mod relay_access;
 pub mod reservation_record;
 pub mod sequencer_handover;
+pub mod sequencer_takeover;
 pub mod statement_delay;
 pub mod terms;
 pub mod version;

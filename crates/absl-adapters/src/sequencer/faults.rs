@@ -82,7 +82,12 @@ pub(super) fn refuse_if_handed_over(
         params![head.as_slice(), sequencer_key.as_slice()],
         |row| row.get(0),
     )?;
-    if moved {
+    let taken: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_takeovers WHERE pool_id=?1 AND old_sequencer_key=?2)",
+        params![head.as_slice(), sequencer_key.as_slice()],
+        |row| row.get(0),
+    )?;
+    if moved || taken {
         return Err(SequencerStoreError::PoolHandedOver);
     }
     Ok(())
@@ -108,7 +113,7 @@ fn save_fault(
     Ok(())
 }
 
-fn committee_keys_and_threshold(
+pub(super) fn committee_keys_and_threshold(
     seats: &[SignedCommitteeSeatV1],
 ) -> Result<(Vec<[u8; 32]>, usize), SequencerStoreError> {
     let keys: Vec<[u8; 32]> = seats.iter().map(|seat| seat.record.committee_key).collect();
@@ -338,7 +343,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let mut statement = connection
-            .prepare("SELECT pool_id FROM sequencer_handovers WHERE old_sequencer_key=?1")?;
+            .prepare("SELECT pool_id FROM sequencer_handovers WHERE old_sequencer_key=?1 UNION SELECT pool_id FROM sequencer_takeovers WHERE old_sequencer_key=?1")?;
         let rows = statement
             .query_map(params![self.sequencer_key.as_slice()], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -350,7 +355,7 @@ impl SqliteSequencerStore {
     }
 }
 
-fn seats_of(
+pub(super) fn seats_of(
     connection: &Connection,
     pool_id: PoolId,
 ) -> Result<Vec<SignedCommitteeSeatV1>, SequencerStoreError> {

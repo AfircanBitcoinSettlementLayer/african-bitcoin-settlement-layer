@@ -328,7 +328,10 @@ fn check_once(
                 summary,
             );
         }
-        None => return (Some("the block timer has never run".to_owned()), summary),
+        None => match age("started_at") {
+            Some(age) if age <= stale_after => {}
+            _ => return (Some("the block timer has never run".to_owned()), summary),
+        },
     }
     if answer["pools"].as_u64().unwrap_or(0) > 0 {
         match age("last_monitor_run_at") {

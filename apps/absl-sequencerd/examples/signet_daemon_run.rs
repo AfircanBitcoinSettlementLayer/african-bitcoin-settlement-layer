@@ -318,7 +318,7 @@ fn legacy_bytes(transaction: &Transaction) -> Vec<u8> {
 }
 
 fn step(number: u32, title: &str) {
-    println!("\n[{number:>2}/22] {title}");
+    println!("\n[{number:>2}/23] {title}");
 }
 
 /// 1000000 as "1,000,000".
@@ -3293,9 +3293,19 @@ fn run() -> Step<()> {
             Ok(json!({"txid": hex(&txid.to_byte_array()), "vout": note["vout"]}))
         })
         .collect::<Step<_>>()?;
+    // The new service names a standby for the pool: a third service that
+    // carries it on if the new one goes silent (step 22).
+    let standby_secret = keys.secret("sequencer-3");
+    let standby_key = keys.public("sequencer-3");
+    let standby_bind = {
+        let mut address = api.address;
+        address.set_port(address.port() + 2);
+        address.to_string()
+    };
     let mut live_entry = pool_entry.clone();
     live_entry["pool_id"] = json!(live_hex);
     live_entry["outpoints"] = json!(live_outpoints);
+    live_entry["standbys"] = json!([{"sequencer_key": hex(&standby_key), "service": standby_bind}]);
     let live_entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool-handover.json"));
     std::fs::write(&live_entry_file, live_entry.to_string()).map_err(fail("entry file"))?;
     let taken = Command::new(&abslctl_binary)
@@ -3369,14 +3379,258 @@ fn run() -> Step<()> {
     // ------------------------------------------------------------------
     step(
         22,
-        "The provider leaves through the new service: no new orders, a window for appeals, then the key holders sign its notes back",
+        "The new service goes silent; after the silence its standby carries the pool on, confirmed by the key holders",
     );
-    let full_hex = live_hex;
+    // The run cannot wait ten minutes: a minute of silence here.
+    const SILENCE_SECONDS: u64 = 60;
+    let (_, listed_standbys) = api2.get(&format!("/v1/pools/{live_hex}/standbys"))?;
+    check(
+        listed_standbys["standbys"][0]["sequencer_key"] == hex(&standby_key),
+        "the new service lists the pool's standby: its key and where it runs",
+    )?;
+    let api3 = Api {
+        address: SocketAddr::from_str(&standby_bind).map_err(fail("standby address"))?,
+    };
+    if api3.get("/healthz").is_ok() {
+        return Err(format!("something is already listening on {standby_bind}"));
+    }
+    let standby_key_file = lock_key("sequencer-3", &standby_secret)?;
+    let standby_database = work_dir.join(format!("absl-daemon-run-{started}-standby.sqlite3"));
+    let standby_pools_file = work_dir.join(format!("absl-daemon-run-{started}-standby-pools.json"));
+    let standby_file = work_dir.join(format!("absl-daemon-run-{started}-standby.json"));
+    let standby_log = work_dir.join(format!("absl-daemon-run-{started}-standby.log"));
+    std::fs::write(&standby_pools_file, json!({"pools": []}).to_string())
+        .map_err(fail("standby pools file"))?;
+    std::fs::write(
+        &standby_file,
+        json!({"active": new_bind, "pools": [live_entry.clone()]}).to_string(),
+    )
+    .map_err(fail("standby file"))?;
+    let mut standby_settings: Vec<(&'static str, String)> = daemon_settings(&standby_pools_file)
+        .into_iter()
+        .map(|(name, value)| match name {
+            "ABSL_SEQUENCER_DB" => (name, standby_database.display().to_string()),
+            "ABSL_SEQUENCER_KEY_FILE" => (name, standby_key_file.display().to_string()),
+            "ABSL_SEQUENCER_BIND" => (name, standby_bind.clone()),
+            _ => (name, value),
+        })
+        .collect();
+    standby_settings.push(("ABSL_STANDBY_FILE", standby_file.display().to_string()));
+    standby_settings.push(("ABSL_STANDBY_POLL_SECS", "5".to_owned()));
+    standby_settings.push(("ABSL_TAKEOVER_SILENCE_SECS", SILENCE_SECONDS.to_string()));
+    let daemon3 = Daemon::start(&daemon_binary, &standby_log, &standby_settings, &api3)?;
+    println!("        standby log: {}", standby_log.display());
+    for label in std::iter::once("provider").chain(operators.iter().map(String::as_str)) {
+        let record = SignedProviderAdmissionV1::sign(
+            ProviderAdmissionV1 {
+                chain_genesis_hash: chain_id,
+                provider_key: keys.public(label),
+                registrar_key: standby_key,
+                identity_commitment: keys.bytes(&format!("identity-{label}")),
+                registered_at: started - 60,
+                valid_until: started + 30 * 86_400,
+            },
+            &keys.secret(label),
+            &standby_secret,
+        )
+        .map_err(fail("provider admission"))?;
+        api3.post(
+            "/v1/providers",
+            &json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}),
+            201,
+        )?;
+    }
+    let payer_standby = SignedPayerRegistrationV1::sign(
+        PayerRegistrationV1 {
+            chain_genesis_hash: chain_id,
+            payer_key,
+            registrar_key: standby_key,
+            identity_commitment: keys.bytes("identity-payer"),
+            affiliated_provider_key: [0; 32],
+            registered_at: started - 60,
+            valid_until: started + 30 * 86_400,
+        },
+        &keys.secret("payer"),
+        &standby_secret,
+    )
+    .map_err(fail("payer registration"))?;
+    api3.post(
+        "/v1/payers",
+        &json!({"record_hex": hex(&payer_standby.encode().map_err(fail("encode payer"))?)}),
+        201,
+    )?;
+    check(
+        daemon3.log_has("standby for 1 pool(s)"),
+        "a standby starts with its own key and database, copying the new service's record for the pool",
+    )?;
+    // Each key holder's own watch notes that the active service runs.
+    let keyholder_watch = |label: &str| -> Step<String> {
+        let committee_key_file = lock_key(label, &keys.secret(label))?;
+        let state = work_dir.join(format!("absl-daemon-run-{started}-{label}-watch.json"));
+        let output = abslctl(
+            &[
+                "keyholder-watch".to_owned(),
+                "--once".to_owned(),
+                "--pool-file".to_owned(),
+                live_entry_file.display().to_string(),
+                "--daemon".to_owned(),
+                new_bind.clone(),
+                "--silence".to_owned(),
+                SILENCE_SECONDS.to_string(),
+                "--state".to_owned(),
+                state.display().to_string(),
+            ],
+            &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "abslctl keyholder-watch failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    std::fs::write(&live_entry_file, live_entry.to_string()).map_err(fail("entry file"))?;
+    // The new service signs the pool's first head on a timer run; let it, so
+    // the key holders and the standby see the same last head.
+    let _ = api2.wait_for(
+        &format!("/v1/pools/{live_hex}/head/signed"),
+        2 * DAEMON_TICK_SECONDS + 5,
+        |code, _| code == 200,
+    );
+    std::thread::sleep(Duration::from_secs(6));
+    let seen: Vec<String> = committee[..threshold]
+        .iter()
+        .map(|label| keyholder_watch(label))
+        .collect::<Step<_>>()?;
+    println!("        | {}", seen[0]);
+    check(
+        seen.iter().all(|line| line.contains(" OK ")),
+        &format!(
+            "abslctl keyholder-watch: {} key holders' own watches see the new service running",
+            count(threshold)
+        ),
+    )?;
+    // Let the standby copy the pool once more, then stop the new service.
+    std::thread::sleep(Duration::from_secs(12));
+    let silent_from = unix_now();
+    drop(daemon2);
+    let dead = watch(&new_bind)?;
+    for line in String::from_utf8_lossy(&dead.stdout).lines() {
+        println!("        | {line}");
+    }
+    check(
+        dead.status.code() == Some(4),
+        "the new service stops; the watchdog raises the alarm: it does not answer",
+    )?;
+    let early = keyholder_watch(&committee[0])?;
+    println!("        | {early}");
+    check(
+        early.contains("waits") && api3.get(&format!("/v1/pools/{live_hex}/takeover"))?.0 == 404,
+        "too soon: a key holder confirms nothing before the silence is over, and the standby has taken nothing",
+    )?;
+    let wait = (silent_from + SILENCE_SECONDS + 5).saturating_sub(unix_now());
+    println!("        waiting {wait} seconds of silence...");
+    std::thread::sleep(Duration::from_secs(wait));
+    let asked = api3
+        .wait_for("/v1/takeovers", 30, |code, answer| {
+            code == 200
+                && answer["takeovers"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+        })
+        .ok_or_else(|| {
+            format!(
+                "the standby never asked to take over\nstandby log:\n{}",
+                daemon3.log_tail()
+            )
+        })?;
+    check(
+        asked["takeovers"][0]["pool_id"] == live_hex.as_str()
+            && asked["takeovers"][0]["old_sequencer_key"] == hex(&new_sequencer_key),
+        "after the silence the standby asks the key holders to let it carry the pool on",
+    )?;
+    let mut confirmed = Vec::new();
+    for label in &committee[..threshold - 1] {
+        confirmed.push(keyholder_watch(label)?);
+    }
+    println!("        | {}", confirmed[0]);
+    std::thread::sleep(Duration::from_secs(8));
+    check(
+        confirmed.iter().all(|line| line.contains("CONFIRMED"))
+            && api3.get(&format!("/v1/pools/{live_hex}/takeover"))?.0 == 404,
+        &format!(
+            "{} key holders confirm; not enough yet, the standby waits",
+            count(threshold - 1)
+        ),
+    )?;
+    let last = keyholder_watch(&committee[threshold - 1])?;
+    let again = keyholder_watch(&committee[0])?;
+    let carried = api3
+        .wait_for(&format!("/v1/pools/{live_hex}/takeover"), 60, |code, _| {
+            code == 200
+        })
+        .ok_or_else(|| {
+            format!(
+                "the standby did not take the pool over\nstandby log:\n{}",
+                daemon3.log_tail()
+            )
+        })?;
+    let carried_hex = carried["new_pool_id"]
+        .as_str()
+        .ok_or("the takeover names no new pool")?
+        .to_owned();
+    let (_, carried_status) = api3.get(&format!("/v1/pools/{carried_hex}/status"))?;
+    check(
+        last.contains("CONFIRMED")
+            && again.contains("already confirmed")
+            && carried["approved_by"].as_array().map(Vec::len) == Some(threshold)
+            && carried_status["collateral_sats"].as_u64() == Some(live_collateral)
+            && daemon3.log_has("TAKEOVER:"),
+        &format!(
+            "with {} confirmations the standby checked the notes on both nodes and carries the pool on, {} sats, no coin moved; a key holder confirms once",
+            count(threshold),
+            sats(live_collateral)
+        ),
+    )?;
+    // The silent service starts again and learns it no longer runs the pool.
+    // It checks the confirmations against the same silence as the run.
+    let mut back_settings = new_settings.clone();
+    back_settings.push(("ABSL_TAKEOVER_SILENCE_SECS", SILENCE_SECONDS.to_string()));
+    let daemon2 = Daemon::start(&daemon_binary, &new_log, &back_settings, &api2)?;
+    let learned = api2.wait_for(
+        &format!("/v1/pools/{live_hex}/takeover"),
+        4 * DAEMON_TICK_SECONDS,
+        |code, _| code == 200,
+    );
+    let (gone, _) = api2.post_signed(
+        &format!("/v1/pools/{live_hex}/exit"),
+        &json!({}),
+        &keys.secret("provider"),
+    )?;
+    if learned.is_none() {
+        return Err(format!(
+            "the silent service, back again, did not learn of the takeover\nits log:\n{}",
+            daemon2.log_tail()
+        ));
+    }
+    check(
+        learned.is_some() && gone == 410,
+        "the silent service, back again, learns of the takeover from its standby and does nothing more for the pool",
+    )?;
+    drop(daemon2);
+
+    // ------------------------------------------------------------------
+    step(
+        23,
+        "The provider leaves through the standby, now carrying the pool: no new orders, a window for appeals, then the key holders sign its notes back",
+    );
+    let full_hex = carried_hex.clone();
     let full_path = format!("/v1/pools/{full_hex}");
     let full_id: [u8; 32] = decode_hex(&full_hex)?
         .try_into()
         .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
-    let (exit_code, exit) = api2.post_signed(
+    let (exit_code, exit) = api3.post_signed(
         &format!("{full_path}/exit"),
         &json!({}),
         &keys.secret("provider"),
@@ -3405,7 +3659,7 @@ fn run() -> Step<()> {
         &keys.secret("payer"),
     )
     .map_err(fail("third order intent"))?;
-    let (third_code, _) = api2.request(
+    let (third_code, _) = api3.request(
         "POST",
         "/v1/intents",
         None,
@@ -3418,7 +3672,7 @@ fn run() -> Step<()> {
     let release_route = format!("{full_path}/exit/release");
     let release_body = json!({"payout_script_pubkey_hex": hex(provider_script.as_bytes())});
     let (early_code, _) =
-        api2.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+        api3.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
     check(
         early_code == 409,
         "the notes cannot be released while the appeal window runs",
@@ -3428,11 +3682,11 @@ fn run() -> Step<()> {
     println!("        waiting {wait} seconds for the appeal window to close...");
     std::thread::sleep(Duration::from_secs(wait));
     let (release_code, opened) =
-        api2.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+        api3.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
     if release_code != 201 {
         return Err(format!(
             "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
-            daemon2.log_tail()
+            daemon3.log_tail()
         ));
     }
     let release = &opened["release"];
@@ -3468,7 +3722,7 @@ fn run() -> Step<()> {
                     .serialize())
             })
             .collect();
-        api2.post(
+        api3.post(
             &format!("{full_path}/exit/signatures"),
             &json!({
                 "committee_key_hex": hex(&keys.public(label)),
@@ -3515,7 +3769,7 @@ fn run() -> Step<()> {
         "both nodes accepted the release: the provider's and the key holders' signatures are valid on every note",
     )?;
     chain.mine(REFUND_CONFIRMATIONS)?;
-    api2.wait_for(
+    api3.wait_for(
         &format!("{full_path}/exit"),
         8 * DAEMON_TICK_SECONDS,
         |_, exit| exit["release"]["released_at"].is_u64(),
@@ -3523,7 +3777,7 @@ fn run() -> Step<()> {
     .ok_or_else(|| {
         format!(
             "the daemon did not record the release; daemon log:\n{}",
-            daemon2.log_tail()
+            daemon3.log_tail()
         )
     })?;
     check(
@@ -3568,7 +3822,7 @@ fn run() -> Step<()> {
         .map_err(fail("save record"))?;
         println!("        record saved to {target}");
     }
-    drop(daemon2);
+    drop(daemon3);
     drop(daemon);
     let _ = std::fs::remove_file(&scratch_registry);
 
@@ -3583,9 +3837,11 @@ fn run() -> Step<()> {
     println!("  renewal transaction   {renewal_txid_shown}");
     println!("  frozen key            {}", hex(&sequencer_key));
     println!("  new sequencer key     {}", hex(&new_sequencer_key));
+    println!("  standby key           {}", hex(&standby_key));
     println!("  exit release          {release_txid_shown}");
     println!("  ledger database       {}", database.display());
     println!("  daemon log            {}", daemon_log.display());
     println!("  new daemon log        {}", new_log.display());
+    println!("  standby log           {}", standby_log.display());
     Ok(())
 }
