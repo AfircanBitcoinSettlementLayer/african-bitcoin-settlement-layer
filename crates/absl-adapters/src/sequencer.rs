@@ -447,6 +447,25 @@ CREATE TABLE IF NOT EXISTS sequencer_takeovers (
     approvals BLOB NOT NULL,
     recorded_at INTEGER NOT NULL CHECK(recorded_at > 0)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_carry_snapshots (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    head_hash BLOB NOT NULL CHECK(length(head_hash) = 32),
+    snapshot TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL CHECK(fetched_at > 0)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_carried_acceptances (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    accepted_at INTEGER NOT NULL CHECK(accepted_at > 0),
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_adopted_pools (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    old_sequencer_key BLOB NOT NULL CHECK(length(old_sequencer_key) = 32),
+    new_sequencer_key BLOB NOT NULL CHECK(length(new_sequencer_key) = 32),
+    carried_events INTEGER NOT NULL CHECK(carried_events >= 0),
+    adopted_at INTEGER NOT NULL CHECK(adopted_at > 0)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_faults (
     sequencer_key BLOB PRIMARY KEY CHECK(length(sequencer_key) = 32),
     conflict TEXT NOT NULL,
@@ -619,6 +638,9 @@ pub enum SequencerStoreError {
     /// The takeover is not confirmed by enough of the pool's key holders
     /// for one of its standbys.
     InvalidTakeover,
+    /// The copy of a pool's open orders is malformed, or does not end at
+    /// the head the key holders named.
+    InvalidCarry,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -855,6 +877,9 @@ impl std::fmt::Display for SequencerStoreError {
                 "the takeover is not confirmed by enough of the pool's key holders for one of its standbys",
             ),
             Self::PoolHandedOver => f.write_str("the pool moved to another sequencer key"),
+            Self::InvalidCarry => f.write_str(
+                "the copy of the pool's open orders is malformed or does not end at the head the key holders named",
+            ),
             Self::StatementAlreadyDelayed => {
                 f.write_str("this side already filed a note that its statement was delayed")
             }
@@ -1004,6 +1029,7 @@ impl OrderPhase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OrderSummary {
+    order_id: [u8; 32],
     payer_key: [u8; 32],
     sats: u64,
     phase: OrderPhase,
@@ -2628,6 +2654,48 @@ impl SqliteSequencerStore {
         verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
         signing_key: &SecretKey,
     ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
+        let registration = self.register_successor_pool_inner(
+            predecessor_pool_id,
+            request,
+            spending_transaction,
+            reason,
+            fee_reserve_sats,
+            now,
+            verifier,
+            signing_key,
+        )?;
+        // What is left of a pool adopted from a silent service only finishes
+        // that service's orders, like the pool it follows.
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        if let Some(adopted) = carry::adoption(&connection, predecessor_pool_id)? {
+            connection.execute(
+                "INSERT OR IGNORE INTO sequencer_adopted_pools(pool_id, old_sequencer_key, new_sequencer_key, carried_events, adopted_at) VALUES(?1, ?2, ?3, 0, ?4)",
+                params![
+                    registration.record.pool_id.as_slice(),
+                    adopted.old_key.as_slice(),
+                    adopted.new_key.as_slice(),
+                    to_i64(now)?
+                ],
+            )?;
+        }
+        Ok(registration)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_successor_pool_inner(
+        &self,
+        predecessor_pool_id: PoolId,
+        request: &crate::bitcoin::PoolCollateralRequest,
+        spending_transaction: &[u8],
+        reason: SuccessionReason,
+        fee_reserve_sats: u64,
+        now: u64,
+        verifier: &dyn crate::bitcoin::BitcoinCollateralVerifier,
+        signing_key: &SecretKey,
+    ) -> Result<SignedPoolRegistrationV1, SequencerStoreError> {
         use absl_protocol::pool_registration::PoolRegistrationV1;
         use miniscript::bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
 
@@ -2670,7 +2738,9 @@ impl SqliteSequencerStore {
                 .optional()?
                 .ok_or(SequencerStoreError::UnknownPool)?;
             let predecessor = SignedPoolRegistrationV1::decode(&registration)?.record;
-            if predecessor.sequencer_key != self.sequencer_key {
+            if predecessor.sequencer_key != self.sequencer_key
+                && !carry::adopted_here(&connection, predecessor_pool_id)?
+            {
                 return Err(SequencerStoreError::WrongSequencer);
             }
             if pool_succession(&connection, predecessor_pool_id)?.is_some() {
@@ -3711,6 +3781,9 @@ impl SqliteSequencerStore {
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         faults::refuse_if_frozen(&connection, &self.sequencer_key)?;
         faults::refuse_if_handed_over(&connection, intent.pool_id, &self.sequencer_key)?;
+        if carry::adopted_here(&connection, collateral_head(&connection, intent.pool_id)?)? {
+            return Err(SequencerStoreError::PoolHandedOver);
+        }
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_active_payer(
             &transaction,
@@ -3937,6 +4010,7 @@ impl SqliteSequencerStore {
         // key gets no more blocks here.
         if faults::frozen_key(&transaction, &self.sequencer_key)?.is_some()
             || faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key).is_err()
+            || carry::adopted_here(&transaction, pool_id)?
         {
             return Ok(None);
         }
@@ -4189,15 +4263,20 @@ impl SqliteSequencerStore {
             .connection
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
-        let mut statement = connection.prepare("SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 AND event_sequence>?2 ORDER BY event_sequence")?;
+        let adopted = carry::adoption(&connection, pool_id)?;
+        let mut statement = connection.prepare("SELECT event_sequence, encoded_event FROM sequencer_order_events WHERE pool_id=?1 AND event_sequence>?2 ORDER BY event_sequence")?;
         let rows = statement.query_map(
             params![pool_id.as_slice(), to_i64(after_sequence)?],
-            |row| row.get::<_, Vec<u8>>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )?;
         let events = rows
             .map(|row| {
-                SignedPoolLifecycleEventV1::decode(&row?, &self.sequencer_key)
-                    .map_err(SequencerStoreError::from)
+                let (sequence, bytes) = row?;
+                SignedPoolLifecycleEventV1::decode(
+                    &bytes,
+                    &carry::event_signer(adopted, positive(sequence)?, &self.sequencer_key),
+                )
+                .map_err(SequencerStoreError::from)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut expected_sequence = after_sequence.saturating_add(1);
@@ -4328,8 +4407,10 @@ impl SqliteSequencerStore {
         // A provider cannot report delivery against nothing: the relay must
         // already hold the fiat offer this payer countersigned for this order.
         if action.kind == PoolOrderActionKind::FiatPaid {
+            // A standby finishing a silent service's order holds only the
+            // fact that the payer accepted, not the offer itself.
             let accepted: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sequencer_order_relay WHERE pool_id=?1 AND order_id=?2 AND accepted_offer IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM sequencer_order_relay WHERE pool_id=?1 AND order_id=?2 AND accepted_offer IS NOT NULL) OR EXISTS(SELECT 1 FROM sequencer_carried_acceptances WHERE pool_id=?1 AND order_id=?2)",
                 params![action.pool_id.as_slice(), action.order_id.as_slice()],
                 |row| row.get(0),
             )?;
@@ -5042,13 +5123,19 @@ fn pool_order_summaries(
     // (reported paid, appealed, released)
     let mut events = HashMap::<[u8; 32], (bool, bool, bool)>::new();
     {
+        let adopted = carry::adoption(connection, pool_id)?;
         let mut statement = connection.prepare(
-            "SELECT encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
+            "SELECT event_sequence, encoded_event FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence",
         )?;
-        let rows =
-            statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        let rows = statement.query_map(params![pool_id.as_slice()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
         for row in rows {
-            let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+            let (sequence, bytes) = row?;
+            let event = SignedPoolLifecycleEventV1::decode(
+                &bytes,
+                &carry::event_signer(adopted, positive(sequence)?, sequencer_key),
+            )?;
             let state = events.entry(event.record.action.order_id).or_default();
             match event.record.action.kind {
                 PoolOrderActionKind::FiatPaid => state.0 = true,
@@ -5098,6 +5185,7 @@ fn pool_order_summaries(
                 }
             };
             Ok(OrderSummary {
+                order_id,
                 payer_key: fixed::<32>(&payer_key, "payer key")?,
                 sats: positive(sats)?,
                 phase,
@@ -6048,8 +6136,16 @@ fn load_accepted_reservations(
         event_statement.query_map(params![pool_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
     let mut expected_event_seq = 1_u64;
     let mut previous_event_hash = [0_u8; 32];
+    let adopted = carry::adoption(transaction, pool_id)?;
     for row in event_rows {
-        let event = SignedPoolLifecycleEventV1::decode(&row?, &registration.record.sequencer_key)?;
+        let event = SignedPoolLifecycleEventV1::decode(
+            &row?,
+            &carry::event_signer(
+                adopted,
+                expected_event_seq,
+                &registration.record.sequencer_key,
+            ),
+        )?;
         if event.record.event_sequence != expected_event_seq
             || event.record.previous_event_hash != previous_event_hash
             || event.record.action.pool_id != pool_id
@@ -6170,8 +6266,12 @@ fn lifecycle_state_conn(
     let mut previous_hash = [0_u8; 32];
     let mut state: Option<(u64, bool, bool)> = None;
     let dismissed = appeal_may_close(connection, pool_id, order_id)?;
+    let adopted = carry::adoption(connection, pool_id)?;
     for row in rows {
-        let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+        let event = SignedPoolLifecycleEventV1::decode(
+            &row?,
+            &carry::event_signer(adopted, sequence, sequencer_key),
+        )?;
         if event.record.event_sequence != sequence
             || event.record.previous_event_hash != previous_hash
             || event.record.action.pool_id != pool_id
@@ -6253,8 +6353,12 @@ fn lifecycle_state_tx(
     let mut previous_hash = [0_u8; 32];
     let mut state: Option<(u64, bool, bool)> = None;
     let dismissed = appeal_may_close(transaction, pool_id, order_id)?;
+    let adopted = carry::adoption(transaction, pool_id)?;
     for row in rows {
-        let event = SignedPoolLifecycleEventV1::decode(&row?, sequencer_key)?;
+        let event = SignedPoolLifecycleEventV1::decode(
+            &row?,
+            &carry::event_signer(adopted, sequence, sequencer_key),
+        )?;
         if event.record.event_sequence != sequence
             || event.record.previous_event_hash != previous_hash
             || event.record.action.pool_id != pool_id
@@ -6433,6 +6537,9 @@ pub use evidence::{
 mod faults;
 pub use faults::{FrozenKey, HandoverRecord};
 mod takeover;
+
+mod carry;
+pub use carry::CarrySnapshot;
 pub use takeover::TakeoverRecord;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};

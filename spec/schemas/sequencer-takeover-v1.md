@@ -37,13 +37,26 @@ A set counts when every confirmation verifies; all name the same chain, pool, ol
 
 ## Carrying the pool on
 
-With enough confirmations the standby registers the pool's free notes, at the same script, under its own key: the seats are checked as for a new pool and the notes on both nodes, short of the stage's size if need be. The pool id is new, because notes held by orders still open at the silent service are left out: those orders are still the silent service's to finish.
+With enough confirmations the standby registers the pool's free notes, at the same script, under its own key: the seats are checked as for a new pool and the notes on both nodes, short of the stage's size if need be. The pool id is new, because notes held by orders still open at the silent service are left out of it.
+
+## Orders open at the silent service
+
+While the active service runs, each standby copies what it needs to finish the pool's open orders safely, from `GET /v1/pools/{pool}/carry`. Only the pool's standbys may read it. The request carries the standby's key, a Unix time and a BIP340 signature over
+
+    SHA-256("ABSL-CARRYREAD/1" || pool_id (32) || issued_at (u64, big-endian))
+
+and is good for five minutes either side of the service's clock.
+
+The copy holds the pool's public record (registration, seats, blocks, order events, heads and countersignatures), the notes, each open order's notes, its refunds signed in advance and where they pay, the appeal, evidence and judging state, the payer's wallet key, and whether and when the payer accepted the provider's offer. It holds no invoice, Terms, offer, payment proof or wallet nonce, and nothing that identifies the payer.
+
+At the takeover the standby checks that its copy replays: every block and event signed by the old key, and its latest head the one the key holders named, with the same block and event counts. It then adopts the old pool to finish its open orders only. The old pool takes no new orders, blocks, renewals or top-ups there. Order events up to that head stay signed by the old key; every event after is signed by the standby's key, in the same chain. The free notes leave the adopted pool. The standby watches the orders' notes on both nodes, and what is left of the pool after a refund is adopted too.
+
+`GET /v1/pools/{pool}/takeover` on the standby gives `carried_events`, the number of events the old key signed. A checker verifies the confirmations against the pool's committee and switches keys there.
 
 The silent service, answering again, asks each of the pool's standbys for a takeover, checks the confirmations against its own record of the pool's seats and standbys, and from then on does nothing more for the pool.
 
 ## What this does not do
 
-- It does not carry over orders open at the moment of silence.
 - A network split in which the key holders also cannot reach a running service can let a takeover happen while that service still takes orders; it stops when it learns of the takeover.
 - It does not stop a running sequencer from delaying orders. Several operators signing each block together would.
 

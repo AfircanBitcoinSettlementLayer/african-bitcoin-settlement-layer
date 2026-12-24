@@ -175,8 +175,9 @@ start their six months again.
 In the last step the provider leaves. It asks to exit; a new order for the
 pool is refused, and the release is refused while the appeal window runs (one
 minute in this run, set with `ABSL_EXIT_WINDOW_SECONDS`; three weeks for
-real). After the window, with nothing open, one transaction returns all
-twenty notes to the provider. The key holders' signatures alone do not
+real). After the window, with nothing open in it, one transaction returns
+the pool's notes to the provider: all twenty, less any an order carried
+from a silent service still holds. The key holders' signatures alone do not
 complete it; the provider's does. Both nodes accept it, and after six
 confirmations the daemon records that the provider has left. The run has
 twenty-three steps.
@@ -238,4 +239,4 @@ provider leaves through the new service.
 
 ## A silent sequencer and its standby (23 December 2026)
 
-Step 22. The new service named a third service as the pool's standby. The standby starts with its own key and database and copies the pool. Each key holder's `abslctl keyholder-watch` sees the new service running. The run stops the new service; the watchdog raises the alarm. Too soon, a key holder confirms nothing. After a minute of silence (ten minutes for real) the standby asks; one key holder short of the threshold is not enough, and with the last one the standby checks the notes on both nodes and carries the pool on. The stopped service starts again, learns of the takeover from its standby and does nothing more for the pool. In step 23 the provider leaves through the standby.
+Step 22. The new service named a third service as the pool's standby. The standby starts with its own key and database and copies the pool. Each key holder's `abslctl keyholder-watch` sees the new service running. The run stops the new service; the watchdog raises the alarm. An order is open at the new service when it stops: accepted, its refund signed in advance, the offer accepted and the fiat reported paid. Too soon, a key holder confirms nothing. After a minute of silence (ten minutes for real) the standby asks; one key holder short of the threshold is not enough, and with the last one the standby checks the notes on both nodes and carries the pool on. The standby checks its copy of the open order against the head the key holders named, finishes the order under its own key and watches its notes on both nodes. The payer appeals at the standby within the 30 minutes; a new order for the old pool is refused; `abslctl check-pool` replays the old pool at the standby and switches keys where the key holders confirmed. The stopped service starts again, learns of the takeover from its standby and does nothing more for the pool. In step 23 the provider leaves through the standby with the free notes; the open order's notes stay with the order.

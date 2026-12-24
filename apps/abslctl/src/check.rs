@@ -23,6 +23,7 @@ use absl_engine::{
 };
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1},
+    sequencer_takeover::SignedSequencerTakeoverV1,
     judge_vote::{
         JudgeDecisionV1, JudgeOutcome, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
     },
@@ -252,6 +253,71 @@ pub fn check_pool_against(
             .push("committee: the pool has no staged committee".to_owned());
     }
 
+    // ---- Takeover ------------------------------------------------------
+    // A pool whose service went silent is finished by one of its standbys.
+    // Its order events up to the head the key holders named are the old
+    // key's; every event after is the standby's, and so are later rulings
+    // and heads. The switch counts only with enough key holders' signed
+    // confirmations for that standby.
+    let (takeover_status, takeover) = source.get(&format!("{pool}/takeover"))?;
+    let mut carried: Option<([u8; 32], u64)> = None;
+    if takeover_status == 200 {
+        if let Some(events) = takeover.get("carried_events").and_then(Value::as_u64) {
+            let threshold = stage
+                .map(|stage| stage.rules().threshold)
+                .ok_or("a takeover of a pool with no committee")?;
+            let confirmations: Vec<SignedSequencerTakeoverV1> = takeover
+                .get("confirmations_hex")
+                .and_then(Value::as_array)
+                .ok_or("the takeover answer has no confirmations")?
+                .iter()
+                .map(|text| {
+                    SignedSequencerTakeoverV1::decode(&unhex(
+                        text.as_str().ok_or("a confirmation is not text")?,
+                    )?)
+                    .map_err(|_| "a takeover confirmation is not a valid record".to_owned())
+                })
+                .collect::<Finding<_>>()?;
+            let new_key = confirmations
+                .first()
+                .ok_or("a takeover with no confirmations")?
+                .record
+                .new_sequencer_key;
+            let mut by = BTreeSet::new();
+            for confirmation in &confirmations {
+                confirmation
+                    .verify()
+                    .map_err(|_| "a takeover confirmation's signature is invalid")?;
+                let record = &confirmation.record;
+                if record.pool_id != pool_id
+                    || record.chain_genesis_hash != registered.chain_genesis_hash
+                    || record.old_sequencer_key != sequencer_key
+                    || record.new_sequencer_key != new_key
+                    || !committee_keys.contains(&record.committee_key)
+                {
+                    return Err(
+                        "a takeover confirmation is not one of this pool's key holders' for this standby"
+                            .to_owned(),
+                    );
+                }
+                by.insert(record.committee_key);
+            }
+            if by.len() < threshold {
+                return Err(format!(
+                    "the takeover is confirmed by {} key holders; the pool's collateral needs {threshold}",
+                    by.len()
+                ));
+            }
+            report.checked.push(format!(
+                "takeover: {} key holders confirmed standby {}; its key signs the record after event {events}",
+                by.len(),
+                hex(&new_key)
+            ));
+            carried = Some((new_key, events));
+        }
+    }
+    let signs_later = |key: &[u8; 32]| carried.is_some_and(|(new_key, _)| new_key == *key);
+
     // ---- Blocks ---------------------------------------------------------
     let head = fetch(source, &format!("{pool}/head"))?;
     let head_sequence = head.get("sequence").and_then(Value::as_u64).unwrap_or(0);
@@ -355,15 +421,19 @@ pub fn check_pool_against(
         .enumerate()
         .map(|(index, event)| {
             let bytes = unhex(event.as_str().ok_or("an event is not text")?)?;
+            let signer = match carried {
+                Some((new_key, events)) if index as u64 >= events => new_key,
+                _ => sequencer_key,
+            };
             let event =
-                SignedPoolLifecycleEventV1::decode(&bytes, &sequencer_key).map_err(|_| {
+                SignedPoolLifecycleEventV1::decode(&bytes, &signer).map_err(|_| {
                     format!(
                         "event {} is not a valid record of this sequencer",
                         index + 1
                     )
                 })?;
             event
-                .verify(&sequencer_key)
+                .verify(&signer)
                 .map_err(|_| format!("event {}: a signature is invalid", index + 1))?;
             Ok(event)
         })
@@ -535,7 +605,7 @@ pub fn check_pool_against(
             .verify()
             .map_err(|_| format!("order {name}: the decision's signature is invalid"))?;
         let ruling = &decision.record;
-        if ruling.sequencer_key != sequencer_key {
+        if ruling.sequencer_key != sequencer_key && !signs_later(&ruling.sequencer_key) {
             return Err(format!(
                 "order {name}: the decision is signed by a different sequencer key"
             ));
@@ -789,7 +859,7 @@ pub fn check_pool_against(
         head.verify()
             .map_err(|_| format!("{whose}: the signature is invalid"))?;
         let at = &head.record;
-        if at.sequencer_key != sequencer_key {
+        if at.sequencer_key != sequencer_key && !signs_later(&at.sequencer_key) {
             return Err(format!("{whose} is signed by a different sequencer key"));
         }
         if at.pool_id != pool_id || at.chain_genesis_hash != registered.chain_genesis_hash {

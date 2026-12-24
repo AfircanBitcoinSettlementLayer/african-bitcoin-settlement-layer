@@ -15,7 +15,7 @@
 - [`pool-succession-v1.md`](pool-succession-v1.md): how the collateral left after a refund is registered as the pool, what happens to open orders, and the top-up.
 - [`fee-gauge-v1.md`](fee-gauge-v1.md): draft fee-reserve gauge: payout size model, feerate reading, and the admission rule.
 - [`ledger-head-v1.md`](ledger-head-v1.md): draft sequencer-signed ledger head, the key holders' countersignature, and when two heads prove the sequencer showed two records.
-- [`sequencer-takeover-v1.md`](sequencer-takeover-v1.md): draft standby sequencers and the key holders' confirmation that one may carry a silent pool on.
+- [`sequencer-takeover-v1.md`](sequencer-takeover-v1.md): draft standby sequencers, the key holders' confirmation that one may carry a silent pool on, and how a standby finishes the orders open there.
 - [`sequencer-handover-v1.md`](sequencer-handover-v1.md): draft proof that a sequencer key signed two records, the freeze that follows, and the key holders' approval of a new key.
 - [`provider-rails-v1.md`](provider-rails-v1.md): draft provider-signed list of the rails it pays out on, each with the proof it will show in a dispute.
 - [`payer-block-v1.md`](payer-block-v1.md): draft provider-signed payer block, the per-payer limit, and the public pool status route.

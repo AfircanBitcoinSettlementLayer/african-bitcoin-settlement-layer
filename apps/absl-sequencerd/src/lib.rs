@@ -1405,6 +1405,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sequencer", get(sequencer_status))
         .route("/v1/pools/{pool_id}/standbys", get(standby::pool_standbys))
         .route("/v1/pools/{pool_id}/takeover", get(standby::pool_takeover))
+        .route("/v1/pools/{pool_id}/carry", get(standby::pool_carry))
         .route("/v1/takeovers", get(standby::open_takeovers))
         .route(
             "/v1/takeovers/{pool_id}/confirmations",

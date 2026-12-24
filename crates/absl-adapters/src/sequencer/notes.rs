@@ -611,7 +611,9 @@ impl SqliteSequencerStore {
                 .optional()?
                 .ok_or(SequencerStoreError::UnknownPool)?;
             let predecessor = SignedPoolRegistrationV1::decode(&registration)?.record;
-            if predecessor.sequencer_key != self.sequencer_key {
+            if predecessor.sequencer_key != self.sequencer_key
+                && !super::carry::adopted_here(&connection, predecessor_pool_id)?
+            {
                 return Err(SequencerStoreError::WrongSequencer);
             }
             if pool_succession(&connection, predecessor_pool_id)?.is_some() {

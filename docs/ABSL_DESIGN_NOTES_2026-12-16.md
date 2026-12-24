@@ -49,7 +49,9 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 
 **Decided and built 2026-12-23.** One active sequencer per pool and standbys named in the pool's entry. A standby copies the active service's public record. When the active service has been silent for ten minutes, the standby asks the pool's key holders; each key holder's own watchdog checks the active service itself and confirms only if it also saw ten minutes of silence, from the same last head. The key holders decide, not the standby: a standby whose own connection failed cannot take a pool from a running service, and a key holder confirms one standby per pool, so two cannot both take it. With as many confirmations as the collateral needs, the standby carries the pool on. No coin moves.
 
-Not solved: orders open at the moment the active service went silent stay with it; their notes stay out of the standby's pool. A network split in which the key holders also cannot reach a running service can still leave it taking orders until it learns of the takeover.
+**Open orders carried over, decided and built 2026-12-24.** The standby copies only what finishes an order safely: the notes it holds, the refunds signed in advance, the appeal and judging state, the payer's wallet key and the fact that the payer accepted the offer. It gets no invoice, Terms or offer, and nothing that identifies the payer. At the takeover it adopts the old pool to finish those orders only, under its own key, after checking that its copy ends at the head the key holders confirmed. The free notes go to its new pool as before.
+
+Not solved: a network split in which the key holders also cannot reach a running service can still leave it taking orders until it learns of the takeover.
 
 ## 2b. A sequencer caught cheating
 

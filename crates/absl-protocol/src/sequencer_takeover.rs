@@ -264,3 +264,65 @@ pub fn approve_takeover(
         approved_by,
     })
 }
+
+/// Domain of a standby's request to read a pool's open orders.
+pub const CARRY_READ_V1_TAG: &[u8; 16] = b"ABSL-CARRYREAD/1";
+
+/// How long a standby's signed read request stays good.
+pub const CARRY_READ_VALID_SECONDS: u64 = 300;
+
+fn carry_read_digest(pool_id: &[u8; 32], issued_at: u64) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(CARRY_READ_V1_TAG);
+    hash.update(pool_id);
+    hash.update(issued_at.to_be_bytes());
+    hash.finalize().into()
+}
+
+/// A standby signs its request to copy a pool's open orders, so that only
+/// the pool's own standbys get them.
+///
+/// # Errors
+/// None in practice; kept for the signing API's shape.
+pub fn sign_carry_read(
+    pool_id: &[u8; 32],
+    issued_at: u64,
+    standby_secret: &SecretKey,
+) -> Result<[u8; 64], ProtocolError> {
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_secret_key(&secp, standby_secret);
+    Ok(secp
+        .sign_schnorr_no_aux_rand(
+            &Message::from_digest(carry_read_digest(pool_id, issued_at)),
+            &keypair,
+        )
+        .serialize())
+}
+
+/// Whether `signature` is `standby_key`'s request to read `pool_id`, made
+/// at `issued_at`, and still good at `now`.
+#[must_use]
+pub fn verify_carry_read(
+    pool_id: &[u8; 32],
+    issued_at: u64,
+    standby_key: &[u8; 32],
+    signature: &[u8; 64],
+    now: u64,
+) -> bool {
+    if now.abs_diff(issued_at) > CARRY_READ_VALID_SECONDS {
+        return false;
+    }
+    let (Ok(key), Ok(signature)) = (
+        XOnlyPublicKey::from_slice(standby_key),
+        schnorr::Signature::from_slice(signature),
+    ) else {
+        return false;
+    };
+    Secp256k1::verification_only()
+        .verify_schnorr(
+            &signature,
+            &Message::from_digest(carry_read_digest(pool_id, issued_at)),
+            &key,
+        )
+        .is_ok()
+}

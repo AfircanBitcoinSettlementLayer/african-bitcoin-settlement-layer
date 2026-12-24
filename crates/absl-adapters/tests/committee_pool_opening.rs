@@ -5206,3 +5206,436 @@ fn a_standby_carries_a_silent_pool_on_once_enough_key_holders_confirm() {
     ));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Provider 10 delivers the order's package and the payer accepts the offer.
+fn deliver_and_accept(
+    store: &SqliteSequencerStore,
+    intent: &SignedOrderIntentV1,
+    block_sequence: u64,
+    queue_sequence: u64,
+    at: u64,
+) {
+    use absl_adapters::sequencer::ProviderOrderPackage;
+    use absl_protocol::{
+        fiat_offer::{
+            DeliveryClass, DeliveryKind, FiatOfferV1, SignedFiatOfferV1, rail_id,
+            recipient_commitment,
+        },
+        invoice_binding::{InvoiceBindingV1, SignedInvoiceBindingV1},
+        terms::TermsV2,
+    };
+    let order = &intent.intent;
+    let block = store
+        .block(order.pool_id, block_sequence)
+        .unwrap()
+        .unwrap();
+    let terms = TermsV2 {
+        chain_genesis_hash: order.chain_genesis_hash,
+        order_id: order.order_id,
+        invoice_payment_hash: Sha256::digest([0x42; 32]).into(),
+        sats_amount: order.sats_amount,
+        invoice_created_at: at,
+        invoice_expiry: at + 50,
+        window_seconds: 900,
+        refund_onchain_commit: order.refund_commitment,
+        collateral_set_hash: order.pool_id,
+        collateral_policy_hash: store
+            .pool_registration(order.pool_id)
+            .unwrap()
+            .unwrap()
+            .record
+            .collateral_policy_hash,
+        provider_key_epoch: 1,
+        log_key_ref: key(10),
+        ln_payee_node_id: secp256k1::PublicKey::from_secret_key(&Secp256k1::new(), &secret(24))
+            .serialize(),
+        parameter_set_hash: [9; 32],
+    };
+    let binding = SignedInvoiceBindingV1::sign(
+        InvoiceBindingV1 {
+            chain_genesis_hash: order.chain_genesis_hash,
+            pool_id: order.pool_id,
+            accepted_block_hash: block.block.block_hash().unwrap(),
+            block_sequence,
+            queue_sequence,
+            order_id: order.order_id,
+            sats_amount: order.sats_amount,
+            request_commitment: intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key: key(10),
+        },
+        &secret(10),
+    )
+    .unwrap();
+    let rail = rail_id("mpesa-tz").unwrap();
+    let offer = SignedFiatOfferV1::sign(
+        FiatOfferV1 {
+            chain_genesis_hash: order.chain_genesis_hash,
+            pool_id: order.pool_id,
+            order_id: order.order_id,
+            sats_amount: order.sats_amount,
+            request_commitment: intent.request_commitment().unwrap(),
+            terms_digest: terms.digest().unwrap(),
+            provider_key: key(10),
+            payer_key: intent.wallet_key,
+            currency: *b"TZS",
+            local_amount_minor: 150_000,
+            rail_id: rail,
+            delivery_kind: DeliveryKind::Money,
+            delivery_class: DeliveryClass::Fast,
+            delivery_window_seconds: 900,
+            recipient_commitment: recipient_commitment(&rail, &[0x5a; 32], b"+255700000001")
+                .unwrap(),
+            issued_at: at,
+            expires_at: at + 50,
+        },
+        &secret(10),
+    )
+    .unwrap();
+    let bolt11 = absl_adapters::bolt11::sign_invoice(
+        absl_adapters::bolt11::InvoiceNetwork::Signet,
+        terms.sats_amount,
+        terms.invoice_created_at,
+        u32::try_from(terms.invoice_expiry - terms.invoice_created_at).unwrap(),
+        terms.invoice_payment_hash,
+        [3; 32],
+        "ABSL test order",
+        &secret(24),
+    )
+    .unwrap()
+    .bolt11;
+    let package = ProviderOrderPackage {
+        bolt11,
+        terms,
+        binding,
+        offer,
+    };
+    store
+        .deliver_order_package(order.pool_id, order.order_id, &package, at)
+        .unwrap();
+    let accepted = package.offer.accept(&secret(PAYER), at + 5).unwrap();
+    store
+        .accept_order_offer(order.pool_id, order.order_id, &accepted, at + 5)
+        .unwrap();
+}
+
+#[test]
+fn a_standby_finishes_the_orders_open_at_a_silent_service_with_its_own_key() {
+    use miniscript::bitcoin::hashes::Hash;
+
+    const STANDBY: u8 = 23;
+    let (fixture, pool_id) = stage_one("carry-old");
+    {
+        use absl_protocol::provider_rails::{
+            ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1,
+        };
+        let rails = SignedProviderRailsV1::sign(
+            ProviderRailsV1 {
+                chain_genesis_hash: CHAIN,
+                provider_key: key(10),
+                sequence: 1,
+                issued_at: 50,
+                rails: vec![ListedRail {
+                    name: "mpesa-tz".into(),
+                    currency: *b"TZS",
+                    proof: RailProof::OperatorStatement,
+                }],
+            },
+            &secret(10),
+        )
+        .unwrap();
+        assert!(fixture.store.publish_provider_rails(&rails, 50).unwrap());
+    }
+    fixture
+        .store
+        .record_standbys(pool_id, &[(key(STANDBY), "127.0.0.1:18091".to_owned())])
+        .unwrap();
+    // Two orders are open when the service goes silent: one the provider
+    // reported paid, one it never answered.
+    let paid = fixture.open_order(pool_id, 51, 2_000);
+    let silent = fixture.open_order(pool_id, 52, 2_100);
+    // A third the payer accepted, but the provider had not reported yet.
+    let accepted = fixture.open_order(pool_id, 53, 2_200);
+    deliver_and_accept(
+        &fixture.store,
+        &fixture.intent(pool_id, PAYER, 53, 2_200),
+        accepted.0,
+        accepted.1,
+        2_230,
+    );
+    let commitment = |order: u8, at| {
+        fixture
+            .intent(pool_id, PAYER, order, at)
+            .request_commitment()
+            .unwrap()
+    };
+    deliver_and_accept(
+        &fixture.store,
+        &fixture.intent(pool_id, PAYER, 51, 2_000),
+        paid.0,
+        paid.1,
+        2_030,
+    );
+    let paid_at = 2_400;
+    fixture
+        .store
+        .append_order_action(
+            &PoolOrderActionV1::sign(
+                CHAIN,
+                pool_id,
+                paid.0,
+                paid.1,
+                [51; 32],
+                1_000,
+                commitment(51, 2_000),
+                PoolOrderActionKind::FiatPaid,
+                &secret(10),
+            )
+            .unwrap(),
+            paid_at,
+            &secret(SEQUENCER),
+        )
+        .unwrap();
+    let head = fixture
+        .store
+        .advance_ledger_head(pool_id, 100, 2_500, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    let head_hash = head.head_hash().unwrap();
+
+    // The standby's copy, as the active service hands it over.
+    let snapshot = fixture.store.carry_snapshot(pool_id).unwrap();
+    assert_eq!(snapshot.pool_id, pool_id);
+    assert_eq!(snapshot.head_hash, head_hash);
+    let text = snapshot.to_json().to_string();
+    // Nothing of the order relay goes to the standby.
+    assert!(!text.contains("sequencer_order_relay"));
+    assert!(!text.contains("sequencer_payment_proofs"));
+
+    let path = std::env::temp_dir().join(format!(
+        "absl-committee-carry-new-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let store = SqliteSequencerStore::open(&path, key(STANDBY)).unwrap();
+    store
+        .store_carry_snapshot(
+            &absl_adapters::sequencer::CarrySnapshot::from_json(
+                &serde_json::from_str(&text).unwrap(),
+            )
+            .unwrap(),
+            2_600,
+        )
+        .unwrap();
+    for seed in [10, 31, 32, 33] {
+        store
+            .admit_provider(
+                &SignedProviderAdmissionV1::sign(
+                    ProviderAdmissionV1 {
+                        chain_genesis_hash: CHAIN,
+                        provider_key: key(seed),
+                        registrar_key: key(STANDBY),
+                        identity_commitment: [seed; 32],
+                        registered_at: 1,
+                        valid_until: 30 * 86_400 + 1,
+                    },
+                    &secret(seed),
+                    &secret(STANDBY),
+                )
+                .unwrap(),
+                100,
+            )
+            .unwrap();
+    }
+    // The key holders confirm at the head they last countersigned.
+    let confirm = |committee: u8| {
+        use absl_protocol::sequencer_takeover::{SequencerTakeoverV1, SignedSequencerTakeoverV1};
+        SignedSequencerTakeoverV1::sign(
+            SequencerTakeoverV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id,
+                old_sequencer_key: key(SEQUENCER),
+                new_sequencer_key: key(STANDBY),
+                last_head_hash: head_hash,
+                committee_key: key(committee),
+                last_seen_alive_at: 2_500,
+                silence_seconds: 600,
+                issued_at: 3_200 + u64::from(committee),
+            },
+            &secret(committee),
+        )
+        .unwrap()
+    };
+    store.add_takeover_confirmation(&confirm(1)).unwrap();
+    let confirmations = store.add_takeover_confirmation(&confirm(2)).unwrap();
+
+    // The free notes become the standby's own pool.
+    let held: Vec<PoolOutPointV1> = [51_u8, 52, 53]
+        .iter()
+        .flat_map(|order| fixture.store.order_notes(pool_id, [*order; 32]).unwrap())
+        .map(|note| PoolOutPointV1 {
+            txid: note.outpoint.txid.to_byte_array(),
+            vout: note.outpoint.vout,
+        })
+        .collect();
+    assert_eq!(held.len(), 3);
+    let (mut request, script_pubkey) = request_for(10, &[1, 2, 3], 42);
+    request.outpoints.retain(|outpoint| !held.contains(outpoint));
+    request.pool_id = PoolRegistrationV1::derive_pool_id(
+        &CHAIN,
+        &request.provider_key,
+        &request.collateral_policy_hash,
+        &PoolRegistrationV1::outpoint_set_commitment(&request.outpoints).unwrap(),
+    );
+    let core = MockCore {
+        utxo: CoreUtxo {
+            value_sats: 50_000,
+            confirmations: 6,
+            script_pubkey,
+            coinbase: false,
+        },
+        values: Vec::new(),
+    };
+    let registry = Arc::new(SqliteOutpointRegistry::open(&path).unwrap());
+    let verifier = BitcoinCoreQuorumVerifier::new(
+        Arc::new(core.clone()),
+        [1; 32],
+        Arc::new(core),
+        [2; 32],
+        registry,
+    )
+    .unwrap();
+    // Without a takeover, nothing is adopted.
+    assert!(matches!(
+        store.adopt_carried_orders(pool_id, 3_300),
+        Err(SequencerStoreError::InvalidCarry)
+    ));
+    store
+        .take_over_silent_pool(
+            pool_id,
+            &request,
+            0,
+            400_000,
+            &provider_seats(3),
+            &[key(STANDBY)],
+            600,
+            &confirmations,
+            3_300,
+            &verifier,
+            &secret(STANDBY),
+        )
+        .unwrap();
+    let carried = store.adopt_carried_orders(pool_id, 3_300).unwrap();
+    assert_eq!(carried, vec![[51; 32], [52; 32], [53; 32]]);
+    // Only once.
+    assert!(store.adopt_carried_orders(pool_id, 3_300).is_err());
+    assert_eq!(store.adopted_pools().unwrap(), vec![pool_id]);
+    // The adopted pool keeps only the notes its open orders hold.
+    let left = store.pool_notes(pool_id).unwrap().unwrap();
+    assert_eq!(left.notes.len(), 3);
+    assert_eq!(
+        store.presigned_refunds(pool_id, [52; 32]).unwrap().len(),
+        3
+    );
+
+    // It takes no new orders and gets no new blocks here.
+    let intent = fixture.intent(pool_id, PAYER, 60, 3_400);
+    assert!(matches!(
+        store.submit_intent(&intent, 3_410),
+        Err(SequencerStoreError::PoolHandedOver)
+    ));
+    assert!(
+        store
+            .commit_next_block(pool_id, 3_420, 3_420, &secret(STANDBY))
+            .unwrap()
+            .is_none()
+    );
+
+    // The paid order is released once its appeal window ends, under the
+    // standby's key.
+    assert!(
+        store
+            .release_due_orders(pool_id, paid_at + 1_799, &secret(STANDBY))
+            .unwrap()
+            .is_empty()
+    );
+    let released = store
+        .release_due_orders(pool_id, paid_at + 1_800, &secret(STANDBY))
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].record.action.order_id, [51; 32]);
+    released[0].verify(&key(STANDBY)).unwrap();
+
+    // The payer of the silent order appeals at the standby.
+    let appealed_at = 2_100 + 20 + 600 + 45 * 60 + 10;
+    let appeal = PoolOrderActionV1::sign(
+        CHAIN,
+        pool_id,
+        silent.0,
+        silent.1,
+        [52; 32],
+        1_000,
+        commitment(52, 2_100),
+        PoolOrderActionKind::Appeal,
+        &secret(PAYER),
+    )
+    .unwrap();
+    let event = store
+        .append_order_action(&appeal, appealed_at, &secret(STANDBY))
+        .unwrap();
+    event.verify(&key(STANDBY)).unwrap();
+
+    // The provider reports the accepted order paid at the standby, which
+    // holds only that the payer accepted, not the offer.
+    let reported = store
+        .append_order_action(
+            &PoolOrderActionV1::sign(
+                CHAIN,
+                pool_id,
+                accepted.0,
+                accepted.1,
+                [53; 32],
+                1_000,
+                commitment(53, 2_200),
+                PoolOrderActionKind::FiatPaid,
+                &secret(10),
+            )
+            .unwrap(),
+            appealed_at + 5,
+            &secret(STANDBY),
+        )
+        .unwrap();
+    reported.verify(&key(STANDBY)).unwrap();
+
+    // The whole record reads back: the old key's events, then the standby's.
+    let events = store.order_events(pool_id, 0).unwrap();
+    assert_eq!(events.len(), 4);
+    events[0].verify(&key(SEQUENCER)).unwrap();
+    for event in &events[1..] {
+        event.verify(&key(STANDBY)).unwrap();
+    }
+    // The standby signs the pool's next heads.
+    let next = store
+        .advance_ledger_head(pool_id, 101, 6_000, &secret(STANDBY))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.record.sequencer_key, key(STANDBY));
+    assert_eq!(next.record.event_count, 4);
+
+    // A copy that does not end at the head the key holders named is refused.
+    let path2 = std::env::temp_dir().join(format!(
+        "absl-committee-carry-stale-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path2);
+    let other = SqliteSequencerStore::open(&path2, key(STANDBY)).unwrap();
+    let mut stale = absl_adapters::sequencer::CarrySnapshot::from_json(
+        &serde_json::from_str(&text).unwrap(),
+    )
+    .unwrap();
+    stale.head_hash = [9; 32];
+    other.store_carry_snapshot(&stale, 2_600).unwrap();
+    assert!(other.adopt_carried_orders(pool_id, 3_300).is_err());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&path2);
+}

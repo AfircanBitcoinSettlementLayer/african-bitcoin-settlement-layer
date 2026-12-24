@@ -3511,6 +3511,243 @@ fn run() -> Step<()> {
             count(threshold)
         ),
     )?;
+    // An order is open at the new service when it goes silent: accepted,
+    // its refund signed in advance, the offer accepted by the payer and the
+    // fiat reported paid by the provider.
+    let live_id: [u8; 32] = decode_hex(&live_hex)?
+        .try_into()
+        .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
+    let carried_order = keys.bytes("order-4");
+    let carried_path = format!("/v1/pools/{live_hex}/orders/{}", hex(&carried_order));
+    let carried_salt = keys.bytes("refund-salt-4");
+    let carried_at = unix_now();
+    let carried_intent = SignedOrderIntentV1::sign(
+        OrderIntentV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: live_id,
+            order_id: carried_order,
+            sats_amount: order_sats,
+            refund_commitment: refund_commitment(
+                &chain_id,
+                &carried_salt,
+                refund_script.as_bytes(),
+            )
+            .map_err(fail("refund commitment"))?,
+            wallet_nonce: keys.bytes("wallet-nonce-4"),
+        },
+        carried_at - 1,
+        carried_at + 150,
+        &keys.secret("payer"),
+    )
+    .map_err(fail("carried order intent"))?;
+    let carried_intent_hex = hex(&carried_intent.encode().map_err(fail("encode intent"))?);
+    // The provider's rails list, as it published it at the first service.
+    api2.post(
+        &rails_path,
+        &json!({"record_hex": hex(&rails.encode().map_err(fail("encode rails"))?)}),
+        201,
+    )?;
+    api2.post("/v1/intents", &json!({"record_hex": carried_intent_hex}), 202)?;
+    let carried_block = api2
+        .wait_for(&format!("{carried_path}/block"), 90, |code, answer| {
+            code == 200 && answer["status"] == "accepted"
+        })
+        .ok_or_else(|| {
+            format!(
+                "no block accepted the order at the new service\nits log:\n{}",
+                daemon2.log_tail()
+            )
+        })?;
+    let carried_block = SignedPoolBlockV1::decode(&decode_hex(field(&carried_block, "block_hex")?)?)
+        .map_err(fail("carried block"))?;
+    let carried_entry = carried_block
+        .block
+        .entries
+        .iter()
+        .find(|entry| entry.order_id == carried_order)
+        .ok_or("the block does not list the order")?
+        .clone();
+    let carried_commitment = carried_intent
+        .request_commitment()
+        .map_err(fail("request commitment"))?;
+    let carried_presign = json!({
+        "intent_hex": carried_intent_hex,
+        "salt_hex": hex(&carried_salt),
+        "script_pubkey_hex": hex(refund_script.as_bytes()),
+    });
+    let carried_levels = api2.post(
+        &format!("{carried_path}/refund-presign/levels"),
+        &carried_presign,
+        200,
+    )?;
+    let provider_keypair = Keypair::from_secret_key(&secp, &keys.secret("provider"));
+    let carried_signatures: Vec<Vec<String>> = carried_levels["levels"]
+        .as_array()
+        .ok_or("no fee levels")?
+        .iter()
+        .map(|level| -> Step<Vec<String>> {
+            level["sighashes"]
+                .as_array()
+                .ok_or("no sighashes")?
+                .iter()
+                .map(|sighash| -> Step<String> {
+                    let digest: [u8; 32] = decode_hex(sighash.as_str().ok_or("sighash")?)?
+                        .try_into()
+                        .map_err(|_| "a sighash is not 32 bytes".to_owned())?;
+                    Ok(hex(&secp
+                        .sign_schnorr_no_aux_rand(
+                            &secp256k1::Message::from_digest(digest),
+                            &provider_keypair,
+                        )
+                        .serialize()))
+                })
+                .collect()
+        })
+        .collect::<Step<_>>()?;
+    let mut carried_signed = carried_presign.clone();
+    carried_signed["signatures_hex"] = json!(carried_signatures);
+    api2.post(&format!("{carried_path}/refund-presign"), &carried_signed, 201)?;
+    let carried_created = unix_now();
+    let carried_preimage = keys.bytes("payment-preimage-4");
+    let carried_terms = TermsV2 {
+        chain_genesis_hash: chain_id,
+        order_id: carried_order,
+        invoice_payment_hash: Sha256::digest(carried_preimage).into(),
+        sats_amount: order_sats,
+        invoice_created_at: carried_created,
+        invoice_expiry: carried_created + 600,
+        window_seconds: 900,
+        refund_onchain_commit: carried_intent.intent.refund_commitment,
+        collateral_set_hash: live_id,
+        collateral_policy_hash: policy_hash,
+        provider_key_epoch: 1,
+        log_key_ref: provider_key,
+        ln_payee_node_id: PublicKey::from_secret_key(&secp, &keys.secret("lightning-node"))
+            .serialize(),
+        parameter_set_hash: keys.bytes("parameters"),
+    };
+    let carried_digest = carried_terms.digest().map_err(fail("terms digest"))?;
+    let carried_binding = SignedInvoiceBindingV1::sign(
+        InvoiceBindingV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: live_id,
+            accepted_block_hash: carried_block.block.block_hash().map_err(fail("block hash"))?,
+            block_sequence: carried_block.block.sequence,
+            queue_sequence: carried_entry.queue_sequence,
+            order_id: carried_order,
+            sats_amount: order_sats,
+            request_commitment: carried_commitment,
+            terms_digest: carried_digest,
+            provider_key,
+        },
+        &keys.secret("provider"),
+    )
+    .map_err(fail("invoice binding"))?;
+    let carried_rail = rail_id("mpesa-tz").map_err(fail("rail"))?;
+    let carried_offer = SignedFiatOfferV1::sign(
+        FiatOfferV1 {
+            chain_genesis_hash: chain_id,
+            pool_id: live_id,
+            order_id: carried_order,
+            sats_amount: order_sats,
+            request_commitment: carried_commitment,
+            terms_digest: carried_digest,
+            provider_key,
+            payer_key,
+            currency: *b"TZS",
+            local_amount_minor: 7_500_000,
+            rail_id: carried_rail,
+            delivery_kind: DeliveryKind::Money,
+            delivery_class: DeliveryClass::Fast,
+            delivery_window_seconds: 900,
+            recipient_commitment: recipient_commitment(
+                &carried_rail,
+                &keys.bytes("recipient-salt-4"),
+                b"+255700000001",
+            )
+            .map_err(fail("recipient commitment"))?,
+            issued_at: carried_created,
+            expires_at: carried_created + 120,
+        },
+        &keys.secret("provider"),
+    )
+    .map_err(fail("fiat offer"))?;
+    let carried_invoice = sign_invoice(
+        InvoiceNetwork::Signet,
+        order_sats,
+        carried_created,
+        600,
+        carried_terms.invoice_payment_hash,
+        keys.bytes("payment-secret-4"),
+        "ABSL daemon run",
+        &keys.secret("lightning-node"),
+    )
+    .map_err(fail("invoice"))?
+    .bolt11;
+    api2.post(
+        &format!("{carried_path}/package"),
+        &json!({
+            "invoice_bolt11": carried_invoice,
+            "terms_hex": hex(&carried_terms.encode().map_err(fail("encode terms"))?),
+            "signed_invoice_binding_hex": hex(&carried_binding.encode().map_err(fail("encode binding"))?),
+            "signed_fiat_offer_hex": hex(&carried_offer.encode().map_err(fail("encode offer"))?),
+        }),
+        201,
+    )?;
+    let carried_acceptance = carried_offer
+        .accept(&keys.secret("payer"), unix_now())
+        .map_err(fail("accept offer"))?;
+    api2.post(
+        &format!("{carried_path}/offer-acceptance"),
+        &json!({"record_hex": hex(&carried_acceptance.encode().map_err(fail("encode acceptance"))?)}),
+        201,
+    )?;
+    let carried_action = |kind: PoolOrderActionKind, actor: &str| -> Step<Value> {
+        let action = PoolOrderActionV1::sign(
+            chain_id,
+            live_id,
+            carried_block.block.sequence,
+            carried_entry.queue_sequence,
+            carried_order,
+            order_sats,
+            carried_commitment,
+            kind,
+            &keys.secret(actor),
+        )
+        .map_err(fail("order action"))?;
+        Ok(json!({"record_hex": hex(&action.encode().map_err(fail("encode action"))?)}))
+    };
+    api2.post(
+        &format!("{carried_path}/actions"),
+        &carried_action(PoolOrderActionKind::FiatPaid, "provider")?,
+        201,
+    )?;
+    let (_, carried_notes) = api2.get(&format!("{carried_path}/notes"))?;
+    let held_notes: Vec<(String, u64)> = carried_notes["notes"]
+        .as_array()
+        .ok_or("no notes for the order")?
+        .iter()
+        .filter_map(|note| Some((note["txid"].as_str()?.to_owned(), note["vout"].as_u64()?)))
+        .collect();
+    let held_sats = note_sats * held_notes.len() as u64;
+    check(
+        !held_notes.is_empty(),
+        &format!(
+            "a second order is open at the new service: accepted on {}, its refund signed in advance, the offer accepted and the fiat reported paid",
+            notes_text(held_notes.len())
+        ),
+    )?;
+    // The new service signs a head for the order's events; the key holders
+    // and the standby then see the same last head.
+    std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 5));
+    let refreshed: Vec<String> = committee[..threshold]
+        .iter()
+        .map(|label| keyholder_watch(label))
+        .collect::<Step<_>>()?;
+    check(
+        refreshed.iter().all(|line| line.contains(" OK ")),
+        "the key holders' watches see the new head",
+    )?;
     // Let the standby copy the pool once more, then stop the new service.
     std::thread::sleep(Duration::from_secs(12));
     let silent_from = unix_now();
@@ -3585,13 +3822,103 @@ fn run() -> Step<()> {
         last.contains("CONFIRMED")
             && again.contains("already confirmed")
             && carried["approved_by"].as_array().map(Vec::len) == Some(threshold)
-            && carried_status["collateral_sats"].as_u64() == Some(live_collateral)
+            && carried_status["collateral_sats"].as_u64() == Some(live_collateral - held_sats)
             && daemon3.log_has("TAKEOVER:"),
         &format!(
-            "with {} confirmations the standby checked the notes on both nodes and carries the pool on, {} sats, no coin moved; a key holder confirms once",
+            "with {} confirmations the standby checked the free notes on both nodes and carries the pool on, {} sats, no coin moved; a key holder confirms once",
             count(threshold),
-            sats(live_collateral)
+            sats(live_collateral - held_sats)
         ),
+    )?;
+    // The open order is finished at the standby, under the standby's key.
+    let (_, adopted_status) = api3.get(&format!("/v1/pools/{live_hex}/status"))?;
+    check(
+        daemon3.log_has(&format!(
+            "CARRIED: this standby finishes 1 order(s) left open in pool {live_hex}, backed by {} note(s)",
+            held_notes.len()
+        ))
+            && adopted_status["open_exposure_sats"].as_u64() == Some(order_sats),
+        &format!(
+            "the standby finishes the open order too: it checked its copy against the head the key holders named, holds the order's refund signed in advance but not its invoice or offer, and watches its {} on both nodes",
+            notes_text(held_notes.len())
+        ),
+    )?;
+    let (_, events_before) = api3.get(&format!("/v1/pools/{live_hex}/events"))?;
+    let carried_events = events_before["events"].as_array().map_or(0, Vec::len);
+    api3.post(
+        &format!("{carried_path}/actions"),
+        &carried_action(PoolOrderActionKind::Appeal, "payer")?,
+        201,
+    )?;
+    let (_, events_after) = api3.get(&format!("/v1/pools/{live_hex}/events"))?;
+    let appealed = events_after["events"]
+        .as_array()
+        .and_then(|events| events.last())
+        .and_then(Value::as_str)
+        .and_then(|text| decode_hex(text).ok())
+        .and_then(|bytes| {
+            absl_protocol::pool_lifecycle::SignedPoolLifecycleEventV1::decode(&bytes, &standby_key).ok()
+        });
+    let (_, adopted_status) = api3.get(&format!("/v1/pools/{live_hex}/status"))?;
+    check(
+        appealed.is_some_and(|event| {
+            event.record.action.kind == PoolOrderActionKind::Appeal
+                && event.record.event_sequence == carried_events as u64 + 1
+        }) && adopted_status["orders_appealed"].as_u64() >= Some(1),
+        "the payer says the fiat never came and appeals at the standby, inside the 30 minutes; the standby records it under its own key, after the old key's events",
+    )?;
+    let (refused_order, _) = api3.request(
+        "POST",
+        "/v1/intents",
+        None,
+        Some(&json!({"record_hex": hex(&SignedOrderIntentV1::sign(
+            OrderIntentV1 {
+                chain_genesis_hash: chain_id,
+                pool_id: live_id,
+                order_id: keys.bytes("order-5"),
+                sats_amount: order_sats,
+                refund_commitment: refund_commitment(
+                    &chain_id,
+                    &keys.bytes("refund-salt-5"),
+                    refund_script.as_bytes(),
+                )
+                .map_err(fail("refund commitment"))?,
+                wallet_nonce: keys.bytes("wallet-nonce-5"),
+            },
+            unix_now() - 1,
+            unix_now() + 150,
+            &keys.secret("payer"),
+        )
+        .map_err(fail("intent"))?
+        .encode()
+        .map_err(fail("encode intent"))?)})),
+    )?;
+    check(
+        refused_order == 410,
+        "the old pool only finishes its open orders at the standby: a new order for it is refused",
+    )?;
+    // Anyone can still check the whole record at the standby, with the
+    // silent service's key: the checker switches to the standby's key where
+    // the key holders' confirmations say.
+    let carried_check = Command::new(&abslctl_binary)
+        .args(["check-pool", "--pool", &live_hex, "--sequencer-key"])
+        .arg(hex(&new_sequencer_key))
+        .args(["--daemon", &standby_bind])
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    let carried_report = String::from_utf8_lossy(&carried_check.stdout).into_owned();
+    for line in carried_report.lines().filter(|line| line.contains("takeover")) {
+        println!("        | {line}");
+    }
+    if !carried_check.status.success() {
+        return Err(format!(
+            "abslctl check-pool found a fault in the carried record: {}",
+            String::from_utf8_lossy(&carried_check.stderr).trim()
+        ));
+    }
+    check(
+        carried_report.contains("takeover:"),
+        "abslctl check-pool replays the carried pool at the standby: the old key's events, then the standby's, switched where the key holders confirmed",
     )?;
     // The silent service starts again and learns it no longer runs the pool.
     // It checks the confirmations against the same silence as the run.
@@ -3706,9 +4033,11 @@ fn run() -> Step<()> {
         .ok_or("no released sats")?;
     let release_fee = release["miner_fee_sats"].as_u64().ok_or("no release fee")?;
     check(
-        release_sighashes.len() == NOTES_PER_POOL && released_sats + release_fee == live_collateral,
+        release_sighashes.len() == NOTES_PER_POOL - held_notes.len()
+            && released_sats + release_fee == live_collateral - held_sats,
         &format!(
-            "the window is over and nothing is open: one transaction returns all twenty notes, {} sats to the provider after a {release_fee}-sat fee",
+            "the window is over and nothing is open in the carried pool: one transaction returns its {} notes, {} sats to the provider after a {release_fee}-sat fee",
+            NOTES_PER_POOL - held_notes.len(),
             sats(released_sats)
         ),
     )?;
@@ -3755,9 +4084,17 @@ fn run() -> Step<()> {
     let release_txid = Txid::from_str(&release_txid_shown)
         .map_err(fail("release txid"))?
         .to_byte_array();
+    // A note the carried pool holds: not one the open order holds.
+    let free_vout = (0..NOTES_PER_POOL as u32)
+        .find(|vout| {
+            !held_notes
+                .iter()
+                .any(|(txid, held)| *txid == renewal_txid_shown && *held == u64::from(*vout))
+        })
+        .ok_or("every note is held")?;
     let first_note = PoolOutPointV1 {
         txid: renewal_txid,
-        vout: 0,
+        vout: free_vout,
     };
     let release_seen = chain.settle(|| {
         let first = node1.get_spending_transaction(first_note).ok()??;

@@ -11,7 +11,7 @@ ABSL is a prototype. It has not been audited, it runs only on Signet, Bitcoin's 
 Each finished piece is marked by how far it has been proven:
 
 - **Signet**: run end to end against two real Bitcoin Core nodes on a private Signet, with the real sequencer daemon. Both nodes checked every script and signature.
-- **Tests**: covered by the automated tests (`cargo test --workspace`, 311 tests), which use mock nodes.
+- **Tests**: covered by the automated tests (`cargo test --workspace`, 312 tests), which use mock nodes.
 
 Neither means safe for real money.
 
@@ -49,7 +49,8 @@ Neither means safe for real money.
 | A sequencer caught cheating | Two heads one sequencer key signed that cannot both be true are a proof (`ABSL-FAULT/1`, `abslctl prove-fault --out`). Shown to the service (`abslctl report-fault`), it freezes that key: no new orders, no new pools. Refunds the provider signed in advance, judging, renewals and exits go on, it signs no more heads, and key holders countersign nothing more for it. | Signet, stages 1 and 3 (20 December 2026) |
 | A new sequencer key | Once a pool has nothing open, its key holders, as many as its collateral needs, each sign an approval of a new key (`ABSL-HANDOVER/1`, `abslctl sign-handover`). The frozen service then does nothing more for the pool (`abslctl hand-over`); a new service with the new key takes the pool on with the same approvals (`abslctl register-pool --handover-*`) after checking the collateral on both nodes. No coin moves: the sequencer key is not in the collateral's script. | Signet, stages 1 and 3 (20 December 2026) |
 | Watchdog | `abslctl watch` raises an alarm when the service does not answer, its one-minute block timer or its Bitcoin timer stops, or its key is frozen. It can run a command on an alarm, and `--once` exits 4 for a scheduled job. The service shows its timers at `GET /v1/sequencer`. | Signet, stages 1 and 3 (20 December 2026) |
-| Standby sequencers | A pool's entry names standby sequencers (`standbys`). A standby (`ABSL_STANDBY_FILE`) copies the active service's public record for the pool. When the active service is silent for the pool's silence (ten minutes; `ABSL_TAKEOVER_SILENCE_SECS`), the standby asks the key holders. Each key holder's own watch (`abslctl keyholder-watch`) checks the active service itself and signs a confirmation (`ABSL-TAKEOVER/1`) only if it too saw that silence, from the same last head, for one standby per pool. With as many as the collateral needs, the standby registers the pool's free notes under its key and carries it on. The silent service, back again, learns it from its standby and does nothing more for the pool. Orders open at the silent service are not carried over: their notes stay out. | Signet, stages 1 and 3 (24 December 2026) |
+| Standby sequencers | A pool's entry names standby sequencers (`standbys`). A standby (`ABSL_STANDBY_FILE`) copies the active service's public record for the pool. When the active service is silent for the pool's silence (ten minutes; `ABSL_TAKEOVER_SILENCE_SECS`), the standby asks the key holders. Each key holder's own watch (`abslctl keyholder-watch`) checks the active service itself and signs a confirmation (`ABSL-TAKEOVER/1`) only if it too saw that silence, from the same last head, for one standby per pool. With as many as the collateral needs, the standby registers the pool's free notes under its key and carries it on. The silent service, back again, learns it from its standby and does nothing more for the pool. | Signet, stages 1 and 3 (24 December 2026) |
+| Orders open at a silent sequencer | While the active service runs, each standby copies, from a route only the pool's standbys may read (`GET /v1/pools/{pool}/carry`, signed `ABSL-CARRYREAD/1`), what it needs to finish the pool's open orders safely: the public record, the notes each order holds, the refunds signed in advance, the appeal and judging state, the payer's wallet key and whether the payer accepted the offer. Not the invoice, the Terms, the offer or anything that identifies the payer. At the takeover it checks that its copy ends at the head the key holders named, then finishes those orders under its own key: the old pool takes no new orders there, events up to that head stay the old key's, every event after is the standby's, and it watches the orders' notes on both nodes. `abslctl check-pool` switches keys where the key holders' confirmations say. | Signet, stage 1 (24 December 2026) |
 | Locked keys | Every key a program uses is kept in a file locked with a passphrase (`ABSL-KEY/1`, Argon2id and XChaCha20-Poly1305); a key in the clear is refused outside tests. `abslctl key new`, `lock`, `show`. | Signet, stage 1 (18 December 2026) |
 | Payer rules | Payer registration, a limit per business (all of a business's keys share one quarter of the pool), and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
@@ -68,8 +69,8 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **Orders open when a sequencer goes silent.** A standby carries the pool on with its free notes; orders that were open at the silent service, and the notes they hold, wait for it. Carrying those orders over needs the standby to copy their private parts too.
-2. **Several operators sign each block together** (the strongest form). Not designed yet.
+1. **Key holders co-sign each block.** Agreed (24 December 2026): a block counts only with as many of the pool's key holders' signatures as its collateral needs, and each refuses a block that leaves out an order it saw waiting for more than two minutes. Not built yet.
+2. **Login and encryption on the service** (TLS and authentication on the private routes).
 
 ### Known gaps in what is built
 

@@ -6,8 +6,9 @@
 //! silent for the pool's silence, the standby collects `ABSL-TAKEOVER/1`
 //! confirmations from the pool's key holders. With as many as the pool's
 //! collateral needs, it registers the pool's free notes under its own key.
-//! Notes held by orders that were open at the active service stay out: those
-//! orders are still the active service's to finish.
+//! Notes held by orders that were open at the active service stay out of
+//! that pool; the standby finishes those orders in the old pool, which it
+//! adopts (see `carry`).
 //!
 //! The active service, when it answers again, learns of the takeover from its
 //! standbys, checks the same confirmations and does nothing more for the

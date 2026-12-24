@@ -10,9 +10,11 @@
 //! when it does not answer, or its one-minute block timer has not run for
 //! three minutes.
 //!
-//! Orders open at the active service when it went silent are not carried
-//! over: the notes they hold stay out of the standby's pool and are still
-//! the active service's to finish.
+//! Orders open at the active service when it went silent are carried over
+//! too. While the active service runs, the standby copies what it needs to
+//! finish them safely, from `GET /v1/pools/{pool}/carry`, a route only the
+//! pool's standbys may read. At the takeover it adopts the old pool to
+//! finish those orders under its own key; the old pool takes no new orders.
 
 use std::{
     collections::HashMap,
@@ -24,18 +26,22 @@ use std::{
 
 use absl_adapters::{
     bitcoin::BitcoinCollateralVerifier,
-    sequencer::{SqliteSequencerStore, TakeoverRecord},
+    sequencer::{CarrySnapshot, SqliteSequencerStore, TakeoverRecord},
 };
 use absl_protocol::{
     pool_registration::{PoolOutPointV1, PoolRegistrationV1},
-    sequencer_takeover::{DEFAULT_TAKEOVER_SILENCE_SECONDS, SignedSequencerTakeoverV1},
+    sequencer_takeover::{
+        DEFAULT_TAKEOVER_SILENCE_SECONDS, SignedSequencerTakeoverV1, sign_carry_read,
+        verify_carry_read,
+    },
 };
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use miniscript::bitcoin::hashes::Hash;
 use secp256k1::SecretKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -121,6 +127,17 @@ pub(crate) fn http(
     path: &str,
     body: &str,
 ) -> Result<(u16, Value), String> {
+    http_with(method, service, path, body, "")
+}
+
+/// [`http`] with extra header lines, each ending in `\r\n`.
+fn http_with(
+    method: &str,
+    service: &str,
+    path: &str,
+    body: &str,
+    headers: &str,
+) -> Result<(u16, Value), String> {
     let address = service
         .to_socket_addrs()
         .ok()
@@ -133,7 +150,7 @@ pub(crate) fn http(
         .map_err(|error| error.to_string())?;
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {service}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {service}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
         body.len()
     )
     .map_err(|error| error.to_string())?;
@@ -245,6 +262,72 @@ fn copy_pool(active: &str, entry_pool: &str, copy: &mut Copy) -> Result<(), Stri
     Ok(())
 }
 
+/// Copy what this standby needs to finish the pool's open orders.
+fn fetch_carry(
+    active: &str,
+    pool: &str,
+    signing_key: &SecretKey,
+    standby_key: &[u8; 32],
+) -> Result<CarrySnapshot, String> {
+    let pool_id = decode_fixed::<32>(pool).map_err(|()| "bad pool id")?;
+    let at = unix_time();
+    let signature =
+        sign_carry_read(&pool_id, at, signing_key).map_err(|error| error.to_string())?;
+    let header = format!(
+        "X-ABSL-Standby: {} {at} {}\r\n",
+        encode_hex(standby_key),
+        encode_hex(&signature)
+    );
+    let (code, answer) = http_with("GET", active, &format!("/v1/pools/{pool}/carry"), "", &header)?;
+    if code != 200 {
+        return Err(format!("the open orders answered {code}"));
+    }
+    CarrySnapshot::from_json(&answer).map_err(|error| error.to_string())
+}
+
+/// After a takeover, watch the notes the adopted pool's open orders hold on
+/// this service's own nodes, as a pool of its own.
+fn watch_adopted(
+    store: &SqliteSequencerStore,
+    operator: &OperatorContext,
+    entry: &Value,
+    old_pool: [u8; 32],
+) -> Result<usize, String> {
+    let Some(notes) = store
+        .pool_notes(old_pool)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(0);
+    };
+    if notes.notes.is_empty() {
+        return Ok(0);
+    }
+    // The pool's id names all the notes it opened with; it keeps that id
+    // while it holds fewer.
+    let file: CollateralPoolFile =
+        serde_json::from_value(entry.clone()).map_err(|error| error.to_string())?;
+    let (mut request, _) = parse_pool_entry(file).map_err(|error| error.to_string())?;
+    request.pool_id = old_pool;
+    request.outpoints = notes
+        .notes
+        .iter()
+        .map(|note| PoolOutPointV1 {
+            txid: note.outpoint.txid.to_byte_array(),
+            vout: note.outpoint.vout,
+        })
+        .collect();
+    operator
+        .verifier
+        .verify_successor_collateral(&request)
+        .map_err(|error| error.reason_code().to_owned())?;
+    if let Ok(mut added) = operator.newly_registered.lock() {
+        added.push(request);
+    }
+    // Not saved to the pools file: its id names more notes than it holds.
+    // The standby watches it again from its database when it starts.
+    Ok(notes.notes.len())
+}
+
 /// Register the pool's free notes under this service's key.
 fn carry_on(
     store: &SqliteSequencerStore,
@@ -330,6 +413,27 @@ fn carry_on(
         added.push(request);
     }
     let _ = append_pool_to_file(&operator.pools_file, &new_entry);
+    // The orders open at the silent service are finished here.
+    match store.adopt_carried_orders(old_pool, unix_time()) {
+        Ok(orders) => {
+            let held = watch_adopted(store, operator, entry, old_pool).unwrap_or_else(|reason| {
+                eprintln!(
+                    "standby: the notes of the orders carried from pool {} are not watched yet: {reason}",
+                    encode_hex(&old_pool)
+                );
+                0
+            });
+            eprintln!(
+                "CARRIED: this standby finishes {} order(s) left open in pool {}, backed by {held} note(s)",
+                orders.len(),
+                encode_hex(&old_pool)
+            );
+        }
+        Err(error) => eprintln!(
+            "standby: the orders open in pool {} stay with the silent service: {error}",
+            encode_hex(&old_pool)
+        ),
+    }
     Ok((encode_hex(&new_pool), registration.record.collateral_sats))
 }
 
@@ -340,6 +444,32 @@ pub(crate) async fn standby_worker(
     config: StandbyConfig,
 ) {
     let mut copies: HashMap<String, Copy> = HashMap::new();
+    // Pools adopted before a restart are watched again.
+    {
+        let store = store.clone();
+        let operator = operator.clone();
+        let entries = config.entries.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for pool in store.adopted_pools().unwrap_or_default() {
+                let Ok(Some(registration)) = store.pool_registration(pool) else {
+                    continue;
+                };
+                let provider = encode_hex(&registration.record.provider_key);
+                if let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry["provider_key"].as_str() == Some(provider.as_str()))
+                {
+                    if let Err(reason) = watch_adopted(&store, &operator, entry, pool) {
+                        eprintln!(
+                            "standby: the notes of adopted pool {} are not watched: {reason}",
+                            encode_hex(&pool)
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    }
     let mut ticker = tokio::time::interval(config.poll);
     let config = Arc::new(config);
     loop {
@@ -381,6 +511,21 @@ fn standby_round(
                 Ok(()) => {
                     copy.active_key = Some(key);
                     copy.last_alive_at = Some(now);
+                    // The copy of the open orders is read after the head, so
+                    // its head is the newest the active service signed.
+                    let pool = copy.latest_pool.clone().unwrap_or_default();
+                    match fetch_carry(&config.active, &pool, signing_key, &store.sequencer_key())
+                    {
+                        Ok(snapshot) => {
+                            copy.last_head_hash = snapshot.head_hash;
+                            if let Err(error) = store.store_carry_snapshot(&snapshot, now) {
+                                eprintln!("standby: could not keep the open orders of pool {pool}: {error}");
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!("standby: could not copy the open orders of pool {pool}: {reason}");
+                        }
+                    }
                 }
                 Err(reason) => eprintln!("standby: could not copy pool {entry_pool}: {reason}"),
             }
@@ -547,7 +692,13 @@ pub(crate) async fn pool_takeover(
             code: StatusCode::NOT_FOUND,
             message: "no standby has taken this pool over",
         })?;
-    Ok(Json(takeover_json(&record)))
+    let mut answer = takeover_json(&record);
+    // Here the standby finishes the old pool's open orders: anyone checking
+    // the record needs to know where its key took over.
+    if let Ok(Some(events)) = state.store.carried_events(pool_id) {
+        answer["carried_events"] = json!(events);
+    }
+    Ok(Json(answer))
 }
 
 /// Public: the takeovers this standby is asking the key holders to confirm.
@@ -593,4 +744,57 @@ pub(crate) async fn confirm_takeover(
         StatusCode::ACCEPTED,
         Json(json!({"confirmations": kept.len()})),
     ))
+}
+
+/// Standbys only: what a standby needs to finish the pool's open orders.
+/// The request carries `X-ABSL-Standby: <key> <unix time> <signature>`, made
+/// by one of the pool's standbys in the last five minutes.
+pub(crate) async fn pool_carry(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let refused = ApiError {
+        code: StatusCode::FORBIDDEN,
+        message: "only a standby of this pool may read its open orders",
+    };
+    let header = headers
+        .get("x-absl-standby")
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError { ..refused })?;
+    let mut parts = header.split_whitespace();
+    let (Some(key), Some(at), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(refused);
+    };
+    let (Ok(key), Ok(at), Ok(signature)) = (
+        decode_fixed::<32>(key),
+        at.parse::<u64>(),
+        decode_fixed::<64>(signature),
+    ) else {
+        return Err(refused);
+    };
+    let standbys = state.store.standbys(pool_id).map_err(map_store_error)?;
+    if !standbys.iter().any(|(standby, _)| *standby == key)
+        || !verify_carry_read(&pool_id, at, &key, &signature, unix_time())
+    {
+        return Err(refused);
+    }
+    let store = state.store.clone();
+    let snapshot = tokio::task::spawn_blocking(move || store.carry_snapshot(pool_id))
+        .await
+        .map_err(|_| ApiError {
+            code: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "the copy could not be made",
+        })?
+        .map_err(|error| match error {
+            absl_adapters::sequencer::SequencerStoreError::InvalidCarry => ApiError {
+                code: StatusCode::NOT_FOUND,
+                message: "the pool has no signed head yet",
+            },
+            other => map_store_error(other),
+        })?;
+    Ok(Json(snapshot.to_json()))
 }
