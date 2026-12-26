@@ -420,6 +420,17 @@ impl Daemon {
     fn log_has(&self, needle: &str) -> bool {
         std::fs::read_to_string(&self.log).is_ok_and(|text| text.contains(needle))
     }
+
+    /// Wait up to `seconds` for the log to show `needle`.
+    fn log_shows(&self, needle: &str, seconds: u64) -> bool {
+        for _ in 0..seconds {
+            if self.log_has(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        self.log_has(needle)
+    }
 }
 
 impl Drop for Daemon {
@@ -3817,13 +3828,16 @@ fn run() -> Step<()> {
         .as_str()
         .ok_or("the takeover names no new pool")?
         .to_owned();
+    // The standby records the takeover, then checks the open orders' notes
+    // on both nodes before it logs it: on real nodes that takes a while.
+    let logged = daemon3.log_shows("CARRIED:", 120) && daemon3.log_shows("TAKEOVER:", 30);
     let (_, carried_status) = api3.get(&format!("/v1/pools/{carried_hex}/status"))?;
     check(
         last.contains("CONFIRMED")
             && again.contains("already confirmed")
             && carried["approved_by"].as_array().map(Vec::len) == Some(threshold)
             && carried_status["collateral_sats"].as_u64() == Some(live_collateral - held_sats)
-            && daemon3.log_has("TAKEOVER:"),
+            && logged,
         &format!(
             "with {} confirmations the standby checked the free notes on both nodes and carries the pool on, {} sats, no coin moved; a key holder confirms once",
             count(threshold),
