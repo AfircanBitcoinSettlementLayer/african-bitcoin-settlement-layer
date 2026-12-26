@@ -239,7 +239,7 @@ provider leaves through the new service.
 
 ## Key holders sign each block (26 December 2026)
 
-From step 5 the key holders run `abslctl sign-blocks`, as many as the collateral needs. The daemon proposes each block and it is stored only once they have signed it; step 6 checks the signatures on the first block. In step 15 the payer's wallet sends the second order to a key holder instead of the service: the key holder hands it on, and the block that answers it is signed as before. In step 19 `abslctl check-pool` verifies the key holders' signatures on every block. From step 21 they sign the new service's blocks.
+From step 5 the key holders run `abslctl sign-blocks`, as many as the collateral needs. The daemon proposes each block and it is stored only once they have signed it; step 6 checks the signatures on the first block. In step 8 the payer sends its appeal to a key holder, who hands it on; the next block, empty, pins the fiat report and the appeal with their times. In step 15 the payer's wallet sends the second order to a key holder instead of the service: the key holder hands it on, and the block that answers it is signed as before. In step 19 `abslctl check-pool` verifies the key holders' signatures on every block. From step 21 they sign the new service's blocks.
 
 ## The standby over TLS (26 December 2026)
 

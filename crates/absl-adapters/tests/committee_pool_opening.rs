@@ -5668,6 +5668,8 @@ fn a_block_counts_only_once_enough_key_holders_sign_it() {
                 block_hash,
                 committee_key: key(committee),
                 signed_at: 2_030,
+                event_count: proposal.event_count,
+                event_hash: proposal.event_hash,
             },
             &secret(committee),
         )
@@ -5730,5 +5732,101 @@ fn a_block_counts_only_once_enough_key_holders_sign_it() {
     assert_ne!(
         retried.block.block.block_hash().unwrap(),
         first.block.block.block_hash().unwrap()
+    );
+}
+
+#[test]
+fn key_holders_pin_order_events_with_blocks_even_with_no_new_orders() {
+    use absl_protocol::block_signature::{BlockSignatureV1, SignedBlockSignatureV1};
+    let (fixture, pool_id) = stage_one("cosign-events");
+    // An order through the block the key holders sign.
+    fixture
+        .store
+        .submit_intent(&fixture.intent(pool_id, PAYER, 71, 2_000), 2_010)
+        .unwrap();
+    let sign = |proposal: &absl_adapters::sequencer::BlockProposal,
+                committee: u8,
+                event_count: u64| {
+        SignedBlockSignatureV1::sign(
+            BlockSignatureV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id,
+                block_sequence: proposal.block.block.sequence,
+                block_hash: proposal.block.block.block_hash().unwrap(),
+                committee_key: key(committee),
+                signed_at: 2_030,
+                event_count,
+                event_hash: proposal.event_hash,
+            },
+            &secret(committee),
+        )
+        .unwrap()
+    };
+    let first = fixture
+        .store
+        .propose_block(pool_id, 2_020, 2_020, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.event_count, 0);
+    fixture.store.add_block_signature(&sign(&first, 1, 0)).unwrap();
+    let block = fixture.store.add_block_signature(&sign(&first, 2, 0)).unwrap().unwrap();
+    fixture.presign(pool_id, 71, 2_000);
+    // Nothing waits and no event happened: no block.
+    assert!(
+        fixture
+            .store
+            .propose_block(pool_id, 2_100, 2_100, &secret(SEQUENCER))
+            .unwrap()
+            .is_none()
+    );
+    // The payer appeals once the provider stays silent: an event, and an
+    // empty block that pins it.
+    let appealed_at = 2_020 + 600 + 45 * 60 + 10;
+    let appeal = PoolOrderActionV1::sign(
+        CHAIN,
+        pool_id,
+        block.block.sequence,
+        block.block.entries[0].queue_sequence,
+        [71; 32],
+        1_000,
+        fixture
+            .intent(pool_id, PAYER, 71, 2_000)
+            .request_commitment()
+            .unwrap(),
+        PoolOrderActionKind::Appeal,
+        &secret(PAYER),
+    )
+    .unwrap();
+    fixture
+        .store
+        .append_order_action(&appeal, appealed_at, &secret(SEQUENCER))
+        .unwrap();
+    let pinning = fixture
+        .store
+        .propose_block(pool_id, appealed_at + 30, appealed_at + 30, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert!(pinning.block.block.entries.is_empty());
+    assert_eq!(pinning.event_count, 1);
+    // A signature that pins another event position is refused.
+    assert!(matches!(
+        fixture.store.add_block_signature(&sign(&pinning, 1, 2)),
+        Err(SequencerStoreError::InvalidBlockSignature)
+    ));
+    fixture.store.add_block_signature(&sign(&pinning, 1, 1)).unwrap();
+    assert!(
+        fixture
+            .store
+            .add_block_signature(&sign(&pinning, 2, 1))
+            .unwrap()
+            .is_some()
+    );
+    // Pinned: no further block until something happens again.
+    assert!(
+        fixture
+            .store
+            .propose_block(pool_id, appealed_at + 100, appealed_at + 100, &secret(SEQUENCER))
+            .unwrap()
+            .is_none()
     );
 }

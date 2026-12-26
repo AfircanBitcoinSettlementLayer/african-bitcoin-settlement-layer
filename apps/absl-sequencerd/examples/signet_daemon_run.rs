@@ -1746,12 +1746,40 @@ fn run() -> Step<()> {
         &keys.secret("payer"),
     )
     .map_err(fail("appeal"))?;
-    api.post(
-        &format!("{order_path}/actions"),
+    // The payer sends its appeal to a key holder, as it would if the service
+    // did not record it: the key holder hands it on, and signs no block
+    // that leaves it out of the record.
+    let appeal_api = Api {
+        address: SocketAddr::from_str(&signer_listen).map_err(fail("signer address"))?,
+        tls_ca: None,
+    };
+    appeal_api.post(
+        "/v1/appeals",
         &json!({"record_hex": hex(&appeal.encode().map_err(fail("encode action"))?)}),
-        201,
+        202,
     )?;
-    let (_, status) = api.get(&format!("{pool_path}/status"))?;
+    let status = api
+        .wait_for(&format!("{pool_path}/status"), 30, |_, status| {
+            status["orders_appealed"] == 1
+        })
+        .ok_or("the appeal sent to a key holder did not reach the record")?;
+    check(
+        _signers.any_log_has(&format!("handed the appeal on order {}", &hex(&order_id)[..12])),
+        "the payer sent its appeal to a key holder: the key holder handed it to the service",
+    )?;
+    // With no new order, the next block is empty: it pins the fiat report
+    // and the appeal, with their times, under the key holders' signatures.
+    api.wait_for(&format!("{pool_path}/blocks/2/signatures"), 150, |code, answer| {
+        code == 200 && answer["signatures_hex"].as_array().is_some_and(|list| list.len() >= threshold)
+    })
+    .ok_or_else(|| format!("no block pinned the order events; daemon log:\n{}", daemon.log_tail()))?;
+    check(
+        true,
+        &format!(
+            "the next block, empty, pins the fiat report and the appeal with their times; {} key holders signed it",
+            count(threshold)
+        ),
+    )?;
     check(
         status["orders_appealed"] == 1 && status["open_exposure_sats"] == order_sats,
         "the appeal is on the ledger and the order's sats stay reserved",
@@ -2956,8 +2984,9 @@ fn run() -> Step<()> {
         ));
     }
     check(
-        String::from_utf8_lossy(&checked.stdout).contains("each signed by at least"),
-        "the checker verifies the key holders' signatures on every block",
+        String::from_utf8_lossy(&checked.stdout).contains("each signed by at least")
+            && String::from_utf8_lossy(&checked.stdout).contains("order events: the key holders pinned"),
+        "the checker verifies the key holders' signatures on every block, and the order events they pinned",
     )?;
     check(
         true,

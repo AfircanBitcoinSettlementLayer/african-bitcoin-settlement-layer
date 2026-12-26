@@ -6,6 +6,13 @@
 //! stage three. Until then no order in it is accepted and no next block is
 //! made.
 //!
+//! Each signature also pins the pool's order events up to the block: how
+//! many there are and the hash of the last. So when the provider reported
+//! the fiat paid, when a payer appealed, and when collateral was freed are
+//! fixed by the key holders too, not by the sequencer alone. A key holder
+//! signs only if every new event's time is no earlier than it could be, and
+//! if no appeal it holds is missing or overridden by a release.
+//!
 //! Each key holder checks the proposal before it signs: that it follows the
 //! last block it signed, and that it leaves out no order the key holder has
 //! seen waiting for longer than [`MAX_ORDER_WAIT_SECONDS`]. A key holder sees
@@ -28,7 +35,11 @@ pub const MAX_ORDER_WAIT_SECONDS: u64 = 120;
 pub const PROPOSAL_RETRY_SECONDS: u64 = 60;
 
 pub const BLOCK_SIGNATURE_V1_TAG: &[u8; 16] = b"ABSL-BLOCKSIGN/1";
-pub const BLOCK_SIGNATURE_V1_LEN: usize = 16 + 32 * 4 + 8 * 2;
+pub const BLOCK_SIGNATURE_V1_LEN: usize = 16 + 32 * 5 + 8 * 3;
+
+/// How far back a new order event's time may be from when a key holder
+/// first sees it in a proposal: the events of the last minute, and a margin.
+pub const MAX_EVENT_AGE_SECONDS: u64 = 150;
 pub const SIGNED_BLOCK_SIGNATURE_V1_LEN: usize = BLOCK_SIGNATURE_V1_LEN + 64;
 const BLOCK_SIGNATURE_SIGN_DOMAIN: &[u8] = b"ABSL/BLOCKSIGN/1/sign\0";
 
@@ -42,6 +53,10 @@ pub struct BlockSignatureV1 {
     /// The key holder's committee key on the pool's collateral. It signs.
     pub committee_key: [u8; 32],
     pub signed_at: u64,
+    /// The pool's order events up to this block: their count and the hash
+    /// of the last one (zero when there are none).
+    pub event_count: u64,
+    pub event_hash: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,6 +72,7 @@ impl BlockSignatureV1 {
             || self.block_sequence == 0
             || self.block_hash == [0; 32]
             || self.signed_at == 0
+            || (self.event_count == 0) != (self.event_hash == [0; 32])
         {
             return Err(ProtocolError::InvalidBlockSignature);
         }
@@ -75,6 +91,8 @@ impl BlockSignatureV1 {
         out[88..120].copy_from_slice(&self.block_hash);
         out[120..152].copy_from_slice(&self.committee_key);
         out[152..160].copy_from_slice(&self.signed_at.to_be_bytes());
+        out[160..168].copy_from_slice(&self.event_count.to_be_bytes());
+        out[168..200].copy_from_slice(&self.event_hash);
         Ok(out)
     }
 
@@ -104,6 +122,8 @@ impl BlockSignatureV1 {
             block_hash: field(88),
             committee_key: field(120),
             signed_at: number(152),
+            event_count: number(160),
+            event_hash: field(168),
         };
         record.validate()?;
         Ok(record)
@@ -190,6 +210,8 @@ mod tests {
             block_hash: [3; 32],
             committee_key: key(5),
             signed_at: 1_000,
+            event_count: 4,
+            event_hash: [8; 32],
         };
         let signed = SignedBlockSignatureV1::sign(record.clone(), &secret(5)).unwrap();
         let bytes = signed.encode().unwrap();
@@ -198,7 +220,7 @@ mod tests {
         // Only the committee key's own secret can sign.
         assert!(SignedBlockSignatureV1::sign(record, &secret(6)).is_err());
         // Any changed byte breaks the signature.
-        for at in [20, 50, 85, 90, 155] {
+        for at in [20, 50, 85, 90, 155, 165, 190] {
             let mut changed = bytes;
             changed[at] ^= 1;
             assert!(SignedBlockSignatureV1::decode(&changed).is_err());

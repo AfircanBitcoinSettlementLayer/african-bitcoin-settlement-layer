@@ -53,6 +53,8 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 
 **Key holders sign each block, decided and built 2026-12-26.** The pool's key holders, not separate operators, sign blocks with the sequencer: a block counts only with as many of their signatures as the collateral needs. Each refuses a block that leaves out an order it saw waiting for more than two minutes, whether in the service's waiting list or sent to it by the payer's wallet. If too many key holders are offline, new orders wait; refunds signed in advance and exits do not.
 
+**Order events pinned with each block, decided and built 2026-12-26.** The key holders' block signatures also pin the pool's order events, so the time of a fiat report, an appeal or a release is fixed by them too. A payer whose appeal the service holds back sends it to a key holder, who refuses blocks until it is in the record. Collateral is freed within about a minute of its window ending.
+
 Not solved: a network split in which the key holders also cannot reach a running service can still leave it taking orders until it learns of the takeover.
 
 ## 2b. A sequencer caught cheating

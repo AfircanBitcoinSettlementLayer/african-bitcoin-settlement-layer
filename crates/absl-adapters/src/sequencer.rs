@@ -460,7 +460,14 @@ CREATE TABLE IF NOT EXISTS sequencer_block_proposals (
     encoded_block BLOB NOT NULL,
     answered TEXT NOT NULL,
     notes TEXT NOT NULL,
-    proposed_at INTEGER NOT NULL CHECK(proposed_at > 0)
+    proposed_at INTEGER NOT NULL CHECK(proposed_at > 0),
+    event_count INTEGER NOT NULL DEFAULT 0,
+    event_hash BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000'
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_pinned_events (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    event_count INTEGER NOT NULL CHECK(event_count >= 0),
+    block_sequence INTEGER NOT NULL CHECK(block_sequence > 0)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_block_signatures (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
@@ -4029,7 +4036,9 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(built) = self.build_block(&transaction, pool_id, window_start, committed_at)? else {
+        let Some(built) =
+            self.build_block(&transaction, pool_id, window_start, committed_at, false)?
+        else {
             transaction.commit()?;
             return Ok(None);
         };
@@ -4048,6 +4057,7 @@ impl SqliteSequencerStore {
         pool_id: PoolId,
         window_start: u64,
         committed_at: u64,
+        allow_empty: bool,
     ) -> Result<Option<BuiltBlock>, SequencerStoreError> {
         // A frozen key accepts nothing new, and a pool that moved to another
         // key gets no more blocks here.
@@ -4091,7 +4101,7 @@ impl SqliteSequencerStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        if queued.is_empty() {
+        if queued.is_empty() && !allow_empty {
             return Ok(None);
         }
 
@@ -4146,7 +4156,7 @@ impl SqliteSequencerStore {
                     }
                 }
             });
-            if requests.is_empty() && refused.is_empty() {
+            if requests.is_empty() && refused.is_empty() && !allow_empty {
                 return Ok(None);
             }
         }

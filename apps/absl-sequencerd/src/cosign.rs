@@ -51,6 +51,8 @@ pub(crate) async fn pool_proposal(
         "block_sequence": proposal.block.block.sequence,
         "block_hash": encode_hex(&proposal.block.block.block_hash().map_err(|_| bad_request())?),
         "proposed_at": proposal.proposed_at,
+        "event_count": proposal.event_count,
+        "event_hash": encode_hex(&proposal.event_hash),
         "signed_by": proposal
             .signatures
             .iter()

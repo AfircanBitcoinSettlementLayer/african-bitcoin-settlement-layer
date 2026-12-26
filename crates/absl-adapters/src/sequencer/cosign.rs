@@ -43,6 +43,37 @@ pub(super) fn pool_committee(
     Err(SequencerStoreError::Corrupt("pool succession chain"))
 }
 
+/// How many order events `pool_id` has and the hash of the last one.
+pub(super) fn event_position(
+    connection: &Connection,
+    pool_id: PoolId,
+) -> Result<(u64, [u8; 32]), SequencerStoreError> {
+    let last: Option<(i64, Vec<u8>)> = connection
+        .query_row(
+            "SELECT event_sequence, event_hash FROM sequencer_order_events WHERE pool_id=?1 ORDER BY event_sequence DESC LIMIT 1",
+            params![pool_id.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match last {
+        Some((sequence, hash)) => Ok((positive(sequence)?, fixed::<32>(&hash, "event hash")?)),
+        None => Ok((0, [0; 32])),
+    }
+}
+
+fn pinned_events(connection: &Connection, pool_id: PoolId) -> Result<u64, SequencerStoreError> {
+    let pinned: Option<i64> = connection
+        .query_row(
+            "SELECT event_count FROM sequencer_pinned_events WHERE pool_id=?1",
+            params![pool_id.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    pinned.map_or(Ok(0), |count| {
+        u64::try_from(count).map_err(|_| SequencerStoreError::IntegerRange)
+    })
+}
+
 fn notes_json(notes: &[([u8; 32], Vec<crate::note_refund::Note>)]) -> Json {
     use miniscript::bitcoin::hashes::Hash;
     Json::Array(
@@ -71,6 +102,10 @@ fn hex(bytes: &[u8]) -> String {
 pub struct BlockProposal {
     pub block: SignedPoolBlockV1,
     pub proposed_at: u64,
+    /// The pool's order events up to the block, which the key holders pin
+    /// with it.
+    pub event_count: u64,
+    pub event_hash: [u8; 32],
     pub signatures: Vec<SignedBlockSignatureV1>,
     pub needed: usize,
 }
@@ -125,13 +160,19 @@ impl SqliteSequencerStore {
             "DELETE FROM sequencer_block_proposals WHERE pool_id=?1",
             params![pool_id.as_slice()],
         )?;
-        let Some(built) = self.build_block(&transaction, pool_id, window_start, now)? else {
+        // A block is made for waiting orders, and also, empty, when order
+        // events happened since the last block, so the key holders pin them.
+        let (event_count, event_hash) = event_position(&transaction, pool_id)?;
+        let events_moved = event_count > pinned_events(&transaction, pool_id)?;
+        let Some(built) =
+            self.build_block(&transaction, pool_id, window_start, now, events_moved)?
+        else {
             transaction.commit()?;
             return Ok(None);
         };
         let signed = SignedPoolBlockV1::sign(built.block.clone(), key)?;
         transaction.execute(
-            "INSERT INTO sequencer_block_proposals(pool_id, sequence, block_hash, encoded_block, answered, notes, proposed_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO sequencer_block_proposals(pool_id, sequence, block_hash, encoded_block, answered, notes, proposed_at, event_count, event_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 pool_id.as_slice(),
                 to_i64(signed.block.sequence)?,
@@ -139,13 +180,17 @@ impl SqliteSequencerStore {
                 signed.encode()?,
                 serde_json::to_string(&built.answered).map_err(|_| SequencerStoreError::Corrupt("proposal"))?,
                 notes_json(&built.notes).to_string(),
-                to_i64(now)?
+                to_i64(now)?,
+                to_i64(event_count)?,
+                event_hash.as_slice()
             ],
         )?;
         transaction.commit()?;
         Ok(Some(BlockProposal {
             block: signed,
             proposed_at: now,
+            event_count,
+            event_hash,
             signatures: Vec::new(),
             needed,
         }))
@@ -189,6 +234,8 @@ impl SqliteSequencerStore {
         if proposal.block.block.sequence != record.block_sequence
             || proposal.block.block.block_hash()? != record.block_hash
             || proposal.block.block.chain_genesis_hash != record.chain_genesis_hash
+            || proposal.event_count != record.event_count
+            || proposal.event_hash != record.event_hash
         {
             return Err(SequencerStoreError::InvalidBlockSignature);
         }
@@ -278,6 +325,14 @@ impl SqliteSequencerStore {
             notes: notes_for,
         };
         apply_block(&transaction, &proposal.block, &built)?;
+        transaction.execute(
+            "INSERT INTO sequencer_pinned_events(pool_id, event_count, block_sequence) VALUES(?1, ?2, ?3) ON CONFLICT(pool_id) DO UPDATE SET event_count=excluded.event_count, block_sequence=excluded.block_sequence",
+            params![
+                record.pool_id.as_slice(),
+                to_i64(proposal.event_count)?,
+                to_i64(record.block_sequence)?
+            ],
+        )?;
         transaction.execute(
             "DELETE FROM sequencer_block_signatures WHERE pool_id=?1 AND sequence=?2 AND block_hash<>?3",
             params![
@@ -409,14 +464,14 @@ fn read_proposal(
     pool_id: PoolId,
     needed: usize,
 ) -> Result<Option<BlockProposal>, SequencerStoreError> {
-    let row: Option<(Vec<u8>, i64)> = connection
+    let row: Option<(Vec<u8>, i64, i64, Vec<u8>)> = connection
         .query_row(
-            "SELECT encoded_block, proposed_at FROM sequencer_block_proposals WHERE pool_id=?1",
+            "SELECT encoded_block, proposed_at, event_count, event_hash FROM sequencer_block_proposals WHERE pool_id=?1",
             params![pool_id.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((bytes, proposed_at)) = row else {
+    let Some((bytes, proposed_at, event_count, event_hash)) = row else {
         return Ok(None);
     };
     let block = SignedPoolBlockV1::decode(&bytes)?;
@@ -425,6 +480,8 @@ fn read_proposal(
     Ok(Some(BlockProposal {
         block,
         proposed_at: positive(proposed_at)?,
+        event_count: u64::try_from(event_count).map_err(|_| SequencerStoreError::IntegerRange)?,
+        event_hash: fixed::<32>(&event_hash, "event hash")?,
         signatures,
         needed,
     }))

@@ -329,6 +329,8 @@ pub fn check_pool_against(
     let block_threshold = stage.map(|stage| stage.rules().threshold);
     let mut cosigned = 0_u64;
     let mut not_shown = 0_u64;
+    // The order events each block pins: (block, event count, last hash).
+    let mut pins: Vec<(u64, u64, [u8; 32])> = Vec::new();
     for sequence in 1..=head_sequence {
         let block = SignedPoolBlockV1::decode(&unhex(text(
             &fetch(source, &format!("{pool}/blocks/{sequence}"))?,
@@ -383,6 +385,16 @@ pub fn check_pool_against(
                         ));
                     }
                     by.insert(record.committee_key);
+                    match pins.last() {
+                        Some((at, count, hash)) if *at == sequence => {
+                            if (*count, *hash) != (record.event_count, record.event_hash) {
+                                return Err(format!(
+                                    "block {sequence}: its key holders pin different order events"
+                                ));
+                            }
+                        }
+                        _ => pins.push((sequence, record.event_count, record.event_hash)),
+                    }
                 }
                 if by.len() < threshold {
                     return Err(format!(
@@ -586,6 +598,38 @@ pub fn check_pool_against(
         "events: {} signed by the sequencer and by the provider or payer who acted, in an unbroken chain, each in a legal order and time",
         events.len()
     ));
+
+    // ---- Order events pinned by the key holders -------------------------
+    if !pins.is_empty() {
+        let mut last = 0_u64;
+        for (block, count, hash) in &pins {
+            if *count < last {
+                return Err(format!("block {block} pins fewer order events than the block before it"));
+            }
+            last = *count;
+            let expected = match usize::try_from(*count).map_err(|_| "event count")? {
+                0 => [0; 32],
+                count => events
+                    .get(count - 1)
+                    .ok_or_else(|| format!("block {block} pins order events the record does not hold"))?
+                    .event_hash()
+                    .map_err(|_| "an event cannot be hashed".to_owned())?,
+            };
+            if expected != *hash {
+                return Err(format!("block {block} pins order events that are not the record's"));
+            }
+        }
+        report.checked.push(format!(
+            "order events: the key holders pinned {last} of {} with the blocks they signed",
+            events.len()
+        ));
+        if (last as usize) < events.len() {
+            report.not_checked.push(format!(
+                "the times of the {} newest order event(s): no block the key holders signed pins them yet",
+                events.len() - last as usize
+            ));
+        }
+    }
 
     // ---- Open orders across blocks --------------------------------------
     // Between two blocks the total of open orders may only fall by orders
