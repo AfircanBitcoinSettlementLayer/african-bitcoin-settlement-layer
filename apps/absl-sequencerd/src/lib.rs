@@ -25,8 +25,8 @@ use absl_adapters::{
     sequencer::{
         EXIT_APPEAL_WINDOW_SECONDS, EvidenceFiling, EvidenceStatus, ExitStatus, FeeGaugeState,
         JudgeStep, NoteAges, NoteRenewal, PayerStanding, PaymentProof, ProviderOrderPackage,
-        QueueReceipt, RefundSigning, RelayParty, SequencerStoreError, SqliteSequencerStore,
-        SuccessionReason, WitnessedHead,
+        QueueReceipt, RefundSigning, RelayParty, ReplacedSpend, SequencerStoreError,
+        SqliteSequencerStore, SuccessionReason, WitnessedHead, replacement_feerate,
     },
 };
 use absl_protocol::{
@@ -594,6 +594,78 @@ fn parse_pool_request(
     Ok(request)
 }
 
+/// Until when, after a reorg was seen, collateral that lost confirmations
+/// only pauses its pool.
+static REORG_GRACE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Since when each pool's collateral has been short of confirmations.
+static SHORT_SINCE: std::sync::LazyLock<Mutex<std::collections::HashMap<[u8; 32], u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// How long after a reorg collateral that lost confirmations only pauses its
+/// pool, and recent transactions are sent to the nodes again:
+/// `ABSL_REORG_GRACE_SECS`, an hour by default.
+fn reorg_grace() -> u64 {
+    env::var("ABSL_REORG_GRACE_SECS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(60 * 60)
+}
+
+/// Blocks this service has seen at the tip, by height: the last two dozen.
+type SeenBlocks = std::collections::BTreeMap<u32, [u8; 32]>;
+
+/// Look for a reorg: a block seen at the tip earlier that is no longer in
+/// the chain both nodes agree on. When there is one, collateral that lost
+/// confirmations only pauses its pool for a while, and every collateral
+/// transaction sent in the last two days goes to the nodes again, so the
+/// next blocks take it. Returns true when a reorg was seen now.
+fn watch_for_reorg(
+    verifier: &BitcoinCoreQuorumVerifier,
+    store: &SqliteSequencerStore,
+    seen: &mut SeenBlocks,
+) -> bool {
+    let Ok((tip, tip_hash)) = verifier.agreed_tip() else {
+        return false;
+    };
+    let now = unix_time();
+    let shortened = seen.keys().next_back().is_some_and(|highest| *highest > tip);
+    let replaced = seen
+        .iter()
+        .filter(|(height, _)| **height <= tip)
+        .find(|(height, hash)| {
+            verifier
+                .agreed_block_hash(**height)
+                .is_ok_and(|now_there| now_there != **hash)
+        })
+        .map(|(height, _)| *height);
+    let reorg = shortened || replaced.is_some();
+    if reorg {
+        let from = replaced.unwrap_or(tip + 1);
+        let grace = reorg_grace();
+        REORG_GRACE_UNTIL.store(now + grace, Ordering::Relaxed);
+        eprintln!(
+            "REORG: the block seen at height {from} is no longer in the chain; for {grace} seconds collateral that lost confirmations only pauses its pool, and recent transactions are sent to the nodes again"
+        );
+        seen.clear();
+    }
+    if now < REORG_GRACE_UNTIL.load(Ordering::Relaxed) {
+        for signed in store
+            .recent_signed_spends(now.saturating_sub(2 * 24 * 60 * 60))
+            .unwrap_or_default()
+        {
+            verifier.resend_transaction(&signed);
+        }
+    }
+    seen.retain(|height, _| *height <= tip);
+    seen.insert(tip, tip_hash);
+    while seen.len() > 24 {
+        seen.pop_first();
+    }
+    reorg
+}
+
 fn verify_or_revalidate(
     verifier: &BitcoinCoreQuorumVerifier,
     registry: &SqliteOutpointRegistry,
@@ -603,7 +675,46 @@ fn verify_or_revalidate(
         .pool_has_registered_outpoints(request.chain_genesis_hash, request.pool_id)
         .map_err(|_| BitcoinVerificationError::Unavailable)?
     {
-        verifier.revalidate_active_pool(request)?;
+        // Collateral that was deep enough when the pool was registered can
+        // only lose confirmations, or drop back to the mempool, in a reorg.
+        // So that pauses the pool; it is halted only if the collateral is
+        // still short after the grace period. The two nodes may drop a block
+        // a moment apart, so this does not wait for the reorg watch to see it.
+        let now = unix_time();
+        match verifier.revalidate_after_reorg(request) {
+            Ok(_) => {
+                if let Ok(mut short) = SHORT_SINCE.lock() {
+                    short.remove(&request.pool_id);
+                }
+            }
+            Err(
+                error @ (BitcoinVerificationError::InsufficientConfirmations
+                | BitcoinVerificationError::MissingOrSpentOutpoint),
+            ) => {
+                let since = SHORT_SINCE
+                    .lock()
+                    .map(|mut short| *short.entry(request.pool_id).or_insert(now))
+                    .unwrap_or(now);
+                let grace_end = REORG_GRACE_UNTIL
+                    .load(Ordering::Relaxed)
+                    .max(since + reorg_grace());
+                if now >= grace_end {
+                    let _ = registry.halt_pool(
+                        request.chain_genesis_hash,
+                        request.pool_id,
+                        error.reason_code(),
+                    );
+                } else {
+                    eprintln!(
+                        "pool {}: its collateral lost confirmations ({}), as after a reorg; paused, not halted, until {grace_end}",
+                        encode_hex(&request.pool_id),
+                        error.reason_code()
+                    );
+                }
+                return Err(BitcoinVerificationError::ChainChangedDuringVerification);
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         verifier.verify_pool_collateral(request)?;
     }
@@ -773,6 +884,24 @@ fn advance_heads(
     Ok(signed)
 }
 
+/// How long a refund, renewal or provider's release may sit in no block
+/// before it is replaced at a higher fee: `ABSL_FEE_BUMP_AFTER_SECS`, an hour
+/// by default.
+fn signed_txid(signed: &[u8]) -> Option<[u8; 32]> {
+    use miniscript::bitcoin::hashes::Hash;
+    miniscript::bitcoin::consensus::deserialize::<miniscript::bitcoin::Transaction>(signed)
+        .ok()
+        .map(|transaction| transaction.compute_txid().to_byte_array())
+}
+
+fn refund_bump_after() -> u64 {
+    env::var("ABSL_FEE_BUMP_AFTER_SECS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(60 * 60)
+}
+
 fn advance_refunds(
     verifier: &BitcoinCoreQuorumVerifier,
     store: &SqliteSequencerStore,
@@ -804,7 +933,10 @@ fn advance_refunds(
         let Some(signed) = signing.signed_transaction.as_deref() else {
             continue;
         };
-        let state = match verifier.broadcast_refund(request, signed) {
+        let replaced = store
+            .replaced_refund_txids(pool_id, order_id)
+            .map_err(|_| "refund_not_read")?;
+        let state = match verifier.broadcast_refund_replacing(request, signed, &replaced) {
             Ok(state) => state,
             Err(error) => {
                 eprintln!(
@@ -817,12 +949,52 @@ fn advance_refunds(
         };
         match state {
             RefundChainState::NotSeen => {}
-            RefundChainState::SpentByAnotherTransaction { txid } => eprintln!(
-                "refund for order {} cannot confirm: the collateral was spent by another transaction {}; this needs a person",
-                encode_hex(&order_id),
-                encode_hex(&txid.iter().rev().copied().collect::<Vec<_>>())
-            ),
+            RefundChainState::SpentByAnotherTransaction { txid, in_block } => {
+                // A refund replaced at a higher fee may confirm after all.
+                // Until a block holds it, the replacement goes out instead.
+                if replaced.contains(&txid) && !in_block {
+                    continue;
+                }
+                if store
+                    .restore_replaced_refund(pool_id, order_id, txid, now)
+                    .unwrap_or(false)
+                {
+                    eprintln!(
+                        "refund for order {}: the one it replaced confirmed; that is the refund",
+                        encode_hex(&order_id)
+                    );
+                } else {
+                    eprintln!(
+                        "refund for order {} cannot confirm: the collateral was spent by another transaction {}; this needs a person",
+                        encode_hex(&order_id),
+                        encode_hex(&txid.iter().rev().copied().collect::<Vec<_>>())
+                    );
+                }
+            }
             RefundChainState::Seen { confirmations } => {
+                // In no block long after it went out: put out the order's
+                // refund signed in advance at the next fee level instead.
+                if confirmations == 0
+                    && signing
+                        .broadcast_at
+                        .is_some_and(|at| now.saturating_sub(at) >= refund_bump_after())
+                {
+                    match store.bump_presigned_refund(pool_id, order_id, now) {
+                        Ok(Some(bumped)) => {
+                            eprintln!(
+                                "BUMPED: the refund for order {} was in no block; it is replaced at a higher fee, {} sats, and waits for the key holders' signatures again",
+                                encode_hex(&order_id),
+                                bumped.miner_fee_sats
+                            );
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) => eprintln!(
+                            "refund for order {} not replaced: {error}",
+                            encode_hex(&order_id)
+                        ),
+                    }
+                }
                 if signing.broadcast_at.is_none() {
                     store
                         .record_refund_broadcast(pool_id, order_id, now)
@@ -1008,10 +1180,38 @@ fn advance_top_ups(
         let Some(request) = requests.iter().find(|request| request.pool_id == pool_id) else {
             continue;
         };
-        match verifier.broadcast_refund(request, &signed) {
-            Ok(RefundChainState::Seen { .. }) => {
+        let replaced = store
+            .replaced_spends(ReplacedSpend::Renewal, pool_id)
+            .unwrap_or_default();
+        match verifier.broadcast_refund_replacing(request, &signed, &replaced) {
+            Ok(RefundChainState::Seen { confirmations }) => {
                 let _ = store.record_renewal_broadcast(pool_id, now);
+                // In no block long after it went out: the same renewal at a
+                // higher fee, signed again by the provider and key holders.
+                let Ok(Some(renewal)) = store.note_renewal(pool_id) else {
+                    continue;
+                };
+                if confirmations == 0
+                    && renewal
+                        .broadcast_at
+                        .is_some_and(|at| now.saturating_sub(at) >= refund_bump_after())
+                {
+                    let observed = store
+                        .payout_feerate_sat_per_vb(request.chain_genesis_hash)
+                        .unwrap_or(1);
+                    let feerate =
+                        replacement_feerate(renewal.miner_fee_sats, &signed, observed);
+                    if let Ok(Some(bumped)) = store.bump_note_renewal(pool_id, feerate, now) {
+                        eprintln!(
+                            "BUMPED: the renewal of pool {} was in no block; it is replaced at {feerate} sat/vB, {} sats, and waits for signatures again",
+                            encode_hex(&pool_id),
+                            bumped.miner_fee_sats
+                        );
+                    }
+                }
             }
+            // A renewal it replaced: a block may still take that one, and
+            // the successor is registered from whichever it is.
             Ok(_) => {}
             Err(error) => eprintln!(
                 "renewal of pool {} not broadcast: {}",
@@ -1027,7 +1227,55 @@ fn advance_top_ups(
         let Some(request) = requests.iter().find(|request| request.pool_id == head) else {
             continue;
         };
-        match verifier.broadcast_refund(request, &signed) {
+        let replaced = store
+            .replaced_spends(ReplacedSpend::ExitRelease, head)
+            .unwrap_or_default();
+        let is_move = store.pool_move(pool_id).ok().flatten().is_some();
+        let sent = if is_move {
+            verifier.broadcast_top_up(request, &signed)
+        } else {
+            verifier.broadcast_refund_replacing(request, &signed, &replaced)
+        };
+        // A refusal only when both nodes answer, agree, and the move is not
+        // what spends the notes: right after a block the two nodes may be a
+        // block apart, and that is no refusal.
+        let refused = match &sent {
+            Err(
+                BitcoinVerificationError::NodeDisagreement
+                | BitcoinVerificationError::ChainChangedDuringVerification,
+            ) => false,
+            Err(_) => {
+                let move_txid = signed_txid(&signed);
+                verifier.agreed_tip().is_ok()
+                    && request.outpoints.iter().all(|outpoint| {
+                        verifier
+                            .agreed_spending_txid(*outpoint)
+                            .is_ok_and(|spender| spender.is_none() || spender != move_txid)
+                    })
+            }
+            Ok(_) => false,
+        };
+        if is_move && refused {
+            let _ = store.reopen_refused_move(pool_id);
+            eprintln!(
+                "the move of pool {} was refused by the Bitcoin node; the provider's witnesses were dropped and must be sent again",
+                encode_hex(&pool_id)
+            );
+            continue;
+        }
+        let state = match sent {
+            // A release it replaced is in a block: that one counts.
+            Ok(RefundChainState::SpentByAnotherTransaction {
+                txid,
+                in_block: true,
+            }) if replaced.contains(&txid) => request
+                .outpoints
+                .first()
+                .map(|outpoint| verifier.spend_chain_state(request, *outpoint, txid))
+                .unwrap_or(Ok(RefundChainState::NotSeen)),
+            other => other,
+        };
+        match state {
             Ok(RefundChainState::Seen { confirmations }) => {
                 if let Ok(true) =
                     store.record_exit_release(pool_id, confirmations, REFUND_CONFIRMATIONS, now)
@@ -1036,6 +1284,31 @@ fn advance_top_ups(
                         "pool {}: the provider has left; its notes are released",
                         encode_hex(&pool_id)
                     );
+                    continue;
+                }
+                let Ok(Some(status)) = store.exit_status(pool_id) else {
+                    continue;
+                };
+                let Some(release) = status.release else {
+                    continue;
+                };
+                if confirmations == 0
+                    && Some(release.txid) == signed_txid(&signed)
+                    && release
+                        .broadcast_at
+                        .is_some_and(|at| now.saturating_sub(at) >= refund_bump_after())
+                {
+                    let observed = store
+                        .payout_feerate_sat_per_vb(request.chain_genesis_hash)
+                        .unwrap_or(1);
+                    let feerate =
+                        replacement_feerate(release.miner_fee_sats, &signed, observed);
+                    if let Ok(Some(_)) = store.bump_exit_release(pool_id, feerate, now) {
+                        eprintln!(
+                            "BUMPED: the release of pool {} was in no block; it is replaced at {feerate} sat/vB and waits for signatures again",
+                            encode_hex(&pool_id)
+                        );
+                    }
                 }
             }
             Ok(_) => {}
@@ -1208,9 +1481,21 @@ async fn revalidation_worker(
     let mut reminded: std::collections::HashMap<[u8; 32], u64> = std::collections::HashMap::new();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let seen_blocks = Arc::new(Mutex::new(SeenBlocks::new()));
     loop {
         ticker.tick().await;
         LAST_MONITOR_RUN.store(unix_time(), Ordering::Relaxed);
+        {
+            let verifier = verifier.clone();
+            let store = store.clone();
+            let seen_blocks = seen_blocks.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut seen) = seen_blocks.lock() {
+                    watch_for_reorg(&verifier, &store, &mut seen);
+                }
+            })
+            .await;
+        }
         // A standby may have taken a pool over while this service was
         // silent; its key holders' confirmations say so.
         {
@@ -1463,6 +1748,11 @@ pub fn router(state: AppState) -> Router {
             get(pool_exit).post(request_exit),
         )
         .route("/v1/pools/{pool_id}/exit/release", post(open_exit_release))
+        .route("/v1/pools/{pool_id}/exit/move", post(open_pool_move))
+        .route(
+            "/v1/pools/{pool_id}/exit/move/witnesses",
+            post(submit_move_witnesses),
+        )
         .route(
             "/v1/pools/{pool_id}/renewal",
             get(pool_renewal).post(request_renewal),
@@ -1722,6 +2012,16 @@ async fn operator_register_pool(
             eprintln!(
                 "pool {} is registered, but its standbys were refused: {error}",
                 encode_hex(&request.pool_id)
+            );
+        }
+    }
+    // Notes moved here from another pool of the same provider: link them.
+    if let Some(first) = request.outpoints.first() {
+        if let Ok(Some(old)) = state.store.link_moved_pool(request.pool_id, first.txid) {
+            eprintln!(
+                "pool {} holds the notes moved from pool {}",
+                encode_hex(&request.pool_id),
+                encode_hex(&old)
             );
         }
     }
@@ -2025,6 +2325,206 @@ fn exit_json(status: &ExitStatus) -> serde_json::Value {
     })
 }
 
+fn exit_with_move_json(store: &SqliteSequencerStore, status: &ExitStatus) -> serde_json::Value {
+    let mut answer = exit_json(status);
+    if let Ok(Some(found)) = store.pool_move(status.pool_id) {
+        answer["move"] = json!({
+            "txid": encode_hex(&found.txid.iter().rev().copied().collect::<Vec<_>>()),
+            "target_script_pubkey_hex": encode_hex(&found.target.script_pubkey),
+            "target_key_holders": found.target.key_holders,
+            "target_note_sats": found.target.note_sats,
+            "note_inputs": found.note_inputs,
+            "provider_inputs": found.provider_inputs,
+            "witnesses_held": found.witnesses_held,
+            "prevouts": found.prevouts.iter().map(|(value, script)| json!({
+                "value_sats": value,
+                "script_pubkey_hex": encode_hex(script),
+            })).collect::<Vec<_>>(),
+            "new_pool_id": found.new_pool_id.map(|id| encode_hex(&id)),
+        });
+    }
+    answer
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolMoveBody {
+    /// The new key holders' collateral script.
+    target_script_pubkey_hex: String,
+    /// 3, 5 or 9.
+    target_key_holders: usize,
+    /// The provider's coins that pay the fee and any top-up.
+    inputs: Vec<TopUpInputBody>,
+    #[serde(default)]
+    change_script_pubkey_hex: Option<String>,
+}
+
+/// The provider asks to move its notes to new key holders, or to a bigger
+/// stage, once the exit window has passed and nothing is open. Signed with
+/// the provider key. The new notes are each one twentieth of the new
+/// stage's size.
+async fn open_pool_move(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    use absl_adapters::sequencer::{
+        CommitteeStage, MoveTarget, TopUpFunding, WORKING_REFUND_MINIMUM_OUTPUT_SATS,
+    };
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request().into_response())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/exit/move"),
+        &headers,
+        &body,
+    )
+    .map_err(IntoResponse::into_response)?;
+    let operator = state.operator.clone().ok_or_else(|| {
+        ApiError {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: "this service has no Bitcoin nodes attached",
+        }
+        .into_response()
+    })?;
+    let parsed: PoolMoveBody =
+        serde_json::from_slice(&body).map_err(|_| bad_request().into_response())?;
+    let script =
+        decode_hex(&parsed.target_script_pubkey_hex).map_err(|()| bad_request().into_response())?;
+    let change = parsed
+        .change_script_pubkey_hex
+        .as_deref()
+        .map(decode_hex)
+        .transpose()
+        .map_err(|()| bad_request().into_response())?;
+    let mut outpoints = Vec::with_capacity(parsed.inputs.len());
+    for input in &parsed.inputs {
+        let mut txid =
+            decode_fixed::<32>(&input.txid).map_err(|()| bad_request().into_response())?;
+        txid.reverse();
+        outpoints.push(PoolOutPointV1 {
+            txid,
+            vout: input.vout,
+        });
+    }
+    let store = state.store.clone();
+    let verifier = operator.verifier.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let rules = CommitteeStage::for_key_holders(parsed.target_key_holders)
+            .ok_or("the new committee must have 3, 5 or 9 key holders")?
+            .rules();
+        let note_sats = rules.min_collateral_sats / 20;
+        let funding = outpoints
+            .iter()
+            .map(|outpoint| {
+                verifier
+                    .agreed_confirmed_output(*outpoint)
+                    .map(|found| TopUpFunding {
+                        outpoint: *outpoint,
+                        value_sats: found.value_sats,
+                        script_pubkey: found.script_pubkey,
+                    })
+                    .map_err(|error| {
+                        format!(
+                            "an input is not a confirmed unspent output on both nodes: {}",
+                            error.reason_code()
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let pool = store
+            .pool_notes(pool_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("the pool is not held as notes")?;
+        let registration = store
+            .pool_registration(pool_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("unknown pool")?;
+        // The notes' stacks as for a release, the provider's coins at most
+        // a P2WPKH or key-path spend each, twenty notes and the change out.
+        let vbytes = absl_adapters::note_refund::note_refund_vbytes(
+            pool.key_holders,
+            pool.threshold,
+            pool.notes.len(),
+            34,
+        ) + 68 * funding.len() as u64
+            + 43 * 20;
+        let feerate = store
+            .payout_feerate_sat_per_vb(registration.record.chain_genesis_hash)
+            .map_err(|error| error.to_string())?;
+        store
+            .open_pool_move(
+                pool_id,
+                &MoveTarget {
+                    script_pubkey: script,
+                    key_holders: parsed.target_key_holders,
+                    note_sats,
+                },
+                &funding,
+                change,
+                vbytes.saturating_mul(feerate),
+                WORKING_REFUND_MINIMUM_OUTPUT_SATS,
+                unix_time(),
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| {
+        ApiError {
+            code: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "move task failed",
+        }
+        .into_response()
+    })?
+    .map_err(|reason| (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response())?;
+    eprintln!("the move of pool {pool_hex} to new key holders is out for signing");
+    Ok((
+        StatusCode::CREATED,
+        Json(exit_with_move_json(&state.store, &opened)),
+    )
+        .into_response())
+}
+
+/// The provider's witnesses for its own coins in a move. Signed with the
+/// provider key.
+async fn submit_move_witnesses(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    provider_signed(
+        &state,
+        pool_id,
+        &format!("/v1/pools/{pool_hex}/exit/move/witnesses"),
+        &headers,
+        &body,
+    )?;
+    let parsed: TopUpWitnessesBody = serde_json::from_slice(&body).map_err(|_| bad_request())?;
+    let mut status = None;
+    for input in &parsed.inputs {
+        let witness = input
+            .witness
+            .iter()
+            .map(|item| decode_hex(item))
+            .collect::<Result<Vec<_>, ()>>()
+            .map_err(|()| bad_request())?;
+        status = Some(
+            state
+                .store
+                .submit_move_witness(pool_id, input.index, &witness)
+                .map_err(map_store_error)?,
+        );
+    }
+    let status = status.ok_or_else(bad_request)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(exit_with_move_json(&state.store, &status)),
+    ))
+}
+
 fn renewal_json(ages: Option<&NoteAges>, renewal: Option<&NoteRenewal>) -> serde_json::Value {
     json!({
         "tip_height": ages.and_then(|ages| ages.tip_height),
@@ -2224,7 +2724,7 @@ async fn pool_exit(
             code: StatusCode::NOT_FOUND,
             message: "no exit was asked for this pool",
         })?;
-    Ok(Json(exit_json(&status)))
+    Ok(Json(exit_with_move_json(&state.store, &status)))
 }
 
 /// The provider asks to leave. The request is signed with the provider key.
@@ -2321,7 +2821,10 @@ async fn submit_exit_signatures(
         .store
         .submit_exit_signatures(pool_id, key, &signatures)
         .map_err(map_store_error)?;
-    Ok((StatusCode::ACCEPTED, Json(exit_json(&status))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(exit_with_move_json(&state.store, &status)),
+    ))
 }
 
 async fn request_top_up(
@@ -3516,6 +4019,8 @@ async fn pool_status(
         "below_stage_size": status.below_stage_size,
         "below_floor": status.below_floor,
         "successor_pool_id": status.successor_pool_id.as_ref().map(|id| encode_hex(id)),
+        "moved_to_pool_id": state.store.move_links(pool).ok().and_then(|(to, _)| to).map(|id| encode_hex(&id)),
+        "moved_from_pool_id": state.store.move_links(pool).ok().and_then(|(_, from)| from).map(|id| encode_hex(&id)),
         "notes": notes_reminder_json(&state.store, pool),
         "committee": status.committee_stage.map(|stage| {
             let rules = stage.rules();

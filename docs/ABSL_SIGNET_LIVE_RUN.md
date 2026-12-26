@@ -248,3 +248,15 @@ The run makes a certificate for itself and the standby answers only over TLS wit
 ## A silent sequencer and its standby (23 December 2026)
 
 Step 22. The new service named a third service as the pool's standby. The standby starts with its own key and database and copies the pool. Each key holder's `abslctl keyholder-watch` sees the new service running. The run stops the new service; the watchdog raises the alarm. An order is open at the new service when it stops: accepted, its refund signed in advance, the offer accepted and the fiat reported paid. Too soon, a key holder confirms nothing. After a minute of silence (ten minutes for real) the standby asks; one key holder short of the threshold is not enough, and with the last one the standby checks the notes on both nodes and carries the pool on. The standby checks its copy of the open order against the head the key holders named, finishes the order under its own key and watches its notes on both nodes. The payer appeals at the standby within the 30 minutes; a new order for the old pool is refused; `abslctl check-pool` replays the old pool at the standby and switches keys where the key holders confirmed. The stopped service starts again, learns of the takeover from its standby and does nothing more for the pool. In step 23 the provider leaves through the standby with the free notes; the open order's notes stay with the order.
+
+## Block 7 in the run (26 December 2026)
+
+The run now also does what goes wrong with Bitcoin itself:
+
+- **A stuck refund.** After the refund goes out, no block is mined for half a minute (`ABSL_FEE_BUMP_AFTER_SECS=30` in the run). The service replaces it with the next refund the provider signed in advance, the key holders sign it, and both nodes take the replacement in place of the first.
+- **A stuck renewal and a stuck release.** The same: the service puts each out again at a higher fee, the provider and the key holders sign again, and both nodes take the replacement.
+- **A reorg.** Once the successor pool is registered, both nodes drop the newest block (`bitcoin-cli invalidateblock`, on each node). The refund that made the successor's collateral has one confirmation fewer than six. The service sees the block go, pauses the pool instead of halting it (`ABSL_REORG_GRACE_SECS=60` in the run), and after two new blocks the pool is open again.
+- **Moving up a stage.** At stages one and two the last step is a move instead of a release: after the window the provider moves its notes and a coin of its own to twenty notes under new key holders, one stage up. The run admits the new key holders' operators, registers the new pool with their seats, and checks that it is linked to the old one. At stage three, which cannot go higher, the last step is the release as before.
+
+Nothing to set up: the same two nodes and the same commands as before.
+

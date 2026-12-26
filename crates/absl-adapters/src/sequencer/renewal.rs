@@ -380,88 +380,7 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key)?;
-        if super::carry::adopted_here(&transaction, pool_id)? {
-            return Err(SequencerStoreError::PoolHandedOver);
-        }
-        if let Some(open) = renewal_of(&transaction, pool_id)? {
-            transaction.commit()?;
-            return Ok(open);
-        }
-        let head = collateral_head(&transaction, pool_id)?;
-        let pool = notes::pool_notes(&transaction, head)?
-            .ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
-        if exit::exit_of(&transaction, head)?.is_some()
-            || refund_waits_on(&transaction, head)?
-            || notes::unpaid_refund_on(&transaction, head)?
-            || top_up::top_up_is_open(&transaction, head)?
-        {
-            return Err(SequencerStoreError::RenewalBlocked);
-        }
-        if feerate == 0 {
-            return Err(SequencerStoreError::InvalidRenewal);
-        }
-        let mut renewing = notes::free_notes(&transaction, &pool, &self.sequencer_key)?;
-        renewing.sort();
-        if renewing.is_empty() {
-            return Err(SequencerStoreError::InvalidRenewal);
-        }
-        let vbytes = note_refund_vbytes(pool.key_holders, pool.threshold, renewing.len(), 34)
-            .checked_add(NOTE_OUTPUT_VBYTES * (renewing.len() as u64 - 1))
-            .ok_or(SequencerStoreError::IntegerRange)?;
-        let fee = vbytes
-            .checked_mul(feerate)
-            .ok_or(SequencerStoreError::IntegerRange)?;
-        let last = renewing.last().map_or(0, |note| note.value_sats);
-        let last_after_fee = last
-            .checked_sub(fee)
-            .filter(|value| *value >= NOTE_DUST_SATS)
-            .ok_or(SequencerStoreError::InvalidRenewal)?;
-        let script = ScriptBuf::from_bytes(pool.script_pubkey.clone());
-        let count = renewing.len();
-        let unsigned = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: renewing
-                .iter()
-                .map(|note| TxIn {
-                    previous_output: note.outpoint,
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
-                .collect(),
-            output: renewing
-                .iter()
-                .enumerate()
-                .map(|(index, note)| TxOut {
-                    value: Amount::from_sat(if index + 1 == count {
-                        last_after_fee
-                    } else {
-                        note.value_sats
-                    }),
-                    script_pubkey: script.clone(),
-                })
-                .collect(),
-        };
-        let renewed: u64 = renewing.iter().map(|note| note.value_sats).sum::<u64>() - fee;
-        let sighashes = note_refund_sighashes(&unsigned, &renewing, &script, &pool.leaf)
-            .map_err(|_| SequencerStoreError::InvalidRenewal)?;
-        transaction.execute(
-            "INSERT INTO sequencer_note_renewals(pool_id, txid, raw_transaction, sighashes, renewed_sats, miner_fee_sats, signatures_needed, opened_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                head.as_slice(),
-                unsigned.compute_txid().to_byte_array().as_slice(),
-                serialize(&unsigned).as_slice(),
-                sighashes.concat().as_slice(),
-                to_i64(renewed)?,
-                to_i64(fee)?,
-                pool.threshold as i64,
-                to_i64(now)?
-            ],
-        )?;
-        let renewal =
-            renewal_of(&transaction, head)?.ok_or(SequencerStoreError::Corrupt("renewal"))?;
+        let renewal = open_note_renewal_in(&transaction, &self.sequencer_key, pool_id, feerate, now)?;
         transaction.commit()?;
         Ok(renewal)
     }
@@ -575,4 +494,97 @@ impl SqliteSequencerStore {
         )?;
         Ok(())
     }
+}
+
+/// [`SqliteSequencerStore::open_note_renewal`] inside a database
+/// transaction the caller commits.
+pub(super) fn open_note_renewal_in(
+    transaction: &rusqlite::Transaction<'_>,
+    sequencer_key: &[u8; 32],
+    pool_id: PoolId,
+    feerate: u64,
+    now: u64,
+) -> Result<NoteRenewal, SequencerStoreError> {
+    super::faults::refuse_if_handed_over(&transaction, pool_id, sequencer_key)?;
+    if super::carry::adopted_here(&transaction, pool_id)? {
+        return Err(SequencerStoreError::PoolHandedOver);
+    }
+    if let Some(open) = renewal_of(transaction, pool_id)? {
+        return Ok(open);
+    }
+    let head = collateral_head(&transaction, pool_id)?;
+    let pool = notes::pool_notes(&transaction, head)?
+        .ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
+    if exit::exit_of(&transaction, head)?.is_some()
+        || refund_waits_on(&transaction, head)?
+        || notes::unpaid_refund_on(&transaction, head)?
+        || top_up::top_up_is_open(&transaction, head)?
+    {
+        return Err(SequencerStoreError::RenewalBlocked);
+    }
+    if feerate == 0 {
+        return Err(SequencerStoreError::InvalidRenewal);
+    }
+    let mut renewing = notes::free_notes(&transaction, &pool, sequencer_key)?;
+    renewing.sort();
+    if renewing.is_empty() {
+        return Err(SequencerStoreError::InvalidRenewal);
+    }
+    let vbytes = note_refund_vbytes(pool.key_holders, pool.threshold, renewing.len(), 34)
+        .checked_add(NOTE_OUTPUT_VBYTES * (renewing.len() as u64 - 1))
+        .ok_or(SequencerStoreError::IntegerRange)?;
+    let fee = vbytes
+        .checked_mul(feerate)
+        .ok_or(SequencerStoreError::IntegerRange)?;
+    let last = renewing.last().map_or(0, |note| note.value_sats);
+    let last_after_fee = last
+        .checked_sub(fee)
+        .filter(|value| *value >= NOTE_DUST_SATS)
+        .ok_or(SequencerStoreError::InvalidRenewal)?;
+    let script = ScriptBuf::from_bytes(pool.script_pubkey.clone());
+    let count = renewing.len();
+    let unsigned = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: renewing
+            .iter()
+            .map(|note| TxIn {
+                previous_output: note.outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            })
+            .collect(),
+        output: renewing
+            .iter()
+            .enumerate()
+            .map(|(index, note)| TxOut {
+                value: Amount::from_sat(if index + 1 == count {
+                    last_after_fee
+                } else {
+                    note.value_sats
+                }),
+                script_pubkey: script.clone(),
+            })
+            .collect(),
+    };
+    let renewed: u64 = renewing.iter().map(|note| note.value_sats).sum::<u64>() - fee;
+    let sighashes = note_refund_sighashes(&unsigned, &renewing, &script, &pool.leaf)
+        .map_err(|_| SequencerStoreError::InvalidRenewal)?;
+    transaction.execute(
+        "INSERT INTO sequencer_note_renewals(pool_id, txid, raw_transaction, sighashes, renewed_sats, miner_fee_sats, signatures_needed, opened_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            head.as_slice(),
+            unsigned.compute_txid().to_byte_array().as_slice(),
+            serialize(&unsigned).as_slice(),
+            sighashes.concat().as_slice(),
+            to_i64(renewed)?,
+            to_i64(fee)?,
+            pool.threshold as i64,
+            to_i64(now)?
+        ],
+    )?;
+    let renewal =
+        renewal_of(&transaction, head)?.ok_or(SequencerStoreError::Corrupt("renewal"))?;
+    Ok(renewal)
 }

@@ -252,6 +252,48 @@ CREATE TABLE IF NOT EXISTS sequencer_refund_signing (
     paid_at INTEGER CHECK(paid_at IS NULL OR paid_at > 0),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_pool_moves (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    target_script BLOB NOT NULL,
+    key_holders INTEGER NOT NULL CHECK(key_holders IN (3, 5, 9)),
+    note_sats INTEGER NOT NULL CHECK(note_sats > 0),
+    note_inputs INTEGER NOT NULL CHECK(note_inputs > 0),
+    provider_inputs INTEGER NOT NULL CHECK(provider_inputs > 0),
+    opened_at INTEGER NOT NULL CHECK(opened_at > 0),
+    new_pool_id BLOB CHECK(new_pool_id IS NULL OR length(new_pool_id) = 32)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_move_prevouts (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    input_index INTEGER NOT NULL CHECK(input_index >= 0),
+    value_sats INTEGER NOT NULL CHECK(value_sats > 0),
+    script_pubkey BLOB NOT NULL,
+    PRIMARY KEY (txid, input_index)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_move_witnesses (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    input_index INTEGER NOT NULL CHECK(input_index > 0),
+    witness BLOB NOT NULL,
+    PRIMARY KEY (txid, input_index)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_spend_replaced (
+    kind INTEGER NOT NULL CHECK(kind IN (1, 2)),
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    signed_transaction BLOB NOT NULL,
+    replaced_at INTEGER NOT NULL CHECK(replaced_at > 0),
+    PRIMARY KEY (kind, pool_id, txid)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_refund_replaced (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    raw_transaction BLOB NOT NULL,
+    sighash BLOB NOT NULL,
+    miner_fee_sats INTEGER NOT NULL CHECK(miner_fee_sats > 0),
+    replaced_at INTEGER NOT NULL CHECK(replaced_at > 0),
+    PRIMARY KEY (pool_id, order_id, txid)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_refund_tx_signatures (
     txid BLOB NOT NULL CHECK(length(txid) = 32),
     committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
@@ -6633,6 +6675,10 @@ pub use notes::{PoolNotes, PresignedRefund};
 mod exit;
 pub use exit::{EXIT_APPEAL_WINDOW_SECONDS, ExitRelease, ExitStatus};
 mod renewal;
+mod fee_bump;
+mod pool_move;
+pub use pool_move::{MoveTarget, PoolMove};
+pub use fee_bump::{ReplacedSpend, replacement_feerate};
 pub use renewal::{
     NOTE_NO_ORDERS_AFTER_BLOCKS, NOTE_RENEW_AFTER_BLOCKS, NoteAge, NoteAges, NoteRenewal,
 };

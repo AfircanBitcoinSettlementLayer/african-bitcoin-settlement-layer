@@ -2103,6 +2103,63 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
             .unwrap(),
         0
     );
+
+    // The refund goes out but no block takes it. Not yet put out, there is
+    // nothing to replace; once out, it is replaced with the next refund the
+    // provider signed in advance, at a higher fee, and the key holders sign
+    // again.
+    let order = [61; 32];
+    assert!(fixture
+        .store
+        .bump_presigned_refund(pool_id, order, late + 200)
+        .unwrap()
+        .is_none());
+    fixture
+        .store
+        .record_refund_broadcast(pool_id, order, late + 200)
+        .unwrap();
+    let bumped = fixture
+        .store
+        .bump_presigned_refund(pool_id, order, late + 4_000)
+        .unwrap()
+        .unwrap();
+    assert_ne!(bumped.txid, done.txid);
+    assert!(bumped.miner_fee_sats > done.miner_fee_sats);
+    assert!(bumped.provider_signed && !bumped.complete);
+    assert!(bumped.broadcast_at.is_none());
+    let replacement: Transaction = deserialize(&bumped.raw_transaction).unwrap();
+    assert_eq!(replacement.input[0].previous_output, payout.input[0].previous_output);
+    assert_eq!(replacement.output[0], payout.output[0]);
+    // Not out yet: nothing more to replace until it is.
+    assert!(fixture
+        .store
+        .bump_presigned_refund(pool_id, order, late + 4_001)
+        .unwrap()
+        .is_none());
+    // A signature on the old transaction no longer counts.
+    assert!(matches!(
+        submit(1, sign_refund(1, signing.sighash)),
+        Err(SequencerStoreError::InvalidRefundSignature)
+    ));
+    let mut state = None;
+    for seed in [1, 2, 3, 4] {
+        state = Some(submit(seed, sign_refund(seed, bumped.sighash)).unwrap());
+    }
+    assert!(state.unwrap().complete);
+    // The one it replaced confirms after all: that is the refund, and it is
+    // what the payment is recorded against.
+    assert!(!fixture
+        .store
+        .restore_replaced_refund(pool_id, order, [5; 32], late + 4_100)
+        .unwrap());
+    assert!(fixture
+        .store
+        .restore_replaced_refund(pool_id, order, done.txid, late + 4_100)
+        .unwrap());
+    let restored = fixture.store.refund_signing(pool_id, order).unwrap().unwrap();
+    assert_eq!(restored.txid, done.txid);
+    assert_eq!(restored.miner_fee_sats, done.miner_fee_sats);
+    assert!(restored.complete);
 }
 
 #[test]

@@ -94,6 +94,11 @@ pub trait BitcoinCoreRpc: Send + Sync {
         Err(BitcoinVerificationError::Unavailable)
     }
 
+    /// The hash of the block at `height` in the node's best chain.
+    fn block_hash_at(&self, _height: u32) -> Result<[u8; 32], BitcoinVerificationError> {
+        Err(BitcoinVerificationError::Unavailable)
+    }
+
     /// Hand a signed transaction to the node for relay and return its txid.
     /// Implementations that cannot broadcast must return an error.
     fn send_raw_transaction(
@@ -117,7 +122,8 @@ pub enum RefundChainState {
     Seen { confirmations: u32 },
     /// Both nodes report the collateral spent by a different transaction.
     /// The refund can never confirm; this needs a person.
-    SpentByAnotherTransaction { txid: [u8; 32] },
+    /// `in_block` is true once a block holds the other transaction.
+    SpentByAnotherTransaction { txid: [u8; 32], in_block: bool },
 }
 
 /// How many times a recheck is tried when it cannot be completed, before the
@@ -229,6 +235,16 @@ impl BitcoinCoreClient {
 impl BitcoinCoreRpc for BitcoinCoreClient {
     fn genesis_hash(&self) -> Result<[u8; 32], BitcoinVerificationError> {
         let value = self.call("getblockhash", json!([0]))?;
+        let text = value
+            .as_str()
+            .ok_or(BitcoinVerificationError::Unavailable)?;
+        let hash = miniscript::bitcoin::BlockHash::from_str(text)
+            .map_err(|_| BitcoinVerificationError::Unavailable)?;
+        Ok(hash.to_byte_array())
+    }
+
+    fn block_hash_at(&self, height: u32) -> Result<[u8; 32], BitcoinVerificationError> {
+        let value = self.call("getblockhash", json!([height]))?;
         let text = value
             .as_str()
             .ok_or(BitcoinVerificationError::Unavailable)?;
@@ -478,6 +494,43 @@ impl BitcoinCoreQuorumVerifier {
 
     /// The chain tip both nodes agree on, as (height, block hash). If the
     /// nodes differ there is no answer; the caller tries again later.
+    /// The hash of the block at `height`, when both nodes agree on it.
+    pub fn agreed_block_hash(&self, height: u32) -> Result<[u8; 32], BitcoinVerificationError> {
+        let first = self.primary.block_hash_at(height)?;
+        if self.secondary.block_hash_at(height)? != first {
+            return Err(BitcoinVerificationError::NodeDisagreement);
+        }
+        Ok(first)
+    }
+
+    /// The txid of the transaction spending `outpoint`, when both nodes
+    /// agree on it; `None` when it is unspent on both.
+    pub fn agreed_spending_txid(
+        &self,
+        outpoint: PoolOutPointV1,
+    ) -> Result<Option<[u8; 32]>, BitcoinVerificationError> {
+        let first = self
+            .primary
+            .get_spending_transaction(outpoint)?
+            .map(|spender| spender.txid);
+        let second = self
+            .secondary
+            .get_spending_transaction(outpoint)?
+            .map(|spender| spender.txid);
+        if first != second {
+            return Err(BitcoinVerificationError::NodeDisagreement);
+        }
+        Ok(first)
+    }
+
+    /// Hand a signed transaction to both nodes again, as after a reorg that
+    /// put it back in the mempool or dropped it. Refusals are ignored: a node
+    /// that already has it, or has it in a block, says so.
+    pub fn resend_transaction(&self, signed_transaction: &[u8]) {
+        let _ = self.primary.send_raw_transaction(signed_transaction);
+        let _ = self.secondary.send_raw_transaction(signed_transaction);
+    }
+
     pub fn agreed_tip(&self) -> Result<(u32, [u8; 32]), BitcoinVerificationError> {
         let primary = self.primary.chain_snapshot()?;
         let secondary = self.secondary.chain_snapshot()?;
@@ -528,7 +581,10 @@ impl BitcoinCoreQuorumVerifier {
         let state = match first {
             None => RefundChainState::NotSeen,
             Some(spender) if spender.txid != refund_txid => {
-                RefundChainState::SpentByAnotherTransaction { txid: spender.txid }
+                RefundChainState::SpentByAnotherTransaction {
+                    txid: spender.txid,
+                    in_block: spender.block_hash.is_some(),
+                }
             }
             Some(spender) => {
                 // A confirmation count must match the height the node gives.
@@ -565,7 +621,19 @@ impl BitcoinCoreQuorumVerifier {
         request: &PoolCollateralRequest,
         signed_transaction: &[u8],
     ) -> Result<RefundChainState, BitcoinVerificationError> {
-        self.broadcast_collateral_spend(request, signed_transaction, false)
+        self.broadcast_collateral_spend(request, signed_transaction, false, &[])
+    }
+
+    /// As [`Self::broadcast_refund`], but an unconfirmed spend whose txid is
+    /// in `replaces` (a refund this one replaces at a higher fee) does not
+    /// stop the broadcast: the nodes replace it with this one.
+    pub fn broadcast_refund_replacing(
+        &self,
+        request: &PoolCollateralRequest,
+        signed_transaction: &[u8],
+        replaces: &[[u8; 32]],
+    ) -> Result<RefundChainState, BitcoinVerificationError> {
+        self.broadcast_collateral_spend(request, signed_transaction, false, replaces)
     }
 
     /// Broadcast a fully signed top-up. Its first input must be `request`'s
@@ -576,7 +644,7 @@ impl BitcoinCoreQuorumVerifier {
         request: &PoolCollateralRequest,
         signed_transaction: &[u8],
     ) -> Result<RefundChainState, BitcoinVerificationError> {
-        self.broadcast_collateral_spend(request, signed_transaction, true)
+        self.broadcast_collateral_spend(request, signed_transaction, true, &[])
     }
 
     /// The value and script of an output both nodes show as unspent and in
@@ -608,6 +676,7 @@ impl BitcoinCoreQuorumVerifier {
         request: &PoolCollateralRequest,
         signed_transaction: &[u8],
         provider_inputs_allowed: bool,
+        replaces: &[[u8; 32]],
     ) -> Result<RefundChainState, BitcoinVerificationError> {
         let transaction: Transaction = consensus::deserialize(signed_transaction)
             .map_err(|_| BitcoinVerificationError::InvalidRequest)?;
@@ -622,12 +691,14 @@ impl BitcoinCoreQuorumVerifier {
         };
         // A refund spends only the pool's outputs (one, or an order's notes);
         // a top-up spends one of them first, then the provider's.
+        // A top-up or a move: the pool's outputs first, then the provider's.
         let inputs_fit = if provider_inputs_allowed {
-            of_pool(input)
+            let pool_inputs = transaction.input.iter().take_while(|input| of_pool(input)).count();
+            pool_inputs > 0
                 && transaction
                     .input
                     .iter()
-                    .skip(1)
+                    .skip(pool_inputs)
                     .all(|input| !of_pool(input))
         } else {
             transaction.input.iter().all(of_pool)
@@ -646,7 +717,12 @@ impl BitcoinCoreQuorumVerifier {
         };
         let txid = transaction.compute_txid().to_byte_array();
         let state = self.spend_chain_state(request, first_spent, txid)?;
-        if state != RefundChainState::NotSeen {
+        let replaceable = matches!(
+            state,
+            RefundChainState::SpentByAnotherTransaction { txid: other, in_block: false }
+                if replaces.contains(&other)
+        );
+        if state != RefundChainState::NotSeen && !replaceable {
             return Ok(state);
         }
         if self.primary.send_raw_transaction(signed_transaction)? != txid {
@@ -665,6 +741,25 @@ impl BitcoinCoreQuorumVerifier {
     pub fn revalidate_active_pool(
         &self,
         request: &PoolCollateralRequest,
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.revalidate(request, false)
+    }
+
+    /// As [`Self::revalidate_active_pool`], soon after a reorg: collateral
+    /// with too few confirmations, or not in a block yet, pauses the pool
+    /// instead of halting it. The reorg may have put the transaction that
+    /// made it back in the mempool, and the next blocks take it again.
+    pub fn revalidate_after_reorg(
+        &self,
+        request: &PoolCollateralRequest,
+    ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
+        self.revalidate(request, true)
+    }
+
+    fn revalidate(
+        &self,
+        request: &PoolCollateralRequest,
+        after_reorg: bool,
     ) -> Result<VerifiedPoolCollateral, BitcoinVerificationError> {
         if self
             .registry
@@ -712,6 +807,16 @@ impl BitcoinCoreQuorumVerifier {
                         error.reason_code(),
                     )
                     .map_err(map_registry_error)?;
+                Err(error)
+            }
+            Err(
+                error @ (BitcoinVerificationError::InsufficientConfirmations
+                | BitcoinVerificationError::MissingOrSpentOutpoint),
+            ) if after_reorg => {
+                self.registry
+                    .pause_pool(request.chain_genesis_hash, request.pool_id, "after_reorg")
+                    .map_err(map_registry_error)?;
+                // Paused, not halted: the caller decides how long to wait.
                 Err(error)
             }
             Err(error) => {

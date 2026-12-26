@@ -43,6 +43,7 @@ const POOL_TABLES: &[&str] = &[
     "sequencer_presigned_refunds",
     "sequencer_refund_destinations",
     "sequencer_refund_signing",
+    "sequencer_refund_replaced",
     "sequencer_judge_draws",
     "sequencer_judge_draw_members",
     "sequencer_judge_candidates",

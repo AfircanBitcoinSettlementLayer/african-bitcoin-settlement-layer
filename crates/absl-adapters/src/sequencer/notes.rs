@@ -464,6 +464,142 @@ impl SqliteSequencerStore {
         Ok(stored)
     }
 
+    /// Replace a refund that the nodes have but no block has confirmed after
+    /// it was put out, with the order's next refund signed in advance at a
+    /// higher fee (2, then 15, then 100 sat/vB). The provider's signatures
+    /// are on it already; the key holders sign it again. The one it replaces
+    /// is kept: if it confirms after all, it is the refund. `None` when the
+    /// refund is at the highest level, not out yet, or paid.
+    pub fn bump_presigned_refund(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        now: u64,
+    ) -> Result<Option<RefundSigning>, SequencerStoreError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(signing) = refund_signing(&transaction, pool_id, order_id)? else {
+            return Ok(None);
+        };
+        if !signing.complete || signing.broadcast_at.is_none() || signing.paid_at.is_some() {
+            return Ok(None);
+        }
+        let levels = presigned_refunds(&transaction, pool_id, order_id)?;
+        let Some(current) = levels.iter().position(|level| level.txid == signing.txid) else {
+            return Ok(None);
+        };
+        let Some(next) = levels.get(current + 1) else {
+            return Ok(None);
+        };
+        transaction.execute(
+            "INSERT OR REPLACE INTO sequencer_refund_replaced(pool_id, order_id, txid, raw_transaction, sighash, miner_fee_sats, replaced_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                signing.txid.as_slice(),
+                signing.raw_transaction.as_slice(),
+                signing.sighashes.concat().as_slice(),
+                to_i64(signing.miner_fee_sats)?,
+                to_i64(now)?
+            ],
+        )?;
+        let deadline = now
+            .checked_add(super::REFUND_SIGNING_WINDOW_SECONDS)
+            .ok_or(SequencerStoreError::IntegerRange)?;
+        transaction.execute(
+            "UPDATE sequencer_refund_signing SET raw_transaction=?3, sighash=?4, miner_fee_sats=?5, txid=?6, opened_at=?7, deadline=?8, complete=0, overdue=0, broadcast_at=NULL WHERE pool_id=?1 AND order_id=?2",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                next.raw_transaction.as_slice(),
+                next.sighashes.concat().as_slice(),
+                to_i64(next.fee_sats)?,
+                next.txid.as_slice(),
+                to_i64(now)?,
+                to_i64(deadline)?
+            ],
+        )?;
+        let provider = pool_provider_key(&transaction, pool_id)?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO sequencer_refund_tx_signatures(txid, committee_key, signature) VALUES(?1, ?2, ?3)",
+            params![
+                next.txid.as_slice(),
+                provider.as_slice(),
+                next.provider_signatures.concat().as_slice()
+            ],
+        )?;
+        let bumped = refund_signing(&transaction, pool_id, order_id)?
+            .ok_or(SequencerStoreError::RefundSigningNotOpen)?;
+        transaction.commit()?;
+        Ok(Some(bumped))
+    }
+
+    /// The txids of the refunds an order's refund replaced at a higher fee.
+    pub fn replaced_refund_txids(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Vec<[u8; 32]>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let mut statement = connection.prepare(
+            "SELECT txid FROM sequencer_refund_replaced WHERE pool_id=?1 AND order_id=?2 ORDER BY replaced_at",
+        )?;
+        let rows = statement.query_map(params![pool_id.as_slice(), order_id.as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })?;
+        let mut txids = Vec::new();
+        for row in rows {
+            txids.push(fixed::<32>(&row?, "txid")?);
+        }
+        Ok(txids)
+    }
+
+    /// When a refund that was replaced at a higher fee confirms after all,
+    /// make it the order's refund again. True when `txid` was one.
+    pub fn restore_replaced_refund(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        txid: [u8; 32],
+        now: u64,
+    ) -> Result<bool, SequencerStoreError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(Vec<u8>, Vec<u8>, i64)> = transaction
+            .query_row(
+                "SELECT raw_transaction, sighash, miner_fee_sats FROM sequencer_refund_replaced WHERE pool_id=?1 AND order_id=?2 AND txid=?3",
+                params![pool_id.as_slice(), order_id.as_slice(), txid.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((raw, sighash, fee)) = row else {
+            return Ok(false);
+        };
+        transaction.execute(
+            "UPDATE sequencer_refund_signing SET raw_transaction=?3, sighash=?4, miner_fee_sats=?5, txid=?6, complete=1, broadcast_at=COALESCE(broadcast_at, ?7) WHERE pool_id=?1 AND order_id=?2 AND paid_at IS NULL",
+            params![
+                pool_id.as_slice(),
+                order_id.as_slice(),
+                raw,
+                sighash,
+                fee,
+                txid.as_slice(),
+                to_i64(now)?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Put a decided refund out for the key holders' signatures: the
     /// cheapest of the order's refunds signed in advance whose rate is at
     /// least `observed_feerate` (the ceiling one when no rate is known or
@@ -677,6 +813,13 @@ impl SqliteSequencerStore {
                             params![predecessor_pool_id.as_slice(), txid.to_byte_array().as_slice()],
                             |row| row.get(0),
                         )?;
+                        let opened = opened
+                            || super::fee_bump::was_replaced(
+                                &connection,
+                                super::fee_bump::ReplacedSpend::Renewal,
+                                predecessor_pool_id,
+                                txid.to_byte_array(),
+                            )?;
                         opened
                             && !spent.is_empty()
                             && from_pool.len() == spent.len()
