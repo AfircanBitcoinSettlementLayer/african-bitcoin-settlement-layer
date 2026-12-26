@@ -13,6 +13,9 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 secp256k1 = { version = "0.29", default-features = false, features = ["std", "recovery"] }
 sha2 = "0.10.9"
 serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
 
 [lints]
 workspace = true

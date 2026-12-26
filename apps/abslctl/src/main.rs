@@ -22,8 +22,6 @@
 //! only whoever holds that key can make the sequencer sign.
 
 use std::{
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +33,7 @@ use absl_protocol::{
 use abslctl::check::{Source, check_pool_against};
 
 mod fault;
+mod blocksign;
 mod keyholder;
 mod provider;
 use secp256k1::SecretKey;
@@ -123,6 +122,20 @@ abslctl: operator commands for a running absl-sequencerd
     for the pool. The new service takes the pool on with
     `register-pool --handover-fault <file> --handover-approvals <f1,f2,...>`.
 
+  abslctl sign-blocks --pool-file <entry> [--daemon <host:port>]
+                      [--listen <host:port>] [--state <file>] [--every <s>]
+                      [--once]
+
+    A key holder signs the pool's blocks (ABSL-BLOCKSIGN/1): a block counts
+    only when as many key holders as the collateral needs have signed it.
+    It signs a block only if it follows the block before it and answers
+    every order this key holder saw waiting for more than two minutes:
+    orders in the service's waiting list, and orders a payer sent to
+    --listen (POST /v1/waiting with the signed order) because no block answered
+    them. Those it hands to the service. Every --every seconds (5). The
+    committee key is read from ABSL_COMMITTEE_KEY, as for the other key
+    holder commands.
+
   abslctl keyholder-watch --pool-file <entry> [--daemon <host:port>]
                           [--state <file>] [--silence <s>] [--every <s>]
                           [--once]
@@ -196,6 +209,7 @@ fn main() -> ExitCode {
         Some("hand-over") => fault::hand_over_command(&arguments[1..]),
         Some("watch") => fault::watch_command(&arguments[1..]),
         Some("keyholder-watch") => keyholder::keyholder_watch_command(&arguments[1..]),
+        Some("sign-blocks") => blocksign::sign_blocks_command(&arguments[1..]),
         Some("key") => key_command(&arguments[1..]),
         Some("pool-entry") => provider::pool_entry_command(&arguments[1..]),
         Some("notes") => provider::notes_command(&arguments[1..]),
@@ -657,7 +671,8 @@ fn post(
     request("POST", daemon, path, headers, body)
 }
 
-/// One HTTP request; returns the status and the JSON answer.
+/// One HTTP request; returns the status and the JSON answer. `daemon` is
+/// `host:port`, or `https://host:port` for a service behind TLS.
 fn request(
     method: &str,
     daemon: &str,
@@ -665,31 +680,18 @@ fn request(
     headers: &[(&str, String)],
     body: &str,
 ) -> Result<(u16, Value), String> {
-    let address = daemon
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-        .ok_or_else(|| format!("`{daemon}` is not a host:port address"))?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
-        .map_err(|error| format!("cannot reach the service at {daemon}: {error}"))?;
-    // Verifying collateral asks two nodes several questions; allow for it.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .map_err(|error| error.to_string())?;
+    let (host, _) = absl_adapters::transport::service_address(daemon);
     let extra: String = headers
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {daemon}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let sent = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .map_err(|error| format!("cannot send to the service: {error}"))?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .map_err(|error| format!("no answer from the service: {error}"))?;
+    );
+    // Verifying collateral asks two nodes several questions; allow for it.
+    let response =
+        absl_adapters::transport::exchange(daemon, sent.as_bytes(), Duration::from_secs(120))?;
     let text = String::from_utf8_lossy(&response);
     let status = text
         .split_whitespace()

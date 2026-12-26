@@ -453,6 +453,23 @@ CREATE TABLE IF NOT EXISTS sequencer_carry_snapshots (
     snapshot TEXT NOT NULL,
     fetched_at INTEGER NOT NULL CHECK(fetched_at > 0)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_block_proposals (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    encoded_block BLOB NOT NULL,
+    answered TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    proposed_at INTEGER NOT NULL CHECK(proposed_at > 0)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_block_signatures (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    committee_key BLOB NOT NULL CHECK(length(committee_key) = 32),
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    encoded BLOB NOT NULL,
+    PRIMARY KEY (pool_id, sequence, committee_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_carried_acceptances (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
@@ -641,6 +658,9 @@ pub enum SequencerStoreError {
     /// The copy of a pool's open orders is malformed, or does not end at
     /// the head the key holders named.
     InvalidCarry,
+    /// A key holder's signature on a block is invalid, not from one of the
+    /// pool's key holders, or not on the block waiting for them.
+    InvalidBlockSignature,
     /// A pool must open as twenty equal notes, one twentieth of its
     /// collateral each.
     CollateralNotInNotes,
@@ -877,6 +897,9 @@ impl std::fmt::Display for SequencerStoreError {
                 "the takeover is not confirmed by enough of the pool's key holders for one of its standbys",
             ),
             Self::PoolHandedOver => f.write_str("the pool moved to another sequencer key"),
+            Self::InvalidBlockSignature => f.write_str(
+                "the signature is not one of the pool's key holders' on the block waiting for them",
+            ),
             Self::InvalidCarry => f.write_str(
                 "the copy of the pool's open orders is malformed or does not end at the head the key holders named",
             ),
@@ -4006,11 +4029,31 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(built) = self.build_block(&transaction, pool_id, window_start, committed_at)? else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        let signed = SignedPoolBlockV1::sign(built.block.clone(), key)?;
+        apply_block(&transaction, &signed, &built)?;
+        transaction.commit()?;
+        Ok(Some(signed))
+    }
+
+    /// The next block for `pool_id` as this service would make it now, with
+    /// no change to the store: the orders it answers and the notes it gives
+    /// the accepted ones. `None` when no order waits.
+    pub(super) fn build_block(
+        &self,
+        transaction: &Transaction<'_>,
+        pool_id: PoolId,
+        window_start: u64,
+        committed_at: u64,
+    ) -> Result<Option<BuiltBlock>, SequencerStoreError> {
         // A frozen key accepts nothing new, and a pool that moved to another
         // key gets no more blocks here.
-        if faults::frozen_key(&transaction, &self.sequencer_key)?.is_some()
-            || faults::refuse_if_handed_over(&transaction, pool_id, &self.sequencer_key).is_err()
-            || carry::adopted_here(&transaction, pool_id)?
+        if faults::frozen_key(transaction, &self.sequencer_key)?.is_some()
+            || faults::refuse_if_handed_over(transaction, pool_id, &self.sequencer_key).is_err()
+            || carry::adopted_here(transaction, pool_id)?
         {
             return Ok(None);
         }
@@ -4027,14 +4070,14 @@ impl SqliteSequencerStore {
         {
             return Err(SequencerStoreError::WrongSequencer);
         }
-        require_collateral_gate(&transaction, &registration.record)?;
+        require_collateral_gate(transaction, &registration.record)?;
         let block_sequence = positive(block_seq)?;
         let previous_hash: [u8; 32] = head_hash
             .try_into()
             .map_err(|_| SequencerStoreError::Corrupt("bad head hash length"))?;
 
         let mut statement = transaction.prepare(
-            "SELECT q.queue_sequence, q.order_id, q.sats_amount, q.request_commitment, a.expires_at FROM sequencer_queue q LEFT JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.pool_id = ?1 AND q.status = 0 ORDER BY q.queue_sequence LIMIT 10000",
+            "SELECT q.queue_sequence, q.order_id, q.sats_amount, q.request_commitment, a.expires_at, a.received_at FROM sequencer_queue q LEFT JOIN sequencer_intent_auth a USING(pool_id, queue_sequence) WHERE q.pool_id = ?1 AND q.status = 0 ORDER BY q.queue_sequence LIMIT 10000",
         )?;
         let queued = statement
             .query_map(params![pool_id.as_slice()], |row| {
@@ -4043,17 +4086,19 @@ impl SqliteSequencerStore {
                 let sats: i64 = row.get(2)?;
                 let commitment: Vec<u8> = row.get(3)?;
                 let expires_at: Option<i64> = row.get(4)?;
-                Ok((seq, order, sats, commitment, expires_at))
+                let received_at: Option<i64> = row.get(5)?;
+                Ok((seq, order, sats, commitment, expires_at, received_at))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
         if queued.is_empty() {
-            transaction.commit()?;
             return Ok(None);
         }
 
         let mut requests = Vec::with_capacity(queued.len());
-        for (seq, order, sats, commitment, expires_at) in &queued {
+        let mut received = std::collections::HashMap::new();
+        for (seq, order, sats, commitment, expires_at, received_at) in &queued {
+            received.insert(positive(*seq)?, received_at.map_or(Ok(0), positive)?);
             let expires_at = expires_at.ok_or(SequencerStoreError::Corrupt(
                 "pending order lacks authenticated intent metadata",
             ))?;
@@ -4073,11 +4118,12 @@ impl SqliteSequencerStore {
         let block_time = committed_at.max(window_start);
         let mut tentative: std::collections::HashMap<u64, Vec<crate::note_refund::Note>> =
             std::collections::HashMap::new();
-        if let Some(pool) = notes::pool_notes(&transaction, pool_id)? {
-            let mut free = notes::free_notes(&transaction, &pool, &self.sequencer_key)?;
+        let mut refused: Vec<QueuedOrder> = Vec::new();
+        if let Some(pool) = notes::pool_notes(transaction, pool_id)? {
+            let mut free = notes::free_notes(transaction, &pool, &self.sequencer_key)?;
             // A note about five months old backs no new order: its six-month
             // door must never open under an open order.
-            renewal::keep_young_notes(&transaction, &mut free)?;
+            renewal::keep_young_notes(transaction, &mut free)?;
             requests.retain(|request| {
                 if request.expires_at < block_time {
                     return true;
@@ -4088,17 +4134,25 @@ impl SqliteSequencerStore {
                         tentative.insert(request.queue_sequence, chosen);
                         true
                     }
-                    None => false,
+                    None => {
+                        // It waits for notes to come free, but not past the
+                        // time a key holder allows: then it is refused in
+                        // the open, so every order is answered by a block.
+                        let since = received.get(&request.queue_sequence).copied().unwrap_or(0);
+                        if since > 0 && block_time >= since + REFUSE_WAITING_AFTER_SECONDS {
+                            refused.push(request.clone());
+                        }
+                        false
+                    }
                 }
             });
-            if requests.is_empty() {
-                transaction.commit()?;
+            if requests.is_empty() && refused.is_empty() {
                 return Ok(None);
             }
         }
 
         let (reservations, revision) = load_accepted_reservations(
-            &transaction,
+            transaction,
             pool_id,
             &registration,
             &previous_hash,
@@ -4116,7 +4170,15 @@ impl SqliteSequencerStore {
         };
         let outcome = process_pool_batch(&mut book, revision, conditions, block_time, &requests)
             .map_err(|_| SequencerStoreError::Corrupt("batch calculator rejected ledger state"))?;
-        let entries = outcome.block_entries();
+        let mut entries = outcome.block_entries();
+        entries.extend(refused.iter().map(|request| absl_protocol::pool_block::PoolBlockEntryV1 {
+            queue_sequence: request.queue_sequence,
+            order_id: request.order_id,
+            sats_amount: request.sats,
+            request_commitment: request.request_commitment,
+            decision: absl_protocol::pool_block::PoolBlockDecision::RejectedCapacity,
+        }));
+        entries.sort_by_key(|entry| entry.queue_sequence);
         let active_after = outcome.active_exposure_after_sats;
         let net_base = registration.record.net_base_sats();
         let available_after = registration
@@ -4140,37 +4202,26 @@ impl SqliteSequencerStore {
             unencumbered_after_sats: unencumbered_after,
             entries,
         };
-        if let Some(previous) = load_block(&transaction, pool_id, block_sequence - 1)? {
+        if let Some(previous) = load_block(transaction, pool_id, block_sequence - 1)? {
             block.verify_successor_of(&previous.block)?;
         } else if block_sequence != 1 {
             return Err(SequencerStoreError::Corrupt("missing preceding pool block"));
         }
-        let signed = SignedPoolBlockV1::sign(block, key)?;
-        let encoded = signed.encode()?;
-        let hash = signed.block.block_hash()?;
-        transaction.execute(
-            "INSERT INTO sequencer_blocks(pool_id, sequence, block_hash, encoded_block) VALUES(?1, ?2, ?3, ?4)",
-            params![pool_id.as_slice(), to_i64(block_sequence)?, hash.as_slice(), encoded],
-        )?;
-        for request in &requests {
-            transaction.execute(
-                "UPDATE sequencer_queue SET status = 1, block_sequence = ?3 WHERE pool_id = ?1 AND status = 0 AND queue_sequence = ?2",
-                params![pool_id.as_slice(), to_i64(request.queue_sequence)?, to_i64(block_sequence)?],
-            )?;
-        }
+        let mut answered: Vec<u64> = requests.iter().map(|request| request.queue_sequence).collect();
+        answered.extend(refused.iter().map(|request| request.queue_sequence));
+        let mut notes_for = Vec::new();
         for (request, decision) in &outcome.requests {
             if matches!(decision, absl_engine::batch::RequestOutcome::Accepted(_))
                 && let Some(chosen) = tentative.get(&request.queue_sequence)
             {
-                notes::assign_order_notes(&transaction, pool_id, request.order_id, chosen)?;
+                notes_for.push((request.order_id, chosen.clone()));
             }
         }
-        transaction.execute(
-            "UPDATE sequencer_pools SET next_block_sequence = ?2, head_hash = ?3 WHERE pool_id = ?1",
-            params![pool_id.as_slice(), to_i64(block_sequence.checked_add(1).ok_or(SequencerStoreError::IntegerRange)?)?, hash.as_slice()],
-        )?;
-        transaction.commit()?;
-        Ok(Some(signed))
+        Ok(Some(BuiltBlock {
+            block,
+            answered,
+            notes: notes_for,
+        }))
     }
 
     /// Append a provider FIAT_PAID report or payer-signed appeal to the durable
@@ -6055,6 +6106,52 @@ fn require_collateral_gate(
     Ok(())
 }
 
+
+/// How long an order the free notes cannot cover waits for notes before a
+/// block refuses it. Shorter than the key holders' limit, so the refusal is
+/// in a block before they would refuse to sign.
+const REFUSE_WAITING_AFTER_SECONDS: u64 =
+    absl_protocol::block_signature::MAX_ORDER_WAIT_SECONDS - 30;
+
+/// A block made but not yet stored.
+#[derive(Clone, Debug)]
+pub(super) struct BuiltBlock {
+    pub block: PoolBlockV1,
+    /// Queue sequences the block answers.
+    pub answered: Vec<u64>,
+    /// Notes for each accepted order of a pool held as notes.
+    pub notes: Vec<([u8; 32], Vec<crate::note_refund::Note>)>,
+}
+
+/// Store a signed block and what it decides.
+pub(super) fn apply_block(
+    transaction: &Transaction<'_>,
+    signed: &SignedPoolBlockV1,
+    built: &BuiltBlock,
+) -> Result<(), SequencerStoreError> {
+    let pool_id = signed.block.pool_id;
+    let block_sequence = signed.block.sequence;
+    let encoded = signed.encode()?;
+    let hash = signed.block.block_hash()?;
+    transaction.execute(
+        "INSERT INTO sequencer_blocks(pool_id, sequence, block_hash, encoded_block) VALUES(?1, ?2, ?3, ?4)",
+        params![pool_id.as_slice(), to_i64(block_sequence)?, hash.as_slice(), encoded],
+    )?;
+    for queue_sequence in &built.answered {
+        transaction.execute(
+            "UPDATE sequencer_queue SET status = 1, block_sequence = ?3 WHERE pool_id = ?1 AND status = 0 AND queue_sequence = ?2",
+            params![pool_id.as_slice(), to_i64(*queue_sequence)?, to_i64(block_sequence)?],
+        )?;
+    }
+    for (order_id, chosen) in &built.notes {
+        notes::assign_order_notes(transaction, pool_id, *order_id, chosen)?;
+    }
+    transaction.execute(
+        "UPDATE sequencer_pools SET next_block_sequence = ?2, head_hash = ?3 WHERE pool_id = ?1",
+        params![pool_id.as_slice(), to_i64(block_sequence.checked_add(1).ok_or(SequencerStoreError::IntegerRange)?)?, hash.as_slice()],
+    )?;
+    Ok(())
+}
 fn load_accepted_reservations(
     transaction: &Transaction<'_>,
     pool_id: PoolId,
@@ -6540,6 +6637,9 @@ mod takeover;
 
 mod carry;
 pub use carry::CarrySnapshot;
+
+mod cosign;
+pub use cosign::{BlockProposal, WaitingOrder};
 pub use takeover::TakeoverRecord;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};

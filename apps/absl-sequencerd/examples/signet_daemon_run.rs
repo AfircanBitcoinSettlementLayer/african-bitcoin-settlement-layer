@@ -49,8 +49,7 @@
 //! - `ABSL_LIVE_STAGE`        default `1`; `2` or `3` runs that stage
 
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     str::FromStr,
@@ -440,9 +439,76 @@ impl Drop for Daemon {
     }
 }
 
+/// Key holders' `abslctl sign-blocks`, running for one service.
+struct Signers {
+    children: Vec<Child>,
+    logs: Vec<PathBuf>,
+}
+
+impl Signers {
+    /// Start one signer per key file against `service`. The first listens
+    /// on `listen` for orders payers send it.
+    fn start(
+        abslctl: &Path,
+        passphrase: &Path,
+        key_files: &[PathBuf],
+        entry: &Path,
+        service: &str,
+        listen: &str,
+        log_prefix: &Path,
+    ) -> Step<Self> {
+        let mut children = Vec::new();
+        let mut logs = Vec::new();
+        for (index, key_file) in key_files.iter().enumerate() {
+            let log = PathBuf::from(format!("{}-signer-{}.log", log_prefix.display(), index + 1));
+            let state = PathBuf::from(format!("{}-signer-{}.json", log_prefix.display(), index + 1));
+            let output = std::fs::File::create(&log).map_err(fail("signer log"))?;
+            let errors = output.try_clone().map_err(fail("signer log"))?;
+            let mut command = Command::new(abslctl);
+            command
+                .args(["sign-blocks", "--every", "3", "--pool-file"])
+                .arg(entry)
+                .args(["--daemon", service, "--state"])
+                .arg(&state)
+                .env("ABSL_KEY_PASSPHRASE_FILE", passphrase)
+                .env("ABSL_COMMITTEE_KEY_FILE", key_file);
+            if index == 0 {
+                command.args(["--listen", listen]);
+            }
+            children.push(
+                command
+                    .stdin(Stdio::null())
+                    .stdout(output)
+                    .stderr(errors)
+                    .spawn()
+                    .map_err(|error| format!("could not start {}: {error}", abslctl.display()))?,
+            );
+            logs.push(log);
+        }
+        Ok(Self { children, logs })
+    }
+
+    fn any_log_has(&self, needle: &str) -> bool {
+        self.logs.iter().any(|log| {
+            std::fs::read_to_string(log).is_ok_and(|text| text.contains(needle))
+        })
+    }
+}
+
+impl Drop for Signers {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A plain HTTP client for the daemon's routes.
 struct Api {
     address: SocketAddr,
+    /// The certificate to trust when the service is reached over TLS.
+    tls_ca: Option<PathBuf>,
 }
 
 impl Api {
@@ -490,26 +556,25 @@ impl Api {
         headers: &[(&str, String)],
         body: &str,
     ) -> Step<(u16, Value)> {
-        let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
-            .map_err(fail("connect to daemon"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .map_err(fail("daemon socket"))?;
         let extra: String = headers
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        write!(
-            stream,
+        let sent = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.address,
             body.len()
-        )
-        .map_err(fail("send to daemon"))?;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .map_err(fail("read from daemon"))?;
+        );
+        let service = match self.tls_ca {
+            Some(_) => format!("https://{}", self.address),
+            None => self.address.to_string(),
+        };
+        let response = absl_adapters::transport::exchange_trusting(
+            &service,
+            sent.as_bytes(),
+            Duration::from_secs(20),
+            self.tls_ca.as_deref(),
+        )?;
         let text = String::from_utf8_lossy(&response);
         let status = text
             .split_whitespace()
@@ -630,6 +695,7 @@ fn run() -> Step<()> {
     let bind = setting("ABSL_LIVE_DAEMON_BIND", "127.0.0.1:18090".to_owned());
     let api = Api {
         address: SocketAddr::from_str(&bind).map_err(fail("daemon address"))?,
+        tls_ca: None,
     };
     if api.get("/healthz").is_ok() {
         return Err(format!("something is already listening on {bind}"));
@@ -802,6 +868,20 @@ fn run() -> Step<()> {
     // Every key the run hands to a program is in a file locked with a
     // passphrase: the daemon's and each key holder's operator key.
     let passphrase_file = work_dir.join(format!("absl-daemon-run-{started}-passphrase"));
+    // The standby answers only over TLS, with a certificate made for this
+    // run; everyone who talks to it trusts that one certificate.
+    let tls_cert_file = work_dir.join(format!("absl-daemon-run-{started}-tls-cert.pem"));
+    let tls_key_file = work_dir.join(format!("absl-daemon-run-{started}-tls-key.pem"));
+    {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ])
+        .map_err(fail("TLS certificate"))?;
+        std::fs::write(&tls_cert_file, certified.cert.pem()).map_err(fail("TLS certificate"))?;
+        std::fs::write(&tls_key_file, certified.key_pair.serialize_pem())
+            .map_err(fail("TLS key"))?;
+    }
     std::fs::write(&passphrase_file, "absl signet run passphrase\n")
         .map_err(fail("passphrase file"))?;
     let lock_key = |name: &str, secret: &SecretKey| -> Step<PathBuf> {
@@ -829,7 +909,8 @@ fn run() -> Step<()> {
         let mut command = Command::new(&abslctl_binary);
         command
             .args(args)
-            .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file);
+            .env("ABSL_KEY_PASSPHRASE_FILE", &passphrase_file)
+            .env("ABSL_TLS_CA_FILE", &tls_cert_file);
         for (name, path) in keys {
             command.env(name, path);
         }
@@ -874,6 +955,7 @@ fn run() -> Step<()> {
                 "ABSL_COLLATERAL_RECHECK_SECS",
                 DAEMON_TICK_SECONDS.to_string(),
             ),
+            ("ABSL_TLS_CA_FILE", tls_cert_file.display().to_string()),
         ]
     };
     std::fs::write(&pools_file, json!({"pools": []}).to_string()).map_err(fail("pools file"))?;
@@ -1153,6 +1235,25 @@ fn run() -> Step<()> {
     )?;
 
     // ------------------------------------------------------------------
+    // The key holders sign the pool's blocks (ABSL-BLOCKSIG): a block counts
+    // only with as many of their signatures as the collateral needs.
+    let signer_keys: Vec<PathBuf> = committee[..threshold]
+        .iter()
+        .map(|label| lock_key(label, &keys.secret(label)))
+        .collect::<Step<_>>()?;
+    let signer_listen = {
+        let (host, port) = bind.rsplit_once(':').ok_or("bad bind address")?;
+        format!("{host}:{}", port.parse::<u16>().map_err(fail("port"))? + 10)
+    };
+    let _signers = Signers::start(
+        &abslctl_binary,
+        &passphrase_file,
+        &signer_keys,
+        &entry_file,
+        &bind,
+        &signer_listen,
+        &work_dir.join(format!("absl-daemon-run-{started}")),
+    )?;
     step(
         5,
         "The daemon picks the new pool up on its next timer run and watches it",
@@ -1232,7 +1333,15 @@ fn run() -> Step<()> {
             daemon.log_tail()
         )
     })?;
-    check(true, "the daemon committed a block that accepts the order")?;
+    let (_, block_signed) = api.get(&format!("{pool_path}/blocks/1/signatures"))?;
+    let block_signers = block_signed["signatures_hex"].as_array().map_or(0, Vec::len);
+    check(
+        block_signers >= threshold && _signers.any_log_has("the block is stored"),
+        &format!(
+            "the daemon proposed a block that accepts the order; it counted once {} key holders signed it",
+            count(threshold)
+        ),
+    )?;
     // The first key holder checks the record, countersigns the sequencer's
     // signed head and keeps it.
     let witness = |operator: &str, state: &Path| -> Step<std::process::Output> {
@@ -2390,12 +2499,19 @@ fn run() -> Step<()> {
         &keys.secret("payer"),
     )
     .map_err(fail("second order intent"))?;
-    api.post(
-        "/v1/intents",
+    // The payer's wallet sends this order to a key holder instead of the
+    // service, as it would when no block answered it: the key holder hands
+    // it on and signs no block that leaves it out.
+    let key_holder_api = Api {
+        address: SocketAddr::from_str(&signer_listen).map_err(fail("signer address"))?,
+        tls_ca: None,
+    };
+    key_holder_api.post(
+        "/v1/waiting",
         &json!({"record_hex": hex(&second_intent.encode().map_err(fail("encode intent"))?)}),
         202,
     )?;
-    println!("        queued; waiting for the daemon's one-minute block...");
+    println!("        sent to a key holder; waiting for the daemon's one-minute block...");
     api.wait_for(
         &format!("{short_path}/orders/{}/block", hex(&second_order)),
         90,
@@ -2407,6 +2523,10 @@ fn run() -> Step<()> {
             daemon.log_tail()
         )
     })?;
+    check(
+        _signers.any_log_has(&format!("handed order {} to the service", &hex(&second_order)[..12])),
+        "the payer sent the order to a key holder, not the service: the key holder handed it on and a block answered it",
+    )?;
     check(
         true,
         "the provider was not asked to top up: the short pool accepted a new order",
@@ -2836,6 +2956,10 @@ fn run() -> Step<()> {
         ));
     }
     check(
+        String::from_utf8_lossy(&checked.stdout).contains("each signed by at least"),
+        "the checker verifies the key holders' signatures on every block",
+    )?;
+    check(
         true,
         "the checker replayed the whole record and it holds: blocks, events, votes, decision, refund",
     )?;
@@ -3155,6 +3279,7 @@ fn run() -> Step<()> {
     };
     let api2 = Api {
         address: SocketAddr::from_str(&new_bind).map_err(fail("new daemon address"))?,
+        tls_ca: None,
     };
     if api2.get("/healthz").is_ok() {
         return Err(format!("something is already listening on {new_bind}"));
@@ -3316,7 +3441,8 @@ fn run() -> Step<()> {
     let mut live_entry = pool_entry.clone();
     live_entry["pool_id"] = json!(live_hex);
     live_entry["outpoints"] = json!(live_outpoints);
-    live_entry["standbys"] = json!([{"sequencer_key": hex(&standby_key), "service": standby_bind}]);
+    live_entry["standbys"] =
+        json!([{"sequencer_key": hex(&standby_key), "service": format!("https://{standby_bind}")}]);
     let live_entry_file = work_dir.join(format!("absl-daemon-run-{started}-pool-handover.json"));
     std::fs::write(&live_entry_file, live_entry.to_string()).map_err(fail("entry file"))?;
     let taken = Command::new(&abslctl_binary)
@@ -3386,6 +3512,20 @@ fn run() -> Step<()> {
         new_service["frozen"].is_null() && new_service["sequencer_key"] == hex(&new_sequencer_key),
         "the new service's key is not frozen",
     )?;
+    // The key holders sign the new service's blocks from now on.
+    let _signers2 = Signers::start(
+        &abslctl_binary,
+        &passphrase_file,
+        &signer_keys,
+        &live_entry_file,
+        &new_bind,
+        &{
+            let mut address = key_holder_api.address;
+            address.set_port(address.port() + 1);
+            address.to_string()
+        },
+        &work_dir.join(format!("absl-daemon-run-{started}-new")),
+    )?;
 
     // ------------------------------------------------------------------
     step(
@@ -3401,6 +3541,7 @@ fn run() -> Step<()> {
     )?;
     let api3 = Api {
         address: SocketAddr::from_str(&standby_bind).map_err(fail("standby address"))?,
+        tls_ca: Some(tls_cert_file.clone()),
     };
     if api3.get("/healthz").is_ok() {
         return Err(format!("something is already listening on {standby_bind}"));
@@ -3426,11 +3567,22 @@ fn run() -> Step<()> {
             _ => (name, value),
         })
         .collect();
+    standby_settings.push(("ABSL_TLS_CERT_FILE", tls_cert_file.display().to_string()));
+    standby_settings.push(("ABSL_TLS_KEY_FILE", tls_key_file.display().to_string()));
     standby_settings.push(("ABSL_STANDBY_FILE", standby_file.display().to_string()));
     standby_settings.push(("ABSL_STANDBY_POLL_SECS", "5".to_owned()));
     standby_settings.push(("ABSL_TAKEOVER_SILENCE_SECS", SILENCE_SECONDS.to_string()));
     let daemon3 = Daemon::start(&daemon_binary, &standby_log, &standby_settings, &api3)?;
     println!("        standby log: {}", standby_log.display());
+    // The standby answers only over TLS: in the clear it gives no answer.
+    let in_the_clear = Api {
+        address: api3.address,
+        tls_ca: None,
+    };
+    check(
+        !matches!(in_the_clear.get("/healthz"), Ok((200, _))) && matches!(api3.get("/healthz"), Ok((200, _))),
+        "the standby answers only over TLS, with its own certificate: the new service, the key holders and the checker reach it at https://",
+    )?;
     for label in std::iter::once("provider").chain(operators.iter().map(String::as_str)) {
         let record = SignedProviderAdmissionV1::sign(
             ProviderAdmissionV1 {
@@ -3748,19 +3900,37 @@ fn run() -> Step<()> {
             notes_text(held_notes.len())
         ),
     )?;
-    // The new service signs a head for the order's events; the key holders
-    // and the standby then see the same last head.
-    std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 5));
-    let refreshed: Vec<String> = committee[..threshold]
-        .iter()
-        .map(|label| keyholder_watch(label))
-        .collect::<Step<_>>()?;
+    // The key holders and the standby must see the same last head before
+    // the service stops. Wait until the service's head stays put for a
+    // timer run, let the standby copy it, refresh the key holders' watches,
+    // and stop at once if the head is still the same; otherwise again.
+    let head_now = || -> Step<String> {
+        let (_, head) = api2.get(&format!("/v1/pools/{live_hex}/head/signed"))?;
+        Ok(head["head_hash"].as_str().unwrap_or_default().to_owned())
+    };
+    let mut settled = false;
+    let mut refreshed: Vec<String> = Vec::new();
+    for _ in 0..6 {
+        let before = head_now()?;
+        std::thread::sleep(Duration::from_secs(DAEMON_TICK_SECONDS + 3));
+        if head_now()? != before {
+            continue;
+        }
+        // The standby copies every five seconds.
+        std::thread::sleep(Duration::from_secs(7));
+        refreshed = committee[..threshold]
+            .iter()
+            .map(|label| keyholder_watch(label))
+            .collect::<Step<_>>()?;
+        if head_now()? == before {
+            settled = true;
+            break;
+        }
+    }
     check(
-        refreshed.iter().all(|line| line.contains(" OK ")),
-        "the key holders' watches see the new head",
+        settled && refreshed.iter().all(|line| line.contains(" OK ")),
+        "the key holders' watches and the standby see the same last head",
     )?;
-    // Let the standby copy the pool once more, then stop the new service.
-    std::thread::sleep(Duration::from_secs(12));
     let silent_from = unix_now();
     drop(daemon2);
     let dead = watch(&new_bind)?;
@@ -3917,7 +4087,8 @@ fn run() -> Step<()> {
     let carried_check = Command::new(&abslctl_binary)
         .args(["check-pool", "--pool", &live_hex, "--sequencer-key"])
         .arg(hex(&new_sequencer_key))
-        .args(["--daemon", &standby_bind])
+        .args(["--daemon", &format!("https://{standby_bind}")])
+        .env("ABSL_TLS_CA_FILE", &tls_cert_file)
         .output()
         .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
     let carried_report = String::from_utf8_lossy(&carried_check.stdout).into_owned();

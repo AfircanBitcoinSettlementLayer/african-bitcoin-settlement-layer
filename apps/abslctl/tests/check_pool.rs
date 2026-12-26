@@ -211,7 +211,12 @@ fn a_hidden_newest_event_is_not_detected_and_the_report_says_so() {
     });
     let report = record.check().unwrap();
     assert_eq!(report.events, 2);
-    assert!(report.not_checked[0].contains("hide the newest entries"));
+    assert!(
+        report
+            .not_checked
+            .iter()
+            .any(|line| line.contains("hide the newest entries"))
+    );
 }
 
 #[test]

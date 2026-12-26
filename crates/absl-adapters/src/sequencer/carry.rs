@@ -35,6 +35,7 @@ const POOL_TABLES: &[&str] = &[
     "sequencer_queue",
     "sequencer_intent_auth",
     "sequencer_blocks",
+    "sequencer_block_signatures",
     "sequencer_order_events",
     "sequencer_ledger_heads",
     "sequencer_head_countersignatures",

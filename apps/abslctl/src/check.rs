@@ -24,6 +24,7 @@ use absl_engine::{
 use absl_protocol::{
     committee_seat::{SeatHolderClass, SignedCommitteeSeatV1},
     sequencer_takeover::SignedSequencerTakeoverV1,
+    block_signature::SignedBlockSignatureV1,
     judge_vote::{
         JudgeDecisionV1, JudgeOutcome, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
     },
@@ -323,6 +324,11 @@ pub fn check_pool_against(
     let head_sequence = head.get("sequence").and_then(Value::as_u64).unwrap_or(0);
     let mut blocks: Vec<SignedPoolBlockV1> = Vec::new();
     let mut accepted: BTreeMap<[u8; 32], Accepted> = BTreeMap::new();
+    // Each block of a pool with key holders counts only with as many of
+    // their signatures as the collateral needs (ABSL-BLOCKSIGN/1).
+    let block_threshold = stage.map(|stage| stage.rules().threshold);
+    let mut cosigned = 0_u64;
+    let mut not_shown = 0_u64;
     for sequence in 1..=head_sequence {
         let block = SignedPoolBlockV1::decode(&unhex(text(
             &fetch(source, &format!("{pool}/blocks/{sequence}"))?,
@@ -348,6 +354,47 @@ pub fn check_pool_against(
         }
         body.validate()
             .map_err(|_| format!("block {sequence} breaks the format rules"))?;
+        if let Some(threshold) = block_threshold {
+            let (code, signed) = source.get(&format!("{pool}/blocks/{sequence}/signatures"))?;
+            if code == 200 {
+                let hash = body
+                    .block_hash()
+                    .map_err(|_| format!("block {sequence} cannot be hashed"))?;
+                let mut by = BTreeSet::new();
+                for text in signed
+                    .get("signatures_hex")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("block {sequence}: the signatures answer is malformed"))?
+                {
+                    let signature = SignedBlockSignatureV1::decode(&unhex(
+                        text.as_str()
+                            .ok_or_else(|| format!("block {sequence}: a signature is not text"))?,
+                    )?)
+                    .map_err(|_| format!("block {sequence}: a key holder's signature is invalid"))?;
+                    let record = &signature.record;
+                    if record.pool_id != pool_id
+                        || record.chain_genesis_hash != registered.chain_genesis_hash
+                        || record.block_sequence != sequence
+                        || record.block_hash != hash
+                        || !committee_keys.contains(&record.committee_key)
+                    {
+                        return Err(format!(
+                            "block {sequence}: a signature is not one of this pool's key holders' on this block"
+                        ));
+                    }
+                    by.insert(record.committee_key);
+                }
+                if by.len() < threshold {
+                    return Err(format!(
+                        "block {sequence} is signed by {} key holders; the pool's collateral needs {threshold}",
+                        by.len()
+                    ));
+                }
+                cosigned += 1;
+            } else {
+                not_shown += 1;
+            }
+        }
         if body.net_base_sats != net_base
             || body.aggregate_cap_sats != registered.aggregate_cap_sats
         {
@@ -392,6 +439,18 @@ pub fn check_pool_against(
             ));
         }
         blocks.push(block);
+    }
+    if let Some(threshold) = block_threshold {
+        if cosigned > 0 {
+            report.checked.push(format!(
+                "blocks: {cosigned} each signed by at least {threshold} of the pool's key holders"
+            ));
+        }
+        if not_shown > 0 {
+            report.not_checked.push(format!(
+                "that {not_shown} block(s) were signed by the pool's key holders: the service shows no key holders' signatures for them (a record from before blocks were signed together)"
+            ));
+        }
     }
     if let Some(last) = blocks.last() {
         let stated = fixed32(text(&head, "block_hash")?)?;

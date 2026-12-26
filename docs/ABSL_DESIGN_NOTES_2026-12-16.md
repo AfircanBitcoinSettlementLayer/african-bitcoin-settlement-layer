@@ -51,6 +51,8 @@ There is no preimage for mobile money. The collateral makes sure a refund can be
 
 **Open orders carried over, decided and built 2026-12-24.** The standby copies only what finishes an order safely: the notes it holds, the refunds signed in advance, the appeal and judging state, the payer's wallet key and the fact that the payer accepted the offer. It gets no invoice, Terms or offer, and nothing that identifies the payer. At the takeover it adopts the old pool to finish those orders only, under its own key, after checking that its copy ends at the head the key holders confirmed. The free notes go to its new pool as before.
 
+**Key holders sign each block, decided and built 2026-12-26.** The pool's key holders, not separate operators, sign blocks with the sequencer: a block counts only with as many of their signatures as the collateral needs. Each refuses a block that leaves out an order it saw waiting for more than two minutes, whether in the service's waiting list or sent to it by the payer's wallet. If too many key holders are offline, new orders wait; refunds signed in advance and exits do not.
+
 Not solved: a network split in which the key holders also cannot reach a running service can still leave it taking orders until it learns of the takeover.
 
 ## 2b. A sequencer caught cheating

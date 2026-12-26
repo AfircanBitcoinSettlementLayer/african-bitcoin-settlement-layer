@@ -237,6 +237,14 @@ they are after the renewal, and the frozen service is told with `abslctl
 hand-over` and does nothing more for the pool (HTTP 410). In step 22 the
 provider leaves through the new service.
 
+## Key holders sign each block (26 December 2026)
+
+From step 5 the key holders run `abslctl sign-blocks`, as many as the collateral needs. The daemon proposes each block and it is stored only once they have signed it; step 6 checks the signatures on the first block. In step 15 the payer's wallet sends the second order to a key holder instead of the service: the key holder hands it on, and the block that answers it is signed as before. In step 19 `abslctl check-pool` verifies the key holders' signatures on every block. From step 21 they sign the new service's blocks.
+
+## The standby over TLS (26 December 2026)
+
+The run makes a certificate for itself and the standby answers only over TLS with it. The new service learns of the takeover from the standby, the key holders' watches ask it, and `abslctl check-pool` replays the carried pool from it, all at `https://`, trusting that one certificate. In the clear the standby gives no answer.
+
 ## A silent sequencer and its standby (23 December 2026)
 
 Step 22. The new service named a third service as the pool's standby. The standby starts with its own key and database and copies the pool. Each key holder's `abslctl keyholder-watch` sees the new service running. The run stops the new service; the watchdog raises the alarm. An order is open at the new service when it stops: accepted, its refund signed in advance, the offer accepted and the fiat reported paid. Too soon, a key holder confirms nothing. After a minute of silence (ten minutes for real) the standby asks; one key holder short of the threshold is not enough, and with the last one the standby checks the notes on both nodes and carries the pool on. The standby checks its copy of the open order against the head the key holders named, finishes the order under its own key and watches its notes on both nodes. The payer appeals at the standby within the 30 minutes; a new order for the old pool is refused; `abslctl check-pool` replays the old pool at the standby and switches keys where the key holders confirmed. The stopped service starts again, learns of the takeover from its standby and does nothing more for the pool. In step 23 the provider leaves through the standby with the free notes; the open order's notes stay with the order.

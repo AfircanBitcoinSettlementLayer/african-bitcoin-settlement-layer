@@ -45,6 +45,7 @@ pub enum ProtocolError {
     InvalidSequencerFault,
     InvalidHandover,
     InvalidTakeover,
+    InvalidBlockSignature,
 }
 
 impl fmt::Display for ProtocolError {
@@ -101,6 +102,9 @@ impl fmt::Display for ProtocolError {
             Self::InvalidJudgeVote => "judge vote is malformed or not signed by its judge key",
             Self::InvalidSequencerFault => {
                 "the two heads are not a proof that one sequencer key signed two records"
+            }
+            Self::InvalidBlockSignature => {
+                "the key holder's signature on the pool block is malformed or invalid"
             }
             Self::InvalidTakeover => {
                 "the takeover is not confirmed by enough of the pool's key holders for one of its standbys"

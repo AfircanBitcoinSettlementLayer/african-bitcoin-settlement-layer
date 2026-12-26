@@ -18,8 +18,6 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -138,26 +136,13 @@ fn http_with(
     body: &str,
     headers: &str,
 ) -> Result<(u16, Value), String> {
-    let address = service
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-        .ok_or_else(|| format!("`{service}` is not a host:port address"))?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .map_err(|error| error.to_string())?;
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {service}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+    let (host, _) = absl_adapters::transport::service_address(service);
+    let sent = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
         body.len()
-    )
-    .map_err(|error| error.to_string())?;
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .map_err(|error| error.to_string())?;
+    );
+    let response =
+        absl_adapters::transport::exchange(service, sent.as_bytes(), Duration::from_secs(20))?;
     let text = String::from_utf8_lossy(&response);
     let status = text
         .split_whitespace()

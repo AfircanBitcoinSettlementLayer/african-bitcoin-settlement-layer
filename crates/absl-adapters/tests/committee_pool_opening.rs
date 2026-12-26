@@ -5639,3 +5639,96 @@ fn a_standby_finishes_the_orders_open_at_a_silent_service_with_its_own_key() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&path2);
 }
+
+#[test]
+fn a_block_counts_only_once_enough_key_holders_sign_it() {
+    use absl_protocol::block_signature::{
+        BlockSignatureV1, PROPOSAL_RETRY_SECONDS, SignedBlockSignatureV1,
+    };
+    let (fixture, pool_id) = stage_one("cosign");
+    assert!(fixture.store.blocks_need_key_holders(pool_id).unwrap());
+    let intent = fixture.intent(pool_id, PAYER, 61, 2_000);
+    fixture.store.submit_intent(&intent, 2_010).unwrap();
+    // Nothing waits: no proposal.
+    let other = fixture.intent(pool_id, PAYER, 62, 2_090);
+    let proposal = fixture
+        .store
+        .propose_block(pool_id, 2_020, 2_020, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.needed, 2);
+    assert_eq!(proposal.block.block.entries.len(), 1);
+    let hash = proposal.block.block.block_hash().unwrap();
+    let sign = |committee: u8, block_hash: [u8; 32]| {
+        SignedBlockSignatureV1::sign(
+            BlockSignatureV1 {
+                chain_genesis_hash: CHAIN,
+                pool_id,
+                block_sequence: proposal.block.block.sequence,
+                block_hash,
+                committee_key: key(committee),
+                signed_at: 2_030,
+            },
+            &secret(committee),
+        )
+        .unwrap()
+    };
+    // The same proposal comes back while it is young.
+    let again = fixture
+        .store
+        .propose_block(pool_id, 2_040, 2_040, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.block.block.block_hash().unwrap(), hash);
+    // No block is stored before the key holders sign.
+    assert!(fixture.store.block(pool_id, 1).unwrap().is_none());
+    // A key that holds no seat, or a signature on another block, is refused.
+    assert!(matches!(
+        fixture.store.add_block_signature(&sign(40, hash)),
+        Err(SequencerStoreError::InvalidBlockSignature)
+    ));
+    assert!(matches!(
+        fixture.store.add_block_signature(&sign(1, [7; 32])),
+        Err(SequencerStoreError::InvalidBlockSignature)
+    ));
+    // One key holder is not enough at stage one; the second stores it.
+    assert!(fixture.store.add_block_signature(&sign(1, hash)).unwrap().is_none());
+    let stored = fixture
+        .store
+        .add_block_signature(&sign(2, hash))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.block.block_hash().unwrap(), hash);
+    assert!(fixture.store.block(pool_id, 1).unwrap().is_some());
+    assert_eq!(fixture.store.block_signatures(pool_id, 1).unwrap().len(), 2);
+    assert!(fixture.store.block_proposal(pool_id).unwrap().is_none());
+    assert!(fixture.store.waiting_orders(pool_id).unwrap().is_empty());
+
+    // A proposal nobody completes is made again with the orders waiting then.
+    fixture.store.submit_intent(&other, 2_100).unwrap();
+    let first = fixture
+        .store
+        .propose_block(pool_id, 2_110, 2_110, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.block.block.sequence, 2);
+    let later = fixture.intent(pool_id, PAYER, 63, 2_120);
+    fixture.store.submit_intent(&later, 2_125).unwrap();
+    assert_eq!(fixture.store.waiting_orders(pool_id).unwrap().len(), 2);
+    let retried = fixture
+        .store
+        .propose_block(
+            pool_id,
+            2_110 + PROPOSAL_RETRY_SECONDS,
+            2_110 + PROPOSAL_RETRY_SECONDS,
+            &secret(SEQUENCER),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried.block.block.sequence, 2);
+    assert_eq!(retried.block.block.entries.len(), 2);
+    assert_ne!(
+        retried.block.block.block_hash().unwrap(),
+        first.block.block.block_hash().unwrap()
+    );
+}

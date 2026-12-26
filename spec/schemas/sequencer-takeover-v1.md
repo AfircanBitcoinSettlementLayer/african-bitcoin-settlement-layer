@@ -58,6 +58,5 @@ The silent service, answering again, asks each of the pool's standbys for a take
 ## What this does not do
 
 - A network split in which the key holders also cannot reach a running service can let a takeover happen while that service still takes orders; it stops when it learns of the takeover.
-- It does not stop a running sequencer from delaying orders. Several operators signing each block together would.
 
 No coin moves: the sequencer key is not in the collateral's script.

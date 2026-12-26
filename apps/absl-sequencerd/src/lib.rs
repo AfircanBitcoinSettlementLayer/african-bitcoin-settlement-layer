@@ -65,7 +65,9 @@ pub const RELAY_ACCESS_HEADER: &str = "x-absl-relay-access";
 /// Route of the operator command that verifies and registers a pool.
 pub const OPERATOR_REGISTER_POOL_ROUTE: &str = "/v1/operator/pools";
 
+mod cosign;
 mod standby;
+mod tls;
 
 /// What the operator routes need beyond the ledger: the two-node verifier,
 /// the list of pools the collateral monitor picks up on its next run, and
@@ -343,13 +345,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = env::var("ABSL_SEQUENCER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8090".into())
         .parse()?;
-    if !bind.ip().is_loopback() && env::var("ABSL_SEQUENCER_ALLOW_REMOTE").as_deref() != Ok("1") {
-        return Err("remote bind requires ABSL_SEQUENCER_ALLOW_REMOTE=1; configure authentication and TLS before exposing this prototype".into());
+    let acceptor = tls::acceptor_from_env()?;
+    if !bind.ip().is_loopback() {
+        if env::var("ABSL_SEQUENCER_ALLOW_REMOTE").as_deref() != Ok("1") {
+            return Err("remote bind requires ABSL_SEQUENCER_ALLOW_REMOTE=1".into());
+        }
+        if acceptor.is_none() {
+            return Err("a service that listens beyond this machine must use TLS: set ABSL_TLS_CERT_FILE and ABSL_TLS_KEY_FILE".into());
+        }
     }
-    let app = router(state);
+    let limit = tls::RateLimit::from_env()?;
+    let app = router(state)
+        .layer(axum::middleware::from_fn_with_state(limit, tls::limit))
+        .layer(axum::extract::DefaultBodyLimit::max(tls::MAX_BODY_BYTES));
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    eprintln!("absl-sequencerd listening on {bind}; prototype only, not for real funds");
+    eprintln!(
+        "absl-sequencerd listening on {}{bind}; prototype only, not for real funds",
+        if acceptor.is_some() { "https://" } else { "" }
+    );
     let worker_store = store.clone();
     tokio::spawn(async move {
         batch_worker(worker_store, worker_key).await;
@@ -369,11 +383,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await;
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    match acceptor {
+        Some(acceptor) => tls::serve_tls(listener, acceptor, app).await?,
+        None => {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1541,6 +1563,16 @@ pub fn router(state: AppState) -> Router {
             post(submit_head_countersignature),
         )
         .route("/v1/pools/{pool_id}/blocks/{sequence}", get(get_block))
+        .route(
+            "/v1/pools/{pool_id}/blocks/{sequence}/signatures",
+            get(cosign::block_signatures),
+        )
+        .route("/v1/pools/{pool_id}/proposal", get(cosign::pool_proposal))
+        .route(
+            "/v1/pools/{pool_id}/proposal/signatures",
+            post(cosign::add_proposal_signature),
+        )
+        .route("/v1/pools/{pool_id}/waiting", get(cosign::waiting_orders))
         .route(
             "/v1/pools/{pool_id}/orders/{order_id}/block",
             get(order_block),
@@ -3592,9 +3624,18 @@ async fn batch_worker(store: Arc<SqliteSequencerStore>, key: Arc<SecretKey>) {
                         );
                         continue;
                     }
-                    if let Err(error) =
-                        store.commit_next_block(pool, window_start, committed_at, &key)
-                    {
+                    // A pool with key holders gets a proposal they sign;
+                    // the block is stored when enough have signed it.
+                    let result = match store.blocks_need_key_holders(pool) {
+                        Ok(true) => store
+                            .propose_block(pool, window_start, committed_at, &key)
+                            .map(|_| ()),
+                        Ok(false) => store
+                            .commit_next_block(pool, window_start, committed_at, &key)
+                            .map(|_| ()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
                         eprintln!("pool block commit failed; pool remains fail-closed: {error}");
                     }
                 }

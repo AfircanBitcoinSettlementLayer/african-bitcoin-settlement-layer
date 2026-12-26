@@ -3,6 +3,7 @@
 //! This crate is the sole owner of protocol byte layouts. Do not add service,
 //! database, HTTP, Lightning, or Bitcoin RPC policy here.
 
+pub mod block_signature;
 pub mod committee_seat;
 pub mod dispute_case;
 pub mod dispute_vote;
